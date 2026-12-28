@@ -20,8 +20,8 @@ pub const SEARCH_CONNECT_MS: u64 = 1500u64
 pub const FAST_SEARCH_MAX_MS: u64 = 2500u64
 /// The slower scholarly sources keep the wider 3.5 s ceiling.
 pub const SEARCH_MAX_MS: u64 = 3500u64
-/// Marginalia is often rate-limited, so it gets the tightest budget of all.
-pub const MARGINALIA_MAX_MS: u64 = 2500u64
+/// Marginalia is often rate-limited, so it gets a 2 s budget.
+pub const MARGINALIA_MAX_MS: u64 = 2000u64
 const FETCH_CONNECT_MS: u64 = 3000u64
 const FETCH_MAX_MS: u64 = 10000u64
 pub const SERVER_NAME: str = "blood_search"
@@ -43,6 +43,8 @@ pub struct SearchHit {
     pub meta: str,
     pub snippet: str,
     pub urls: Vec<str>,
+    pub popularity: u64,
+    pub is_accepted: bool,
 }
 
 /// A fetched document plus the URL the fetch actually ended on.
@@ -759,7 +761,54 @@ pub fn resolve_url(base: str, location: str) -> str {
 
 // ---------------------------------------------------------------- upstream parsers
 
-/// OpenAlex works: title, year, citations, up to three authors, venue, landing/PDF/DOI URLs.
+/// Rebuild the first `max_words` words of an OpenAlex `abstract_inverted_index` (word -> positions)
+/// in position order, so a paper row carries a real abstract sentence instead of just a venue.
+pub fn reconstruct_abstract(inv: std.json.Value, max_words: u64) -> str {
+    let slots: std.Map<u64, str> = std.Map.new()
+    match inv {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let word = keys[i].clone()
+                match values[i] {
+                    std.json.Value.List { items } => {
+                        for j in 0..items.len() {
+                            let pos = items[j].as_u64() ?? max_words
+                            if pos < max_words && slots.lookup(pos) is .None {
+                                slots.insert(pos, word.clone())
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => return "",
+    }
+    let words: Vec<str> = Vec.new()
+    let p: u64 = 0u64
+    while p < max_words {
+        match slots.lookup(p) {
+            .Some(w) => words.push(w),
+            .None => (),
+        }
+        p = p + 1u64
+    }
+    std.text.join(words, " ")
+}
+
+fn openalex_title(w: std.json.Value) -> str {
+    let display = blood_search.util.json_str_at(w, "display_name")
+    if display.trim().is_empty() { blood_search.util.json_str_at(w, "title") } else { display }
+}
+
+fn openalex_abstract(w: std.json.Value) -> str {
+    match w.get_view("abstract_inverted_index") {
+        .Some(inv) => reconstruct_abstract(inv, 45u64),
+        .None => "",
+    }
+}
+
+/// OpenAlex works: title, year, citations, up to three authors, venue, abstract and exact URLs.
 pub fn parse_openalex(json: str, max: u64, mut out: Vec<SearchHit>) {
     let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
     let .Some(results) = v.get_view("results") else { return }
@@ -768,7 +817,7 @@ pub fn parse_openalex(json: str, max: u64, mut out: Vec<SearchHit>) {
     while i < results.len() && out.len() < stop_at {
         let Some(w) = results.at_view(i) else { break }
         i = i + 1u64
-        let title = blood_search.util.json_str_at(w, "display_name")
+        let title = openalex_title(w)
         if title.trim().is_empty() { continue }
         let year = u64_field(w, "publication_year")
         let cites = u64_field(w, "cited_by_count")
@@ -781,13 +830,17 @@ pub fn parse_openalex(json: str, max: u64, mut out: Vec<SearchHit>) {
         add_url(mut urls, mut seen, pdf.clone())
         add_url(mut urls, mut seen, blood_search.util.json_str_at(w, "id"))
         let cite_meta = if cites > 0u64 { "${cites} citations" } else { "" }
-        let snippet = if !venue.is_empty() { venue.clone() } else { blood_search.util.json_str_at(w, "type") }
+        let abstract = clean_html_snippet(openalex_abstract(w))
+        let fallback = if !venue.is_empty() { venue.clone() } else { blood_search.util.json_str_at(w, "type") }
+        let snippet = if abstract.is_empty() { fallback } else { abstract }
         out.push(SearchHit {
             source: "openalex",
             title: clean_html_snippet(title),
-            meta: meta_line(["${year}", cite_meta, authors]),
+            meta: meta_line([venue, "${year}", cite_meta, authors]),
             snippet: clip(clean_html_snippet(snippet), SNIPPET_MAX),
             urls,
+            popularity: cites,
+            is_accepted: false,
         })
     }
 }
@@ -796,6 +849,13 @@ pub fn u64_field(v: std.json.Value, key: str) -> u64 {
     match v.get_view(key) {
         .Some(f) => f.as_u64() ?? 0u64,
         .None => 0u64,
+    }
+}
+
+pub fn bool_field(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? false,
+        .None => false,
     }
 }
 
@@ -841,6 +901,8 @@ pub fn parse_arxiv(xml: str, max: u64, mut out: Vec<SearchHit>) {
             meta: meta_line([year_of(published), authors]),
             snippet: clip(clean_html_snippet(summary), SNIPPET_MAX),
             urls,
+            popularity: 0u64,
+            is_accepted: false,
         })
     }
 }
@@ -890,6 +952,8 @@ pub fn parse_hn(json: str, max: u64, mut out: Vec<SearchHit>) {
             meta: meta_line([year_of(blood_search.util.json_str_at(h, "created_at")), points_meta, comments_meta]),
             snippet: clip(clean_html_snippet(blood_search.util.json_str_at(h, "story_text")), SNIPPET_MAX),
             urls,
+            popularity: points,
+            is_accepted: false,
         })
     }
 }
@@ -905,9 +969,82 @@ fn hn_primary_url(h: std.json.Value) -> str {
 
 /// The anchor prefix of one Lobsters story: `<a class="u-url" href="URL" ...>Title</a>`.
 const LOBSTERS_ANCHOR: str = "<a class=\"u-url\" href=\""
+const LOBSTERS_STORY: str = "<li id=\"story_"
+
+fn last_index_of(s: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let at: u64 = 0u64
+    while at < s.len() {
+        match try s.find_from(needle.clone(), at) {
+            .Ok(i) => {
+                found = .Some(i)
+                at = i + needle.len()
+            },
+            .Err(_) => break,
+        }
+    }
+    found
+}
+
+fn last_upvoter_score(head: str) -> u64 {
+    let marker = "class=\"upvoter\""
+    let Some(at) = last_index_of(head.clone(), marker.clone()) else { return 0u64 }
+    let after = head[(at + marker.len())..].clone()
+    let gt = match try after.find(">") { .Ok(i) => i, .Err(_) => return 0u64 }
+    let val = after[(gt + 1u64)..].clone()
+    let lt = match try val.find("<") { .Ok(i) => i, .Err(_) => return 0u64 }
+    std.num.parse_u64(val[0u64..lt].trim().clone()) ?? 0u64
+}
+
+fn text_after_anchor_marker(seg: str, marker: str) -> str {
+    let at = match try seg.find(marker.clone()) { .Ok(i) => i, .Err(_) => return "".clone() }
+    let rest = seg[(at + marker.len())..].clone()
+    let gt = match try rest.find(">") { .Ok(i) => i, .Err(_) => return "".clone() }
+    let body = rest[(gt + 1u64)..].clone()
+    let end = match try body.find("</a>") { .Ok(i) => i, .Err(_) => return "".clone() }
+    clean_html_snippet(body[0u64..end].clone())
+}
+
+fn lobsters_tags(seg: str) -> str {
+    let ul_at = match try seg.find("<ul class=\"tags\"") { .Ok(i) => i, .Err(_) => return "".clone() }
+    let ul = seg[ul_at..].clone()
+    let ul_end = match try ul.find("</ul>") { .Ok(i) => i, .Err(_) => return "".clone() }
+    let ul_open = match try ul.find(">") { .Ok(i) => i + 1u64, .Err(_) => return "".clone() }
+    if ul_open >= ul_end { return "".clone() }
+    let block = ul[ul_open..ul_end].clone()
+    let tags: Vec<str> = Vec.new()
+    let rest = block.clone()
+    let marker = "class=\"tag"
+    while true {
+        let at = match try rest.find(marker.clone()) {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let after = rest[(at + marker.len())..].clone()
+        let gt = match try after.find(">") { .Ok(i) => i, .Err(_) => break }
+        let body = after[(gt + 1u64)..].clone()
+        let end = match try body.find("</a>") { .Ok(i) => i, .Err(_) => break }
+        let t = clean_html_snippet(body[0u64..end].clone())
+        if !t.is_empty() { tags.push(t) }
+        rest = body[(end + 4u64)..].clone()
+    }
+    std.text.join(tags, ", ")
+}
+
+fn lobsters_segment_end(tail: str) -> u64 {
+    let story = match try tail.find(LOBSTERS_STORY) {
+        .Ok(i) => i,
+        .Err(_) => tail.len(),
+    }
+    let anchor = match try tail.find(LOBSTERS_ANCHOR) {
+        .Ok(i) => i,
+        .Err(_) => tail.len(),
+    }
+    if story < anchor { story } else { anchor }
+}
 
 /// Lobsters search HTML: one `u-url` anchor per story, pointing at the *external* blog, article or
-/// repository rather than at lobste.rs. ~400 ms for twenty indie engineering posts.
+/// repository rather than at lobste.rs. Tags, score, domain and author become snippet and meta.
 pub fn parse_lobsters(html: str, max: u64, mut out: Vec<SearchHit>) {
     let rest = html.clone()
     let stop_at = out.len() + max
@@ -916,6 +1053,9 @@ pub fn parse_lobsters(html: str, max: u64, mut out: Vec<SearchHit>) {
             .Ok(i) => i,
             .Err(_) => break,
         }
+        let before = rest[0u64..at].clone()
+        let head_start = last_index_of(before.clone(), "<li".clone()) ?? 0u64
+        let head = before[head_start..].clone()
         let body = rest[(at + LOBSTERS_ANCHOR.len())..].clone()
         let href_end = match try body.find("\"") {
             .Ok(i) => i,
@@ -933,16 +1073,34 @@ pub fn parse_lobsters(html: str, max: u64, mut out: Vec<SearchHit>) {
             .Err(_) => break,
         }
         let title = clean_html_snippet(tail[0u64..title_end].clone())
-        rest = tail[(title_end + 4u64)..].clone()
+        let after_title = tail[(title_end + 4u64)..].clone()
+        let seg_end = lobsters_segment_end(after_title.clone())
+        let seg = after_title[0u64..seg_end].clone()
+        rest = after_title[seg_end..].clone()
         let url = lobsters_link(href)
         if url.is_empty() || title.is_empty() { continue }
-        let urls: Vec<str> = [url]
+        let score = last_upvoter_score(head)
+        let tags = lobsters_tags(seg.clone())
+        let domain = text_after_anchor_marker(seg.clone(), "class=\"domain\"")
+        let author = text_after_anchor_marker(seg, "class=\"u-author")
+        let snippet = if !tags.is_empty() {
+            tags
+        } else if !domain.is_empty() {
+            domain.clone()
+        } else {
+            author.clone()
+        }
+        let score_meta = if score > 0u64 { "${score} points" } else { "".clone() }
+        let meta = meta_line([score_meta, domain, author])
+        let final_meta = if meta.is_empty() { "lobsters".clone() } else { meta }
         out.push(SearchHit {
             source: "lobsters",
             title,
-            meta: "lobsters".clone(),
-            snippet: "".clone(),
-            urls,
+            meta: final_meta,
+            snippet: clip(snippet, SNIPPET_MAX),
+            urls: [url],
+            popularity: score,
+            is_accepted: false,
         })
     }
 }
@@ -1073,6 +1231,8 @@ pub fn parse_marginalia(json: str, max: u64, mut out: Vec<SearchHit>) {
             meta: meta_line([blood_search.util.json_str_at(r, "index")]),
             snippet: clip(clean_html_snippet(blood_search.util.json_str_at(r, "description")), SNIPPET_MAX),
             urls,
+            popularity: 0u64,
+            is_accepted: false,
         })
     }
 }
@@ -1093,12 +1253,19 @@ pub fn parse_github_issues(json: str, max: u64, mut out: Vec<SearchHit>) {
         let urls: Vec<str> = Vec.new()
         let seen: Set<str> = Set.new()
         add_url(mut urls, mut seen, html_url)
+        let reactions = match it.get_view("reactions") {
+            .Some(r) => u64_field(r, "total_count"),
+            .None => 0u64,
+        }
+        let popularity = u64_field(it, "comments") * 5u64 + reactions
         out.push(SearchHit {
             source: "github",
             title: clean_html_snippet(title),
             meta: meta_line([kind, blood_search.util.json_str_at(it, "state"), year_of(blood_search.util.json_str_at(it, "created_at"))]),
             snippet: clip(clean_html_snippet(blood_search.util.json_str_at(it, "body")), SNIPPET_MAX),
             urls,
+            popularity,
+            is_accepted: false,
         })
     }
 }
@@ -1125,6 +1292,8 @@ pub fn parse_github_repos(json: str, max: u64, mut out: Vec<SearchHit>) {
             meta: meta_line(["${stars} stars", blood_search.util.json_str_at(it, "language"), year_of(blood_search.util.json_str_at(it, "created_at"))]),
             snippet: clip(clean_html_snippet(blood_search.util.json_str_at(it, "description")), SNIPPET_MAX),
             urls,
+            popularity: stars,
+            is_accepted: false,
         })
     }
 }
@@ -1370,8 +1539,81 @@ pub fn json_str_list(v: std.json.Value, key: str) -> str {
     std.text.join(names, ", ")
 }
 
-/// StackOverflow `/2.3/search/advanced`: score, answer count, tags and the question URL.
-pub fn parse_stackoverflow(json: str, max: u64, mut out: Vec<SearchHit>) {
+fn se_site_host(site: str) -> str {
+    if site == "unix" { "https://unix.stackexchange.com" } else { "https://stackoverflow.com" }
+}
+
+fn se_question_url(site: str, qid: u64, aid: u64) -> str {
+    let base = "${se_site_host(site)}/questions/${qid}"
+    if aid > 0u64 { "${base}/${aid}#${aid}" } else { base }
+}
+
+fn se_is_excerpt(it: std.json.Value) -> bool {
+    it.get_view("question_id").is_some() || it.get_view("excerpt").is_some()
+        || it.get_view("item_type").is_some()
+}
+
+fn parse_se_excerpt(it: std.json.Value, site: str) -> Option<SearchHit> {
+    let excerpt = clean_html_snippet(blood_search.util.json_str_at(it, "excerpt"))
+    let body = clean_html_snippet(blood_search.util.json_str_at(it, "body"))
+    let rich = if !excerpt.is_empty() { excerpt } else { body }
+    let qid = u64_field(it, "question_id")
+    let aid = u64_field(it, "answer_id")
+    let link = blood_search.util.json_str_at(it, "link")
+    let url = if !link.trim().is_empty() { link } else if qid > 0u64 { se_question_url(site, qid, aid) } else { "".clone() }
+    if url.trim().is_empty() { return .None }
+    let raw_title = clean_html_snippet(blood_search.util.json_str_at(it, "title"))
+    let title = if raw_title.is_empty() { clip(rich.clone(), 80u64) } else { raw_title }
+    if title.is_empty() { return .None }
+    let tags = clean_html_snippet(json_str_list(it, "tags"))
+    let snippet = if rich.is_empty() { tags } else { rich }
+    let score = u64_field(it, "score")
+    let qscore = u64_field(it, "question_score")
+    let votes = if score > 0u64 { score } else { qscore }
+    let accepted = bool_field(it, "is_accepted") || bool_field(it, "has_accepted_answer")
+    let meta = if accepted {
+        meta_line(["accepted".clone(), "${votes} votes"])
+    } else {
+        "${votes} votes"
+    };
+    .Some(SearchHit {
+        source: "stackoverflow",
+        title,
+        meta,
+        snippet: clip(snippet, SNIPPET_MAX),
+        urls: [url],
+        popularity: votes,
+        is_accepted: accepted,
+    })
+}
+
+fn parse_se_legacy(it: std.json.Value) -> Option<SearchHit> {
+    let title = blood_search.util.json_str_at(it, "title")
+    let link = blood_search.util.json_str_at(it, "link")
+    if title.trim().is_empty() || link.trim().is_empty() { return .None }
+    let score = u64_field(it, "score")
+    let answers = u64_field(it, "answer_count")
+    let answered = bool_field(it, "is_answered")
+    let accepted = bool_field(it, "is_accepted") || bool_field(it, "has_accepted_answer")
+    let answer_meta = if answered { "${answers} answers (accepted)" } else { "${answers} answers" }
+    let tags = json_str_list(it, "tags")
+    let urls: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    add_url(mut urls, mut seen, link)
+    .Some(SearchHit {
+        source: "stackoverflow",
+        title: clean_html_snippet(title),
+        meta: meta_line(["${score} votes", answer_meta]),
+        snippet: clip(clean_html_snippet(tags), SNIPPET_MAX),
+        urls,
+        popularity: score,
+        is_accepted: accepted,
+    })
+}
+
+/// StackExchange search: handles both `/2.3/search/excerpts` answer snippets and legacy
+/// `/2.3/search/advanced` question rows.
+pub fn parse_stackexchange(json: str, max: u64, site: str, mut out: Vec<SearchHit>) {
     let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
     let .Some(items) = v.get_view("items") else { return }
     let i: u64 = 0u64
@@ -1379,26 +1621,199 @@ pub fn parse_stackoverflow(json: str, max: u64, mut out: Vec<SearchHit>) {
     while i < items.len() && out.len() < stop_at {
         let Some(it) = items.at_view(i) else { break }
         i = i + 1u64
-        let title = blood_search.util.json_str_at(it, "title")
-        let link = blood_search.util.json_str_at(it, "link")
-        if title.trim().is_empty() || link.trim().is_empty() { continue }
-        let urls: Vec<str> = Vec.new()
-        let seen: Set<str> = Set.new()
-        add_url(mut urls, mut seen, link)
-        let score = u64_field(it, "score")
-        let answers = u64_field(it, "answer_count")
-        let answered = match it.get_view("is_answered") {
-            .Some(a) => (a.as_bool() ?? false),
-            .None => false,
+        let hit = if se_is_excerpt(it) { parse_se_excerpt(it, site.clone()) } else { parse_se_legacy(it) }
+        if hit is .Some(h) { out.push(h) }
+    }
+}
+
+/// StackOverflow search rows (excerpts with answer bodies, or legacy question rows).
+pub fn parse_stackoverflow(json: str, max: u64, mut out: Vec<SearchHit>) {
+    parse_stackexchange(json, max, "stackoverflow", mut out)
+}
+
+fn man_arch_url_of(href: str) -> str {
+    let h = href.trim().clone()
+    if h.starts_with("http://") || h.starts_with("https://") { return h }
+    if h.starts_with("/") { return "https://man.archlinux.org${h}" }
+    "".clone()
+}
+
+fn out_has_url(out: Vec<SearchHit>, url: str) -> bool {
+    for i in 0..out.len() {
+        if out[i].urls.len() > 0u64 && out[i].urls[0u64] == url { return true }
+    }
+    false
+}
+
+fn man_arch_pass(html: str, stop_at: u64, require_desc: bool, mut out: Vec<SearchHit>) {
+    let rest = html.clone()
+    let marker = "href=\"/man/"
+    while out.len() < stop_at {
+        let at = match try rest.find(marker) { .Ok(i) => i, .Err(_) => break }
+        let body = rest[(at + 6u64)..].clone()
+        let href_end = match try body.find("\"") { .Ok(i) => i, .Err(_) => break }
+        let href = body[0u64..href_end].clone()
+        let after_href = body[href_end..].clone()
+        let tag_end = match try after_href.find(">") { .Ok(i) => i, .Err(_) => break }
+        let tail = after_href[(tag_end + 1u64)..].clone()
+        let title_end = match try tail.find("</a>") { .Ok(i) => i, .Err(_) => break }
+        let title = clean_html_snippet(tail[0u64..title_end].clone())
+        let after_title = tail[(title_end + 4u64)..].clone()
+        let seg_end = match try after_title.find("</li>") {
+            .Ok(i) => i,
+            .Err(_) => after_title.len(),
         }
-        let answer_meta = if answered { "${answers} answers (accepted)" } else { "${answers} answers" }
-        let tags = json_str_list(it, "tags")
+        let seg = after_title[0u64..seg_end].clone()
+        rest = after_title[seg_end..].clone()
+        let url = man_arch_url_of(href)
+        let desc = match text_between(seg, "<dd>", "</dd>") {
+            .Some(d) => clean_html_snippet(d),
+            .None => "".clone(),
+        }
+        if url.is_empty() || title.is_empty() { continue }
+        if require_desc && desc.is_empty() { continue }
+        if out_has_url(out.clone(), url.clone()) { continue }
         out.push(SearchHit {
-            source: "stackoverflow",
-            title: clean_html_snippet(title),
-            meta: meta_line(["${score} votes", answer_meta]),
-            snippet: clip(clean_html_snippet(tags), SNIPPET_MAX),
-            urls,
+            source: "man-arch",
+            title,
+            meta: "man page".clone(),
+            snippet: clip(desc, SNIPPET_MAX),
+            urls: [url],
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
+/// Arch manual pages search HTML: `<a href="/man/...">curl(1)</a>` entries, with the apropos `<dd>`
+/// description preferred over name-only rows.
+pub fn parse_man_archlinux(html: str, max: u64, mut out: Vec<SearchHit>) {
+    let stop_at = out.len() + max
+    man_arch_pass(html.clone(), stop_at, true, mut out)
+    if out.len() < stop_at { man_arch_pass(html, stop_at, false, mut out) }
+}
+
+fn docsrs_crate_from_href(href: str) -> str {
+    let h = href.trim().clone()
+    let start = if h.starts_with("/") { 1u64 } else { 0u64 }
+    let rest = h[start..].clone()
+    match try rest.find("/") {
+        .Ok(i) => rest[0u64..i].clone(),
+        .Err(_) => rest,
+    }
+}
+
+fn docsrs_until_div(content: str, from: u64) -> str {
+    let rest = content[from..].clone()
+    match try rest.find("</div>") {
+        .Ok(e) => rest[0u64..e].trim().clone(),
+        .Err(_) => "".clone(),
+    }
+}
+
+fn docsrs_name_text(content: str) -> str {
+    let m1 = " name\">"
+    match try content.find(m1.clone()) {
+        .Ok(at) => return docsrs_until_div(content, at + m1.len()),
+        .Err(_) => (),
+    }
+    let m2 = "class=\"name\">"
+    match try content.find(m2.clone()) {
+        .Ok(at) => return docsrs_until_div(content, at + m2.len()),
+        .Err(_) => return "".clone(),
+    }
+}
+
+fn docsrs_version(name_text: str, crate_name: str) -> str {
+    let prefix = "${crate_name}-"
+    if !name_text.starts_with(prefix.clone()) { return "".clone() }
+    let v = name_text[prefix.len()..].clone()
+    if v.is_empty() { "".clone() } else { v }
+}
+
+fn docsrs_description_at(content: str, from: u64) -> str {
+    let rest = content[from..].clone()
+    let gt = match try rest.find(">") { .Ok(i) => i, .Err(_) => return "".clone() }
+    let body = rest[(gt + 1u64)..].clone()
+    let end = match try body.find("</div>") { .Ok(i) => i, .Err(_) => return "".clone() }
+    clean_html_snippet(body[0u64..end].clone())
+}
+
+fn docsrs_description(content: str) -> str {
+    let m1 = " description\""
+    match try content.find(m1.clone()) {
+        .Ok(at) => return docsrs_description_at(content.clone(), at + m1.len()),
+        .Err(_) => (),
+    }
+    let m2 = "class=\"description\""
+    match try content.find(m2.clone()) {
+        .Ok(at) => return docsrs_description_at(content, at + m2.len()),
+        .Err(_) => return "".clone(),
+    }
+}
+
+/// docs.rs release search HTML: `<a href="/crate/latest/crate/" class="release">` rows.
+pub fn parse_docsrs(html: str, max: u64, mut out: Vec<SearchHit>) {
+    let rest = html.clone()
+    let stop_at = out.len() + max
+    while out.len() < stop_at {
+        let at = match try rest.find("<a href=\"/") { .Ok(i) => i, .Err(_) => break }
+        let body = rest[(at + 9u64)..].clone()
+        let href_end = match try body.find("\"") { .Ok(i) => i, .Err(_) => break }
+        let href = body[0u64..href_end].clone()
+        let after_href = body[href_end..].clone()
+        let tag_end = match try after_href.find(">") { .Ok(i) => i, .Err(_) => break }
+        let tag = after_href[0u64..tag_end].clone()
+        let tail = after_href[(tag_end + 1u64)..].clone()
+        if !tag.contains("class=\"release\"") {
+            rest = tail
+            continue
+        }
+        let close = match try tail.find("</a>") { .Ok(i) => i, .Err(_) => break }
+        let content = tail[0u64..close].clone()
+        rest = tail[(close + 4u64)..].clone()
+        let crate_name = docsrs_crate_from_href(href.clone())
+        if crate_name.is_empty() { continue }
+        let name_text = docsrs_name_text(content.clone())
+        let version = docsrs_version(name_text, crate_name.clone())
+        let desc = docsrs_description(content)
+        let url = "https://docs.rs${href}"
+        out.push(SearchHit {
+            source: "docs-rs",
+            title: crate_name,
+            meta: meta_line(["docs.rs".clone(), "v${version}"]),
+            snippet: clip(desc, SNIPPET_MAX),
+            urls: [url],
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
+/// Hugging Face paper search JSON: `[{"paper":{"id":"2501.12948",...}}]`, mapped to arXiv abs URLs.
+pub fn parse_hf_papers(json: str, max: u64, mut out: Vec<SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < v.len() && out.len() < stop_at {
+        let Some(row) = v.at_view(i) else { break }
+        i = i + 1u64
+        let .Some(paper) = row.get_view("paper") else { continue }
+        let id = blood_search.util.json_str_at(paper, "id")
+        let title = clean_html_snippet(blood_search.util.json_str_at(paper, "title"))
+        if id.trim().is_empty() || title.is_empty() { continue }
+        let summary = clean_html_snippet(blood_search.util.json_str_at(paper, "summary"))
+        let upvotes = u64_field(paper, "upvotes")
+        let published = blood_search.util.json_str_at(paper, "publishedAt")
+        let up_meta = if upvotes > 0u64 { "${upvotes} upvotes" } else { "".clone() }
+        out.push(SearchHit {
+            source: "hf-papers",
+            title,
+            meta: meta_line([year_of(published), up_meta]),
+            snippet: clip(summary, SNIPPET_MAX),
+            urls: ["https://arxiv.org/abs/${id.trim().clone()}"],
+            popularity: upvotes,
+            is_accepted: false,
         })
     }
 }
@@ -1426,6 +1841,8 @@ pub fn parse_wikipedia(json: str, max: u64, mut out: Vec<SearchHit>) {
             meta: meta_line([year_of(blood_search.util.json_str_at(it, "timestamp")), "${words} words"]),
             snippet: clip(clean_html_snippet(blood_search.util.json_str_at(it, "snippet")), SNIPPET_MAX),
             urls,
+            popularity: 0u64,
+            is_accepted: false,
         })
     }
 }
@@ -1521,6 +1938,15 @@ pub fn fetch_smart(url: str, max_chars: u64) -> str
 /// return a `max_chars` slice starting at `offset` so long documents can be paged safely.
 pub fn fetch_smart_at(url: str, max_chars: u64, offset: u64) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    fetch_smart_query(url, max_chars, offset, "")
+}
+
+/// Like `fetch_smart_at`, but when `find` is non-empty it searches the whole page case-
+/// insensitively and returns up to three context windows around matches instead of the first
+/// slice. A multi-word `find` that misses falls back to its longest token; a miss overall slices
+/// from `offset` with a header note, so a 260 KB man page answers `--proto` in milliseconds.
+pub fn fetch_smart_query(url: str, max_chars: u64, offset: u64, find: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
     let cap = clamp_max_chars(max_chars)
     if url_problem(url.clone()) is .Some(why) {
         return "error: ${why}"
@@ -1547,15 +1973,19 @@ pub fn fetch_smart_at(url: str, max_chars: u64, offset: u64) -> str
             }
         },
     }
-    render_fetch_at(target, final_url, text, cap, offset)
+    render_fetch_query(target, final_url, text, cap, offset, find)
 }
 
-fn render_fetch_at(requested: str, final_url: str, text: str, cap: u64, offset: u64) -> str {
-    let clean_text = sanitize_multiline(text)
-    let total = clean_text.len()
-    let start_raw = if offset > total { total } else { offset }
-    let start = clean_text.floor_char_boundary(start_raw)
-    let rest = clean_text[start..].clone()
+fn offset_start(text: str, offset: u64) -> u64 {
+    let total = text.len()
+    let raw = if offset > total { total } else { offset }
+    text.floor_char_boundary(raw)
+}
+
+fn slice_with_note(text: str, cap: u64, offset: u64, note: str) -> str {
+    let total = text.len()
+    let start = offset_start(text.clone(), offset)
+    let rest = text[start..].clone()
     let body = blood_search.util.truncate_utf8(rest.clone(), cap)
     let truncated = if rest.len() > cap {
         if start == 0u64 {
@@ -1566,9 +1996,128 @@ fn render_fetch_at(requested: str, final_url: str, text: str, cap: u64, offset: 
     } else {
         "".clone()
     }
+    "${note}${body}${truncated}"
+}
+
+fn find_needle_in(hay_low: str, needle_low: str, from: u64) -> Option<u64> {
+    if needle_low.is_empty() || from >= hay_low.len() { return .None }
+    match try hay_low.find_from(needle_low, from) {
+        .Ok(i) => .Some(i),
+        .Err(_) => .None,
+    }
+}
+
+/// The longest whitespace-separated word of a multi-word `find`, lowercased.
+fn longest_find_token(find: str) -> str {
+    let parts = find.trim().split(" ")
+    let best = "".clone()
+    for i in 0..parts.len() {
+        let p = parts[i].trim().clone()
+        if p.len() > best.len() { best = p }
+    }
+    blood_search.util.ascii_lower(best)
+}
+
+/// The lowercased needle to search for: the exact `find`, or its longest token when the exact
+/// phrase misses on a multi-word request; "" when nothing matches.
+fn resolve_needle(find: str, hay_low: str) -> str {
+    let exact = blood_search.util.ascii_lower(find.trim().clone())
+    if exact.is_empty() { return "".clone() }
+    if find_needle_in(hay_low.clone(), exact.clone(), 0u64) is .Some(_) { return exact }
+    let token = longest_find_token(find.clone())
+    if token.is_empty() || token == exact { return "".clone() }
+    if find_needle_in(hay_low, token.clone(), 0u64) is .Some(_) { return token }
+    "".clone()
+}
+
+fn match_positions(hay_low: str, needle: str, max_matches: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let at: u64 = 0u64
+    let step = if needle.len() < 1u64 { 1u64 } else { needle.len() }
+    while out.len() < max_matches && at < hay_low.len() {
+        let Some(pos) = find_needle_in(hay_low.clone(), needle.clone(), at) else { break }
+        out.push(pos)
+        at = pos + step
+    }
+    out
+}
+
+/// A UTF-8-safe `(start, end)` window of about `per` bytes centred a third before `pos`, always
+/// keeping the whole match inside the window.
+fn match_window(text: str, pos: u64, needle_len: u64, per: u64) -> (u64, u64) {
+    let total = text.len()
+    if total <= per { return (0u64, total) }
+    let before = per / 3u64
+    let start = if pos > before { pos - before } else { 0u64 }
+    let end = std.num.min(total, start + per)
+    if end == total && end - start < per { start = total - per }
+    if pos < start { start = pos }
+    let wanted_end = pos + needle_len
+    if wanted_end > end { end = std.num.min(total, wanted_end) }
+    let s = text.floor_char_boundary(start)
+    let e = text.floor_char_boundary(end)
+    if e <= s { (s, std.num.min(total, text.floor_char_boundary(std.num.min(total, s + per)))) } else { (s, e) }
+}
+
+fn render_match_windows(text: str, positions: Vec<u64>, needle_len: u64, cap: u64) -> str {
+    let total = text.len()
+    if positions.is_empty() { return "".clone() }
+    let k = std.num.min(3u64, positions.len())
+    let per = std.num.max(80u64, cap / k)
+    let parts: Vec<str> = Vec.new()
+    let prev_end: u64 = 0u64
+    for i in 0..positions.len() {
+        if parts.len() >= 3u64 { break }
+        let pos = positions[i]
+        let bounds = match_window(text.clone(), pos, needle_len, per)
+        let start0 = bounds.0
+        let end0 = bounds.1
+        let start = start0
+        let end = end0
+        if start < prev_end {
+            if pos < prev_end { continue }
+            start = prev_end
+            end = std.num.min(total, start + per)
+            if pos + needle_len > end { continue }
+        }
+        if end <= start { continue }
+        prev_end = end
+        let chunk = text[start..end].clone()
+        parts.push("... [match around offset ${pos}] ...\n${chunk}")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+fn render_fetch_query(
+    requested: str, final_url: str, text: str, cap: u64, offset: u64, find: str
+) -> str {
+    let clean_text = sanitize_multiline(text)
     let safe_final = sanitize_text(final_url)
     let safe_requested = sanitize_text(requested)
-    "## fetch_smart\n\nfinal_url: ${safe_final}\nrequested: ${safe_requested}\n\n${body}${truncated}"
+    let safe_find = sanitize_text(find.clone())
+    let header = if safe_find.is_empty() {
+        "## fetch_smart\n\nfinal_url: ${safe_final}\nrequested: ${safe_requested}\n\n".clone()
+    } else {
+        "## fetch_smart\n\nfinal_url: ${safe_final}\nrequested: ${safe_requested}\nfind: ${safe_find}\n\n".clone()
+    };
+    if safe_find.is_empty() {
+        return "${header}${slice_with_note(clean_text, cap, offset, "")}"
+    }
+    let low = blood_search.util.ascii_lower(clean_text.clone())
+    let needle = resolve_needle(find.trim().clone(), low.clone())
+    if needle.is_empty() {
+        let start = offset_start(clean_text.clone(), offset)
+        let note = "[note: \"${safe_find}\" not found; showing from offset ${start}]\n\n"
+        return "${header}${slice_with_note(clean_text, cap, offset, note)}"
+    }
+    let positions = match_positions(low, needle.clone(), 8u64)
+    let windows = render_match_windows(clean_text.clone(), positions, needle.len(), cap)
+    if windows.is_empty() {
+        let start = offset_start(clean_text.clone(), offset)
+        let note = "[note: \"${safe_find}\" not found; showing from offset ${start}]\n\n"
+        return "${header}${slice_with_note(clean_text, cap, offset, note)}"
+    }
+    "${header}${windows}"
 }
 
 /// POST `/v2/scrape` (markdown only, no maxAge so the local cache is never bypassed blindly).

@@ -66,6 +66,7 @@ test "the usage text documents every subcommand and every setting" {
     assert text.contains("--compact")
     assert text.contains("--limit")
     assert text.contains("--max-chars")
+    assert text.contains("--find")
     // Every category is listed accurately.
     assert text.contains("general")
     assert text.contains("it")
@@ -124,6 +125,7 @@ test "fetch parses its URL and --max-chars" {
         .Ok(p) => {
             assert p.url == "https://example.com/page"
             assert p.max_chars == 12000u64
+            assert p.find == ""
         },
         .Err(_) => assert false,
     }
@@ -138,6 +140,15 @@ test "fetch parses its URL and --max-chars" {
         },
         .Err(_) => assert false,
     }
+    match blood_search.parse_fetch_args(["https://example.com".clone(), "--find=--proto".clone()]) {
+        .Ok(p) => assert p.find == "--proto",
+        .Err(_) => assert false,
+    }
+    match blood_search.parse_fetch_args(["--find".clone(), "select biased".clone(), "https://example.com".clone()]) {
+        .Ok(p) => assert p.find == "select biased",
+        .Err(_) => assert false,
+    }
+    assert blood_search.parse_fetch_args(["https://example.com".clone(), "--find".clone()]).is_err()
     assert blood_search.parse_fetch_args(Vec.new()).is_err()
     assert blood_search.parse_fetch_args(["https://example.com".clone(), "--max-chars".clone()]).is_err()
     assert blood_search.parse_fetch_args(["https://example.com".clone(), "--max-chars=0".clone()]).is_err()
@@ -170,8 +181,9 @@ test "MCP returns JSON-RPC error codes and negotiates the protocol version" {
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#
         ) ?? ""
         assert list.contains("\"enum\":[\"general\",\"it\",\"science\",\"blogs\",\"facts\"]")
-        // fetch_smart exposes the optional paging offset (minimum 0, default 0).
+        // fetch_smart exposes the optional paging offset and keyword jump.
         assert list.contains("\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0")
+        assert list.contains("\"find\":{\"type\":\"string\"")
 
         let unknown_method = blood_search.rpc.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":5,"method":"resources/list"}"#
@@ -217,6 +229,15 @@ test "MCP fetch_smart forwards offset to fetch_smart_at" {
             ) ?? ""
             assert call.contains("456789")
             assert !call.contains("0123")
+            let found = blood_search.rpc.handle_rpc_line(
+                r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"https://example.org/long","find":"cde"}}}"#
+            ) ?? ""
+            assert found.contains("... [match around offset 12] ...")
+            assert found.contains("cdefgh")
+            let missing = blood_search.rpc.handle_rpc_line(
+                r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"https://example.org/long","find":"zzzz"}}}"#
+            ) ?? ""
+            assert missing.contains("not found; showing from offset 0")
         }
     }
 }
@@ -257,6 +278,8 @@ test "rpc wire finishing propagates unresponsive_engines and skips caching failu
             meta: "".clone(),
             snippet: "consensus".clone(),
             urls: ["https://arxiv.org/abs/2401.1".clone()],
+            popularity: 0u64,
+            is_accepted: false,
         })
         let good_json = blood_search.sources.render_wire_json_with(
             "raft", one, "general", 20u64, false, ["wiby".clone()])

@@ -3,7 +3,7 @@ namespace blood_search
 // `blood-search`: one zero-dependency binary over the pure-Blood search engine.
 //
 //   blood-search <query> [--json|--compact|--cat=general|it|science|blogs|facts|--limit=20]
-//   blood-search fetch <url> [--max-chars=N]
+//   blood-search fetch <url> [--max-chars=N] [--find=TERM]
 //   blood-search serve [--bind 127.0.0.1:8888]
 //   blood-search mcp
 //   blood-search --help | --version
@@ -17,7 +17,7 @@ pub fn usage_text() -> str {
         "",
         "Usage: blood-search <query> [--json|--compact|--cat=CAT|--limit=N]",
         "       blood-search search <query> [--json|--compact|--cat=CAT|--limit=N]",
-        "       blood-search fetch <url> [--max-chars=N]",
+        "       blood-search fetch <url> [--max-chars=N] [--find=TERM]",
         "       blood-search serve [--bind ADDR[,ADDR]]",
         "       blood-search mcp",
         "       blood-search --help | --version",
@@ -35,6 +35,7 @@ pub fn usage_text() -> str {
         "  --cat CATEGORY         general (default), it, science, blogs or facts.",
         "  --limit N              Distinct sites to return, 1-40 (default 20, Markdown caps at 15).",
         "  --max-chars N          Maximum characters for fetch, 500-24000 (default 12000).",
+        "  --find TERM            Jump to up to 3 context windows around matches in fetch.",
         "  --bind ADDR[,ADDR]     Loopback or private RFC1918 HOST:PORT addresses (default ${DEFAULT_BIND}).",
         "",
         "Prerequisites:",
@@ -128,16 +129,18 @@ pub fn parse_search_args(args: Vec<str>) -> Result<SearchArgs, str> {
     })
 }
 
-/// One fetch invocation: the URL and the output character cap.
+/// One fetch invocation: the URL, the output character cap and an optional keyword jump.
 pub struct FetchArgs {
     pub url: str,
     pub max_chars: u64,
+    pub find: str,
 }
 
-/// Parse `fetch <url> [--max-chars=N]`.
+/// Parse `fetch <url> [--max-chars=N] [--find=TERM]`.
 pub fn parse_fetch_args(args: Vec<str>) -> Result<FetchArgs, str> {
     let words: Vec<str> = Vec.new()
     let max_chars: u64 = blood_search.fetch.DEFAULT_MAX_CHARS
+    let find: str = "".clone()
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i].clone()
@@ -154,6 +157,12 @@ pub fn parse_fetch_args(args: Vec<str>) -> Result<FetchArgs, str> {
                 .Some(n) => max_chars = n,
                 .None => return .Err("--max-chars takes a positive number"),
             }
+        } else if a == "--find" {
+            let Some(v) = args.get_cloned(i) else { return .Err("--find needs a value") }
+            i = i + 1u64
+            find = v
+        } else if a.starts_with("--find=") {
+            find = a[7u64..].clone()
         } else if a.starts_with("--") {
             return .Err("unknown flag ${a}")
         } else {
@@ -161,9 +170,9 @@ pub fn parse_fetch_args(args: Vec<str>) -> Result<FetchArgs, str> {
         }
     }
     if words.is_empty() {
-        return .Err("usage: blood-search fetch <url> [--max-chars=N]")
+        return .Err("usage: blood-search fetch <url> [--max-chars=N] [--find=TERM]")
     }
-    .Ok(FetchArgs { url: std.text.join(words, " "), max_chars })
+    .Ok(FetchArgs { url: std.text.join(words, " "), max_chars, find })
 }
 
 /// Parse `serve [--bind ADDR[,ADDR]]`; a flag without its value or an unknown flag is an error.
@@ -293,7 +302,12 @@ fn run_fetch(args: Vec<str>) -> u8
         err("[blood-search] curl is required for fetch (install curl or put it on PATH)")
         return 3u8
     }
-    out(blood_search.fetch.fetch_smart(parsed.url, parsed.max_chars))
+    let text = if parsed.find.trim().is_empty() {
+        blood_search.fetch.fetch_smart(parsed.url, parsed.max_chars)
+    } else {
+        blood_search.fetch.fetch_smart_query(parsed.url, parsed.max_chars, 0u64, parsed.find)
+    }
+    out(text)
     0u8
 }
 

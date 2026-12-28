@@ -348,6 +348,8 @@ test "rendered hits keep every exact URL on its own line" {
         meta: "2024 · Ada Lovelace",
         snippet: "Short abstract.",
         urls,
+        popularity: 0u64,
+        is_accepted: false,
     })
     let notes: Vec<str> = ["OpenAlex unavailable"]
     let text = blood_search.fetch.render_hits("search_papers", "raft", hits, notes)
@@ -654,6 +656,8 @@ test "render_hits sanitizes titles, meta and snippets" {
         meta: "2019\x00 · 3 points",
         snippet: "snip\x1b[1m pet\nline",
         urls,
+        popularity: 0u64,
+        is_accepted: false,
     })
     let text = blood_search.fetch.render_hits("search_blogs", "q", hits, Vec.new())
     assert !text.contains("\x1b")
@@ -709,6 +713,60 @@ test "fetch_smart_at slices cached text from offset and clamps max_chars" {
             // The minimum max_chars is 500, so a 600-char page is never cut to 1 char.
             let out0 = blood_search.fetch.fetch_smart_at(url, 1u64, 0u64)
             assert out0.contains("0123456789")
+        }
+    }
+}
+
+test "fetch_smart_query jumps into a large body and extracts find context" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-findcache")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
+        } {
+            let url = "https://example.org/man"
+            let pad_x = "x".repeat(4000u64)
+            let pad_y = "y".repeat(4000u64)
+            let body = "INTRO_START ${pad_x} --proto =https context line ${pad_y} END_TAIL"
+            blood_search.cache.put("fetch_smart", url, body.clone())
+            let out = blood_search.fetch.fetch_smart_query(url, 500u64, 0u64, "--proto".clone())
+            assert out.contains("... [match around offset ")
+            assert out.contains("--proto =https context line")
+            assert !out.contains("INTRO_START")
+            assert !out.contains("END_TAIL")
+            // A multi-word find that misses falls back to its longest token.
+            let multi = blood_search.fetch.fetch_smart_query(url, 500u64, 0u64, "curl --proto".clone())
+            assert multi.contains("... [match around offset ")
+            assert multi.contains("--proto =https")
+            // An absent term falls back to the offset slice with a clear note.
+            let miss = blood_search.fetch.fetch_smart_query(url, 500u64, 0u64, "nonexistentzzz".clone())
+            assert miss.contains("[note: \"nonexistentzzz\" not found; showing from offset 0]")
+            assert miss.contains("INTRO_START")
+            // Up to three non-overlapping windows around repeated matches.
+            let pad_a = "a".repeat(600u64)
+            let pad_b = "b".repeat(600u64)
+            let pad_c = "c".repeat(600u64)
+            let repeated = "needle ${pad_a} needle ${pad_b} needle ${pad_c} needle"
+            blood_search.cache.put("fetch_smart", url, repeated.clone())
+            let many = blood_search.fetch.fetch_smart_query(url, 900u64, 0u64, "needle".clone())
+            let rest = many.clone()
+            let markers: u64 = 0u64
+            let going = true
+            while going {
+                match try rest.find("... [match around offset ") {
+                    .Ok(at) => {
+                        markers = markers + 1u64
+                        rest = rest[(at + 26u64)..].clone()
+                    },
+                    .Err(_) => break,
+                }
+            }
+            assert markers == 3u64
+            // fetch_smart_at still behaves as find="" .
+            let plain = blood_search.fetch.fetch_smart_at(url, 500u64, 0u64)
+            assert plain.contains("needle")
+            assert !plain.contains("match around offset")
         }
     }
 }
@@ -779,4 +837,146 @@ test "curl argument vectors start with -q and isolate proxy and redirects" {
     assert file_args.contains("--max-redirs")
     assert file_args.contains("--proto-redir")
     assert file_args.contains("=http,https")
+}
+
+// ---------------------------------------------------------------- content quality upgrades
+
+test "stackoverflow excerpts yield cleaned answer snippets, accepted votes and question URLs" {
+    let json = r#"{"items":[
+        {"question_id":123,"answer_id":456,"item_type":"answer","title":"How to restrict curl protocols?",
+         "excerpt":"<p>Use <code>--proto =https</code> to restrict protocols.</p>","body":"Longer body",
+         "score":4143,"question_score":120,"is_accepted":true,"has_accepted_answer":true,"tags":["curl","https"]},
+        {"question_id":124,"answer_id":0,"item_type":"question","title":"Curl question",
+         "excerpt":"Question body text","score":0,"question_score":120,"is_accepted":false,"has_accepted_answer":false,"tags":["curl"]}
+    ]}"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_stackoverflow(json, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].title == "How to restrict curl protocols?"
+    assert hits[0u64].snippet == "Use --proto =https to restrict protocols."
+    assert !hits[0u64].snippet.contains("curl, https")
+    assert hits[0u64].meta.contains("accepted")
+    assert hits[0u64].meta.contains("4143 votes")
+    assert hits[0u64].popularity == 4143u64
+    assert hits[0u64].is_accepted
+    assert hits[0u64].urls[0u64] == "https://stackoverflow.com/questions/123/456#456"
+    // Question rows fall back to question_score and build the plain question URL.
+    assert hits[1u64].snippet == "Question body text"
+    assert hits[1u64].meta.contains("120 votes")
+    assert hits[1u64].popularity == 120u64
+    assert !hits[1u64].is_accepted
+    assert hits[1u64].urls[0u64] == "https://stackoverflow.com/questions/124"
+}
+
+test "openalex abstracts are reconstructed from the inverted index in word order" {
+    let json = r#"{"results":[{
+        "id":"https://openalex.org/W9","display_name":"Raft Paper","publication_year":2019,
+        "cited_by_count":21322,
+        "abstract_inverted_index":{"We":[0],"study":[1],"leader":[2],"election":[3],"under":[4],"partitions.":[5]},
+        "authorships":[{"author":{"display_name":"Ada Lovelace"}}],
+        "primary_location":{"landing_page_url":"https://example.org/paper","source":{"display_name":"SOSP"}}
+    }]}"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_openalex(json, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].snippet == "We study leader election under partitions."
+    assert hits[0u64].meta.contains("SOSP")
+    assert hits[0u64].meta.contains("2019")
+    assert hits[0u64].meta.contains("21322 citations")
+    assert hits[0u64].popularity == 21322u64
+    let inv = std.json.Value.parse(r#"{"world":[1],"Hello":[0],"again":[2]}"#) ?? std.json.Value.Null
+    assert blood_search.fetch.reconstruct_abstract(inv.clone(), 2u64) == "Hello world"
+    assert blood_search.fetch.reconstruct_abstract(inv, 45u64) == "Hello world again"
+}
+
+test "lobsters stories keep tags, score, domain and author without bare lobsters snippets" {
+    let html = r#"
+<li id="story_z3gdvz" data-shortid="z3gdvz" class="story">
+<div class="story_liner h-entry">
+  <div class="voters"><a class="upvoter" href="/login">12</a></div>
+  <div class="details">
+    <h2 class="link"><a class="u-url" href="https://github.com/WhatsApp/waraft" rel="ugc">waraft: raft in erlang</a></h2>
+    <ul class="tags" aria-label="Tags">
+      <li><a class="tag tag_erlang" href="/t/erlang">erlang</a></li>
+      <li><a class="tag tag_distributed" href="/t/distributed">distributed</a></li>
+    </ul>
+    <a class="domain" href="/origins/github.com%2Fwhatsapp">github.com/whatsapp</a>
+    <div class="byline"><a class="u-author h-card" href="/~kstatz12">kstatz12</a></div>
+  </div>
+</div>
+</li>
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_lobsters(html, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].popularity == 12u64
+    assert hits[0u64].snippet.contains("erlang")
+    assert hits[0u64].snippet.contains("distributed")
+    assert hits[0u64].snippet != "lobsters"
+    assert hits[0u64].meta.contains("12 points")
+    assert hits[0u64].meta.contains("github.com/whatsapp")
+    assert hits[0u64].meta.contains("kstatz12")
+}
+
+test "man.archlinux search parses manpage titles, descriptions and exact URLs" {
+    let html = r#"
+<ul>
+ <li><a href="/man/core/curl/curl.1.en">curl(1)</a> [en]</li>
+ <li><a href="/man/extra/bubblewrap/bwrap.1.en">bwrap(1)</a> [en]</li>
+</ul>
+<dl>
+ <dt><a href="/man/core/curl/curl.1.en">curl(1)</a> [en]</dt>
+ <dd><b>curl</b> - transfer a URL</dd>
+</dl>
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_man_archlinux(html, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "man-arch"
+    assert hits[0u64].title == "curl(1)"
+    assert hits[0u64].urls[0u64] == "https://man.archlinux.org/man/core/curl/curl.1.en"
+    assert hits[0u64].snippet == "curl - transfer a URL"
+    assert hits[1u64].title == "bwrap(1)"
+    assert hits[1u64].urls[0u64] == "https://man.archlinux.org/man/extra/bubblewrap/bwrap.1.en"
+    let capped: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_man_archlinux(html, 1u64, mut capped)
+    assert capped.len() == 1u64
+    assert capped[0u64].title == "curl(1)"
+}
+
+test "docs.rs release search parses crate name, version and description" {
+    let html = r#"
+<a href="/about">About</a>
+<li><a href="/tokio/latest/tokio/" class="release"><div class="pure-g"><div class="pure-u-1 pure-u-sm-6-24 pure-u-md-5-24 name">tokio-1.55.1</div><div class="pure-u-1 pure-u-sm-14-24 pure-u-md-16-24 description"
+ title="An event-driven, non-blocking I/O platform.
+">An event-driven, non-blocking I/O platform.
+</div></div></a></li>
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_docsrs(html, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].source == "docs-rs"
+    assert hits[0u64].title == "tokio"
+    assert hits[0u64].urls[0u64] == "https://docs.rs/tokio/latest/tokio/"
+    assert hits[0u64].meta.contains("1.55.1")
+    assert hits[0u64].snippet.contains("event-driven")
+}
+
+test "huggingface papers parse into arxiv hits with upvotes and clean summaries" {
+    let json = r#"[{"paper":{
+        "id":"2501.12948",
+        "title":"DeepSeek-R1: Incentivizing Reasoning Capability\n  via Reinforcement Learning",
+        "summary":"We introduce our first-generation reasoning models.",
+        "upvotes":459,"publishedAt":"2025-01-22T15:19:35.000Z"
+    }},{"paper":{"id":"","title":"No id"}}]"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_hf_papers(json, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].source == "hf-papers"
+    assert hits[0u64].title == "DeepSeek-R1: Incentivizing Reasoning Capability via Reinforcement Learning"
+    assert hits[0u64].urls[0u64] == "https://arxiv.org/abs/2501.12948"
+    assert hits[0u64].popularity == 459u64
+    assert hits[0u64].meta.contains("2025")
+    assert hits[0u64].meta.contains("459 upvotes")
+    assert hits[0u64].snippet == "We introduce our first-generation reasoning models."
 }

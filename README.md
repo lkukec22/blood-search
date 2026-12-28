@@ -6,6 +6,7 @@ daemon and an MCP server, all over free public APIs that need no keys.
 ```
 blood-search "raft consensus"                 # Markdown, up to 15 distinct sites
 blood-search fetch https://example.com --max-chars=4000  # one page as Markdown
+blood-search fetch https://curl.se/docs/curl.1.html --find=--proto  # jump to keyword context
 blood-search serve --bind 127.0.0.1:8888      # SearXNG JSON on localhost
 blood-search mcp                              # MCP server on stdio
 ```
@@ -16,10 +17,10 @@ blood-search mcp                              # MCP server on stdio
   answers the shape clients already parse, so anything pointed at a SearXNG instance works.
 * **MCP server.** Five tools over JSON-RPC 2.0 on stdio: `search_web`, `search_papers`,
   `search_blogs`, `search_code`, `fetch_smart`.
-* **19 free, key-less sources.** Wikipedia, Wikidata, DuckDuckGo Instant Answer, Wiby, Hacker News
+* **21 free, key-less sources.** Wikipedia, Wikidata, DuckDuckGo Instant Answer, Hacker News
   (Algolia), Lobsters, StackOverflow, Unix & Linux SE, GitHub repositories, GitHub issues/PRs, MDN,
-  ArchWiki, crates.io, npm, Marginalia, OpenAlex, arXiv, Crossref and EuropePMC — routed per
-  category and asked in parallel.
+  ArchWiki, man.archlinux.org, docs.rs, crates.io, npm, Marginalia, OpenAlex, arXiv, Crossref,
+  EuropePMC and Hugging Face Papers — routed per category and asked in parallel.
 * **Exact result caps.** Markdown output returns at most 15 hits; JSON (`--json`, `--compact` or
   `/search?format=json`) accepts `limit` 1-40 (default 20).
 * **Real dedup, not a list of ten GitHub links.** URLs are canonicalized (scheme, `www.` normalized
@@ -28,10 +29,15 @@ blood-search mcp                              # MCP server on stdio
 * **Query-term reranking, so filler cannot win.** Every merged row is scored on how many distinct
   query tokens its title (18 each), URL (10 each) and snippet (5 each) contain, and a row that
   shares *no* token with the query is demoted by 40 points — no engine's off-topic rank-1 answer
-  outranks an on-topic hit from a weaker source. MDN is `it`-only for the same reason: it only
-  knows web-platform pages.
-* **SSRF-safe `fetch_smart`.** One public page as Markdown with `curl` plus optional `pdftotext`.
-  Firecrawl is **100% optional and not a dependency**: it is only tried when you set
+  outranks an on-topic hit from a weaker source. Popularity (stars, citations, votes, points,
+  downloads, upvotes) adds a capped logarithmic boost, accepted answers add +8, canonical docs
+  hosts add +12, exact man-page stems (`curl(1)`, `bwrap(1)`, `git-worktree(1)`) add +16 and exact
+  docs.rs crate stems (`tokio`) add +12. MDN is intent-routed in `it`: it joins web questions but
+  never Rust/CLI ones.
+* **SSRF-safe `fetch_smart`, with keyword jump.** One public page as Markdown with `curl` plus
+  optional `pdftotext`. `--find=TERM` (MCP `find`) searches the full page case-insensitively and
+  returns up to three context windows, so a 260 KB man page answers `--proto` immediately. Firecrawl
+  is **100% optional and not a dependency**: it is only tried when you set
   `BLOOD_SEARCH_FIRECRAWL_URL`. Loopback, RFC1918, link-local, CGNAT and IPv6 literals are refused
   before any socket is opened.
 
@@ -59,11 +65,12 @@ Search from the shell:
 ```sh
 ./blood-search "postgres index bloat"              # Markdown, human or agent reading
 ./blood-search --json "raft consensus" --limit 20  # lean SearXNG-compatible JSON
-./blood-search --compact --cat=it "borrow checker" # 80-char snippets, IT sources
+./blood-search --compact --cat=it "borrow checker" # 120-char snippets, IT sources
 ./blood-search --cat=science "sparse attention"    # OpenAlex + arXiv + Crossref + EuropePMC
 ./blood-search --cat=blogs "rust async runtime"    # Hacker News + Lobsters + Marginalia
 ./blood-search --cat=facts "Raft consensus"        # Wikipedia + Wikidata
 ./blood-search fetch https://example.com/doc --max-chars=4000  # one public page as Markdown
+./blood-search fetch https://example.com/manpage --find=--proto  # keyword context windows
 ```
 
 Run the daemon and check it:
@@ -138,7 +145,7 @@ Read that honestly, in both directions:
   `bitemporal knowledge graph`, which is what made the top-4 unusable before.
 
 The latency gap is the deliberate trade: the fast categories hold every engine to a 2.5 s budget,
-science holds its upstreams to 2.0 s (Crossref 1.4 s), Marginalia to 1.5 s, and each category asks
+science holds its upstreams to 2.0 s (Crossref 1.4 s), Marginalia to 2.0 s, and each category asks
 fewer, higher-signal sources — which is what keeps the binary small, the payload lean and the second
 request free.
 
@@ -158,10 +165,10 @@ the same Markdown table with every row labelled by its actual category.
 
 | `--cat` | Sources |
 | --- | --- |
-| `general` (default) | Wikipedia, DuckDuckGo Instant Answer, Wiby, Hacker News, Lobsters, StackOverflow, GitHub repositories, GitHub issues/PRs (no arXiv) |
-| `it` | GitHub repositories, GitHub issues/PRs, StackOverflow, MDN, crates.io, npm, Unix & Linux SE, ArchWiki |
-| `science` | OpenAlex, arXiv, Crossref, EuropePMC (2.0 s budget, Crossref 1.4 s) |
-| `blogs` | Hacker News, Lobsters, Marginalia (1.5 s budget) |
+| `general` (default) | Wikipedia, DuckDuckGo Instant Answer, Hacker News, Lobsters, StackOverflow, GitHub repositories, GitHub issues/PRs (no arXiv); man.archlinux.org for CLI/Linux/systems queries |
+| `it` | GitHub repositories, GitHub issues/PRs, StackOverflow, Unix & Linux SE, ArchWiki, man.archlinux.org; MDN and npm for web/JS queries; docs.rs and crates.io for Rust queries |
+| `science` | OpenAlex, arXiv, Crossref, EuropePMC, Hugging Face Papers (2.0 s budget, Crossref 1.4 s, HF Papers 1.8 s) |
+| `blogs` | Hacker News, Lobsters, Marginalia (HN/Lobsters 2.5 s, Marginalia 2.0 s budget) |
 | `facts` | Wikipedia, Wikidata |
 
 ## Security defaults and environment variables
@@ -183,7 +190,7 @@ Defaults worth knowing:
   literals, credentials in the URL, and every private, loopback, link-local, CGNAT, multicast and
   reserved IPv4 range.
 * Upstream requests are bounded: gzip accepted, 1.5 s connect, 2.5 s total for fast engines,
-  science 2.0 s (Crossref 1.4 s), Marginalia 1.5 s. A dead source is simply absent from the answer.
+  science 2.0 s (Crossref 1.4 s), Marginalia 2.0 s. A dead source is simply absent from the answer.
 * No keys, no accounts, no telemetry. Outbound traffic is the public search APIs above, plus your
   own Firecrawl instance only if you explicitly opt in with `BLOOD_SEARCH_FIRECRAWL_URL`.
 
