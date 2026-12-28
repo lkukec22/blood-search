@@ -5,7 +5,7 @@
 <h1 align="center">blood-search</h1>
 
 <p align="center">
-  Fast, zero-key web search for developers and AI agents — in one native <a href="https://github.com/anomalyco/blood">Blood</a> binary.
+  Fast, zero-key web search for developers and AI agents in one native <a href="https://github.com/anomalyco/blood">Blood</a> binary.
 </p>
 
 Use it as a **CLI**, a **SearXNG-compatible HTTP server**, or an **MCP server** over 21 free public sources plus Exa's free MCP endpoint. No Python, no Docker, no API keys required.
@@ -129,4 +129,4 @@ Measured on 8 queries (`limit=20`, reproduced with `python3 bench/bench.py --bin
 blood check && blood test && bandage && blood build -o blood-search
 ```
 
-MIT License — 2026 Luka Kukec. See [LICENSE](LICENSE).
+MIT License, 2026 Luka Kukec. See [LICENSE](LICENSE).

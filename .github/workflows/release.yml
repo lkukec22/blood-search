@@ -98,6 +98,6 @@ jobs:
           else
             gh release create "$TAG" blood-search-* SHA256SUMS.txt \
               --repo "$REPO" \
-              --title "$TAG — blood-search" \
+              --title "$TAG: blood-search" \
               --generate-notes
           fi

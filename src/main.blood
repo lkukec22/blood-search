@@ -13,7 +13,7 @@ const DEFAULT_BIND: str = "127.0.0.1:8888"
 
 pub fn usage_text() -> str {
     std.text.join([
-        "blood-search ${VERSION} — zero-key web search in one pure-Blood binary",
+        "blood-search ${VERSION}: zero-key web search in one pure-Blood binary",
         "",
         "Usage: blood-search <query> [--json|--compact|--cat=CAT|--limit=N]",
         "       blood-search search <query> [--json|--compact|--cat=CAT|--limit=N]",
