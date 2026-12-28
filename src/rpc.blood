@@ -117,7 +117,7 @@ pub fn search_code(query: str, limit: u64) -> str
     blood_search.sources.search_tool("search_code", query, limit, "it")
 }
 
-/// The general fan-out: seven fast engines merged into distinct sites.
+/// The general fan-out: six fast engines merged into distinct sites.
 pub fn search_web(query: str, limit: u64, categories: str) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     blood_search.sources.search_tool("search_web", query, limit, categories)
@@ -162,7 +162,7 @@ fn search_schema(name: str, desc: str) -> str {
 
 /// `search_web` takes the same shape plus a `categories` knob (science, it or general).
 fn search_web_schema() -> str {
-    "{\"name\":\"search_web\",\"description\":\"Free general web search across Hacker News and Lobsters external articles, GitHub repositories, StackOverflow, arXiv, Wikipedia and MDN at once. Results are canonicalized, de-duplicated across engines, capped at two per host and merged into distinct sites.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":15,\"default\":8,\"description\":\"Distinct sites to return (max 15)\"},\"categories\":{\"type\":\"string\",\"enum\":[\"general\",\"science\",\"it\"],\"default\":\"general\",\"description\":\"Which engine set to fan out over\"}}}}"
+    "{\"name\":\"search_web\",\"description\":\"Free general web search across Hacker News and Lobsters external articles, GitHub repositories, StackOverflow, arXiv and Wikipedia at once. Results are canonicalized, de-duplicated across engines, ranked by query-term relevance, capped at two per host and merged into distinct sites.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":15,\"default\":8,\"description\":\"Distinct sites to return (max 15)\"},\"categories\":{\"type\":\"string\",\"enum\":[\"general\",\"science\",\"it\"],\"default\":\"general\",\"description\":\"Which engine set to fan out over\"}}}}"
 }
 
 pub fn tool_schemas_json() -> str {

@@ -213,19 +213,21 @@ test "categories route to their own engine sets" {
     assert it[0u64].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
     assert blood_search.sources.timeout_s_for("it") == 3u64
 
-    // Seven fast engines, all in one wave: HN and Lobsters bring external open-web articles,
-    // Crossref is gone (it stalled at its ceiling and doubled the cold latency).
+    // Six fast engines, all in one wave: HN and Lobsters bring external open-web articles,
+    // Crossref is gone (it stalled at its ceiling and doubled the cold latency) and MDN is gone
+    // from `general` (it only knows web-platform pages, so it answered off-topic queries with
+    // `Django/Deployment`-style noise).
     let general = blood_search.sources.upstreams_for("", "raft", 8u64)
-    assert general.len() == 7u64
+    assert general.len() == 6u64
     assert general[0u64].engine == "hn"
     assert general[1u64].engine == "lobsters"
     assert general[2u64].engine == "github-repos"
     assert general[3u64].engine == "stackoverflow"
     assert general[4u64].engine == "arxiv"
     assert general[5u64].engine == "wikipedia"
-    assert general[6u64].engine == "mdn"
     for i in 0..general.len() {
         assert general[i].engine != "crossref"
+        assert general[i].engine != "mdn"
         assert general[i].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
     }
     assert general[1u64].accept == "text/html"
@@ -261,7 +263,7 @@ test "merge_hits drops rows whose URL cannot be opened" {
     hits.push(hit("mdn", "Relative", "/en-US/docs/Web/API/Window", ""))
     hits.push(hit("hn", "Schemeless", "news.ycombinator.com/item?id=1", ""))
     hits.push(hit("wikipedia", "Raft", "https://en.wikipedia.org/wiki/Raft", "algorithm"))
-    let rows = blood_search.sources.merge_hits(hits, "general")
+    let rows = blood_search.sources.merge_hits(hits, "raft", "general")
     assert rows.len() == 1u64
     assert rows[0u64].url == "https://en.wikipedia.org/wiki/Raft"
 }
@@ -311,7 +313,7 @@ test "one canonical URL from two engines merges into one boosted row" {
     hits.push(hit("arxiv", "Raft explained", "http://arxiv.org/abs/2401.1/", "consensus"))
     hits.push(hit("hackernews", "Raft explained (dup)", "https://arxiv.org/abs/2401.1?utm_source=hn", ""))
     hits.push(hit("wikipedia", "Raft", "https://en.wikipedia.org/wiki/Raft", "algorithm"))
-    let rows = blood_search.sources.merge_hits(hits, "general")
+    let rows = blood_search.sources.merge_hits(hits, "raft", "general")
     assert rows.len() == 2u64
     assert rows[0u64].url == "https://arxiv.org/abs/2401.1"
     assert rows[0u64].engines.len() == 2u64
@@ -320,7 +322,7 @@ test "one canonical URL from two engines merges into one boosted row" {
     // Convergence is a ranking signal: two engines beat a single one of equal weight.
     let same: Vec<blood_search.fetch.SearchHit> = Vec.new()
     same.push(hit("hackernews", "Only HN", "https://example.org/only", ""))
-    let single = blood_search.sources.merge_hits(same, "general")
+    let single = blood_search.sources.merge_hits(same, "raft", "general")
     assert rows[0u64].score > single[0u64].score
     assert rows[0u64].category == "general"
     // A hit without a URL cannot be cited and never becomes a row.
@@ -328,7 +330,7 @@ test "one canonical URL from two engines merges into one boosted row" {
     bare.push(blood_search.fetch.SearchHit {
         source: "wikipedia".clone(), title: "No URL".clone(), meta: "".clone(), snippet: "".clone(), urls: Vec.new(),
     })
-    assert blood_search.sources.merge_hits(bare, "general").is_empty()
+    assert blood_search.sources.merge_hits(bare, "raft", "general").is_empty()
 }
 
 /// Ten GitHub links and four other sites: the diversity cap must float the other sites up.
@@ -346,7 +348,8 @@ fn crowded() -> Vec<blood_search.fetch.SearchHit> {
 
 test "the host cap demotes overflow hits behind unique domains" {
     let hits = crowded()
-    let merged = blood_search.sources.merge_hits(hits, "general")
+    // An empty query keeps this test on the diversity pass alone, with no relevance in play.
+    let merged = blood_search.sources.merge_hits(hits, "", "general")
     assert merged.len() == 14u64
     let rows = blood_search.sources.diversify(mut merged, 2u64, 8u64)
     assert rows.len() == 8u64
@@ -370,10 +373,10 @@ test "the host cap demotes overflow hits behind unique domains" {
     assert hosts.len() == 5u64
     // A zero cap means "no cap", and a cap smaller than the overflow still trims.
     let hits2 = crowded()
-    let merged2 = blood_search.sources.merge_hits(hits2, "general")
+    let merged2 = blood_search.sources.merge_hits(hits2, "", "general")
     assert blood_search.sources.diversify(mut merged2, 2u64, 0u64).len() == 14u64
     let hits3 = crowded()
-    let merged3 = blood_search.sources.merge_hits(hits3, "general")
+    let merged3 = blood_search.sources.merge_hits(hits3, "", "general")
     assert blood_search.sources.diversify(mut merged3, 2u64, 3u64).len() == 3u64
 }
 
@@ -439,7 +442,7 @@ test "the result count and quoting survive the wire format" {
 }
 
 test "merged rows render as two crisp Markdown lines per hit" {
-    let merged = blood_search.sources.merge_hits(crowded(), "general")
+    let merged = blood_search.sources.merge_hits(crowded(), "raft", "general")
     let rows = blood_search.sources.diversify(mut merged, 2u64, 6u64)
     let hits = blood_search.sources.to_search_hits(rows)
     assert hits.len() == 6u64
@@ -454,3 +457,61 @@ test "merged rows render as two crisp Markdown lines per hit" {
     assert numbered == 6u64
 }
 
+test "query tokens drop stop words, short words and duplicates" {
+    let tokens = blood_search.sources.query_tokens("  SQLite FTS5 BM25  for the a an of in to and or is on with  ")
+    assert tokens.len() == 3u64
+    assert tokens.contains("sqlite")
+    assert tokens.contains("fts5")
+    assert tokens.contains("bm25")
+    assert !tokens.contains("for")
+    assert !tokens.contains("with")
+    // Punctuation separates words, and a trailing word with no separator still counts.
+    let dashed = blood_search.sources.query_tokens("bitemporal knowledge-graph memory")
+    assert dashed.len() == 4u64
+    assert dashed.contains("knowledge")
+    assert dashed.contains("graph")
+    assert dashed.contains("memory")
+    assert blood_search.sources.query_tokens("").is_empty()
+}
+
+test "an on-topic hit outranks a zero-overlap engine top hit" {
+    // The real pollution: MDN answers `sqlite fts5 bm25` with Django/Deployment, ranked #1 by MDN
+    // itself. It shares not one query token, so relevance has to demote it below a real match.
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("mdn", "Django/Deployment", "https://developer.mozilla.org/en-US/docs/Learn/Server-side/Django/Deployment", "Deploying a Django application to a server."))
+    hits.push(hit("hn", "SQLite FTS5 full-text search", "https://example.org/sqlite-fts5", "BM25 ranking and prefix queries for fts5."))
+    // MDN outranks Hacker News on engine weight alone, so the flip is the relevance score's doing.
+    assert blood_search.sources.engine_weight("mdn") > blood_search.sources.engine_weight("hn")
+    let merged = blood_search.sources.merge_hits(hits, "sqlite fts5 bm25", "general")
+    assert merged.len() == 2u64
+    let rows = blood_search.sources.diversify(mut merged, 2u64, 2u64)
+    assert rows[0u64].url == "https://example.org/sqlite-fts5"
+    assert rows[0u64].engine == "hn"
+    assert rows[0u64].score > rows[1u64].score
+    // The noise row keeps its slot but carries the penalty: -40 from weight 24 and rank bonus 8.
+    assert rows[1u64].url == "https://developer.mozilla.org/en-US/docs/Learn/Server-side/Django/Deployment"
+    assert rows[1u64].score == 0u64
+    // Swap in a query the MDN page does match: it earns the boost again and leads.
+    let hits2: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits2.push(hit("mdn", "Django/Deployment", "https://developer.mozilla.org/en-US/docs/Learn/Server-side/Django/Deployment", "Deploying a Django application to a server."))
+    hits2.push(hit("hn", "SQLite FTS5 full-text search", "https://example.org/sqlite-fts5", "BM25 ranking and prefix queries for fts5."))
+    let merged2 = blood_search.sources.merge_hits(hits2, "django deployment", "general")
+    let rows2 = blood_search.sources.diversify(mut merged2, 2u64, 2u64)
+    assert rows2[0u64].engine == "mdn"
+    assert rows2[0u64].score > rows2[1u64].score
+}
+
+test "mdn is in the it category only" {
+    let it = blood_search.sources.upstreams_for("it", "javascript array", 8u64)
+    let general = blood_search.sources.upstreams_for("general", "javascript array", 8u64)
+    let it_mdn: u64 = 0u64
+    for i in 0..it.len() {
+        if it[i].engine == "mdn" { it_mdn = it_mdn + 1u64 }
+    }
+    let general_mdn: u64 = 0u64
+    for i in 0..general.len() {
+        if general[i].engine == "mdn" { general_mdn = general_mdn + 1u64 }
+    }
+    assert it_mdn == 1u64
+    assert general_mdn == 0u64
+}

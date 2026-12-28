@@ -21,6 +21,11 @@ blood-search mcp                              # MCP server on stdio
 * **Real dedup, not a list of ten GitHub links.** URLs are canonicalized (scheme, `www.`, tracking
   parameters, trailing slash), merged across engines with a convergence boost, then capped at two
   results per host so a page of 20 spans many sites.
+* **Query-term reranking, so filler cannot win.** Every merged row is scored on how many distinct
+  query tokens its title (18 each), URL (10 each) and snippet (5 each) contain, and a row that
+  shares *no* token with the query is demoted by 40 points — no engine's off-topic rank-1 answer
+  outranks an on-topic hit from a weaker source. MDN is `it`-only for the same reason: it only
+  knows web-platform pages.
 * **SSRF-safe `fetch_smart`.** One public page as Markdown: local Firecrawl first, then `curl` plus
   `pdftotext`. Loopback, RFC1918, link-local, CGNAT and IPv6 literals are refused before any socket
   is opened.
@@ -87,6 +92,11 @@ image with its default engine set. Reproduce it with `bench/bench.py` (see below
 | Blood search (compact=1) | 1764 ms | 5.3 KB/q | 20 hits | 10.8 unique hosts | 271 B/hit | 100% valid | 6.9 MB RAM |
 | Default SearXNG (Docker, cold) | 286 ms | 17.4 KB/q | 20 hits | 17.9 unique hosts | 889 B/hit | 100% valid | 97.8 MB RAM |
 | Default SearXNG (Docker, repeat) | 283 ms | 17.3 KB/q | 20 hits | 18.4 unique hosts | 888 B/hit | 100% valid | 97.8 MB RAM |
+| OpenCode `websearch` (LLM + Exa) | 4851 ms | 1.5 KB/q | 4.5 hits | 3.8 unique hosts | 333 B/hit | not measured | cloud (n/a) |
+
+The OpenCode row is a head-to-head run of the same query set through OpenCode's `websearch` tool
+rather than `bench/bench.py`: it is LLM-planned and Exa-backed, so it is not a cold HTTP fan-out and
+the script cannot reproduce it. Everything else in the table is `bench/bench.py`.
 
 Read that honestly, in both directions:
 
@@ -97,6 +107,14 @@ Read that honestly, in both directions:
   smaller payloads (3.3x with `--compact`), and a repeat of the same question is 1400x faster
   (0.2 ms against 283 ms) because it is answered straight out of a 128-entry RAM tier — no engine
   is contacted at all.
+* **Against OpenCode, the win is speed, volume and cost; the loss is neural recall.** 2x faster cold
+  (2245 ms against 4851 ms), 24,000x faster on a repeat (0.2 ms against 4851 ms), 4x more hits (20
+  against 4.5), 2x more distinct sites (10.8 against 3.8), $0 in API spend and 6.9 MB of RAM instead
+  of a cloud round-trip. Honestly: an LLM-planned, Exa-backed search still surfaces curated blog
+  landing pages that pure token overlap cannot find, so 4.5 hand-picked hits can read better than 20
+  keyword matches on a fuzzy question. What the query-term rerank above does buy is the other half —
+  no more `Django/Deployment` for `sqlite fts5 bm25`, and no more `Array.prototype.map` for
+  `bitemporal knowledge graph`, which is what made the top-4 unusable before.
 
 The latency gap is the deliberate trade: the fast categories hold every engine to a 2.5 s budget
 and ask fewer, higher-signal sources, which is what keeps the binary small, the payload lean and the
@@ -117,7 +135,7 @@ Markdown table.
 
 | `--cat` | Sources |
 | --- | --- |
-| `general` (default) | Hacker News, Lobsters, GitHub repositories, StackOverflow, arXiv, Wikipedia, MDN |
+| `general` (default) | Hacker News, Lobsters, GitHub repositories, StackOverflow, arXiv, Wikipedia |
 | `it` | GitHub repositories, GitHub issues/PRs, StackOverflow, MDN, crates.io, npm |
 | `science` | OpenAlex, arXiv, Crossref, EuropePMC |
 | `blogs` | Hacker News, Marginalia |
@@ -152,10 +170,10 @@ src/main.blood        CLI: search, serve, mcp, --help, --version
 src/util.blood        lowercase, env, clock, hex, UTF-8 truncation, URL normalization, JSON helpers
 src/cache.blood       disk TTL cache plus the 128-entry in-memory tier
 src/fetch.blood       curl, the SSRF guard, upstream parsers, fetch_smart
-src/sources.blood     source routing, ranking, canonical dedup, host diversity, wire JSON
+src/sources.blood     source routing, query relevance reranking, canonical dedup, host diversity
 src/serve.blood       HTTP/1.1 server, worker threads, shared RAM cache
 src/rpc.blood         JSON-RPC 2.0 framing, MCP tool schemas and dispatch
-src/*_tests.blood     68 tests
+src/*_tests.blood     73 tests
 bench/bench.py        reproducible benchmark against SearXNG
 ```
 
@@ -163,7 +181,7 @@ bench/bench.py        reproducible benchmark against SearXNG
 
 ```sh
 blood check                     # types and effect wiring
-blood test                      # 68 tests
+blood test                      # 73 tests
 bandage                         # dead code, duplication, complexity
 blood build -o blood-search
 ```

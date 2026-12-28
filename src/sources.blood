@@ -16,6 +16,15 @@ const CONVERGE_BOOST: u64 = 6u64
 const PER_ENGINE_MIN: u64 = 4u64
 const PER_ENGINE_MAX: u64 = 12u64
 const RANK_SPAN: u64 = 8u64
+/// Query-token relevance weights: a title match says the most, a URL next, a snippet least.
+const RELEVANCE_TITLE: u64 = 18u64
+const RELEVANCE_URL: u64 = 10u64
+const RELEVANCE_CONTENT: u64 = 5u64
+/// A row sharing no token with the query is noise: demoted far enough that an engine's own rank-1
+/// filler can never outrank an on-topic page from a weaker engine.
+const IRRELEVANT_PENALTY: u64 = 40u64
+/// Query tokens shorter than this ("a", "is", "of") carry no topic and are dropped.
+const TOKEN_MIN_LEN: u64 = 2u64
 
 /// One unified result: a canonical URL, every engine that returned it, and its ranking weight.
 pub struct Merged {
@@ -185,13 +194,16 @@ pub fn blog_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
     ]
 }
 
-/// Seven fast engines in one parallel wave. Hacker News and Lobsters contribute *external*
-/// open-web articles (blogs, docs, papers, repos), the rest reference pages, repos and Q&A; no
-/// single host can then dominate the page.
+/// Six fast engines in one parallel wave. Hacker News and Lobsters contribute *external* open-web
+/// articles (blogs, docs, papers, repos), the rest reference pages, repos and Q&A; no single host
+/// can then dominate the page.
 ///
 /// Crossref is deliberately absent: it stalls past its budget on this host, and one slow engine
 /// would hold the whole fan-out at the 2.5 s ceiling. It stays in `science`, where its journals
-/// are the point and the 3.5 s ceiling applies.
+/// are the point and the 3.5 s ceiling applies. MDN is absent for the same reason in a different
+/// direction: it only knows web-platform pages, so on `sqlite fts5 bm25` or `bitemporal knowledge
+/// graph` it answers with whatever vaguely matches (`Django/Deployment`) and pollutes the page. It
+/// stays in `it`, where JavaScript/CSS/HTTP queries are exactly what it is for.
 pub fn general_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
     [
         fast_json_up("hn", hackernews_url(q.clone(), n)),
@@ -199,8 +211,7 @@ pub fn general_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         fast_up("github-repos", github_repos_url(q.clone(), n), "application/vnd.github+json"),
         fast_json_up("stackoverflow", stackoverflow_url(q.clone(), n)),
         fast_up("arxiv", arxiv_url(q.clone(), n), "application/atom+xml"),
-        fast_json_up("wikipedia", wikipedia_url(q.clone(), n)),
-        fast_json_up("mdn", mdn_url(q, n)),
+        fast_json_up("wikipedia", wikipedia_url(q, n)),
     ]
 }
 
@@ -611,9 +622,92 @@ fn rank_bonus(pos: u64) -> u64 {
     RANK_SPAN - pos
 }
 
+// ---------------------------------------------------------------- query relevance
+
+fn word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn stop_word(tok: str) -> bool {
+    if tok == "a" || tok == "an" || tok == "the" || tok == "of" || tok == "in" { return true }
+    if tok == "to" || tok == "for" || tok == "and" || tok == "or" || tok == "is" { return true }
+    tok == "on" || tok == "with"
+}
+
+fn push_token(mut out: Vec<str>, move tok: str) {
+    if tok.len() < TOKEN_MIN_LEN { return }
+    if stop_word(tok.clone()) { return }
+    if out.contains(tok.clone()) { return }
+    out.push(tok)
+}
+
+/// The distinct topical words of a query: lowercased, two characters or more, stop words dropped and
+/// no duplicates. Deterministic and cheap — no tokenizer worth its dependencies is needed here.
+pub fn query_tokens(query: str) -> Vec<str> {
+    let low = blood_search.util.ascii_lower(query.trim().clone())
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let in_word = false
+    for i in 0..low.len() {
+        if word_byte(low.byte(i)) {
+            if !in_word { start = i; in_word = true }
+            continue
+        }
+        if in_word {
+            in_word = false
+            push_token(mut out, low[start..i].clone())
+        }
+    }
+    // A query ending in a word has no separator to flush it.
+    if in_word { push_token(mut out, low[start..low.len()].clone()) }
+    out
+}
+
+/// How many of `tokens` appear anywhere in `hay` (lowercased substring test: "fts5" matches
+/// "sqlite-fts5-bm25", which is exactly the URL shape that should count as on-topic).
+fn tokens_in(tokens: Vec<str>, hay: str) -> u64 {
+    if hay.is_empty() { return 0u64 }
+    let low = blood_search.util.ascii_lower(hay)
+    let n: u64 = 0u64
+    for i in 0..tokens.len() {
+        if low.contains(tokens[i].clone()) { n = n + 1u64 }
+    }
+    n
+}
+
+/// Weighted query-token overlap of one hit: title matches count 18, URL 10, content 5. Zero means
+/// the hit shares no word at all with the query — the noise signal `base_score` demotes.
+pub fn relevance_boost(tokens: Vec<str>, title: str, url: str, content: str) -> u64 {
+    if tokens.is_empty() { return 0u64 }
+    let in_title = tokens_in(tokens.clone(), title) * RELEVANCE_TITLE
+    let in_url = tokens_in(tokens.clone(), url) * RELEVANCE_URL
+    in_title + in_url + tokens_in(tokens, content) * RELEVANCE_CONTENT
+}
+
+/// The snippet a row shows, falling back to its metadata line when the source had none.
+fn content_of(move snippet: str, move meta: str) -> str {
+    if snippet.is_empty() { meta } else { snippet }
+}
+
+/// Engine weight and rank bonus, plus the query-token boost — or, for a hit that shares not one
+/// word with the query, the noise penalty. An empty query (no topical tokens) leaves the static
+/// engine ranking untouched rather than flattening every row to zero.
+fn base_score(tokens: Vec<str>, hit: blood_search.fetch.SearchHit, canon: str, pos: u64) -> u64 {
+    let base = engine_weight(hit.source.clone()) + rank_bonus(pos)
+    if tokens.is_empty() { return base }
+    let content = content_of(hit.snippet.clone(), hit.meta.clone())
+    let boost = relevance_boost(tokens, hit.title.clone(), canon, content)
+    if boost > 0u64 { return base + boost }
+    if base >= IRRELEVANT_PENALTY { return base - IRRELEVANT_PENALTY }
+    0u64
+}
+
 /// Merge every engine's rows into one row per canonical URL, boosting pages several engines agree
-/// on: convergence is the strongest relevance signal a free multi-engine search has.
-pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, category: str) -> Vec<Merged> {
+/// on: convergence is the strongest relevance signal a free multi-engine search has. On top of that
+/// each row carries a deterministic query-token score, so an off-topic top hit from a strong engine
+/// cannot sit above an on-topic one.
+pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category: str) -> Vec<Merged> {
+    let tokens = query_tokens(query)
     let first_at: std.Map<str, u64> = std.Map.new()
     let engines_of: std.Map<str, Vec<str>> = std.Map.new()
     let score_of: std.Map<str, u64> = std.Map.new()
@@ -626,11 +720,12 @@ pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, category: str) -> Vec
         // The output filter: a relative or schemeless URL is not a citation, so it is dropped here —
         // the one funnel both the wire format and the Markdown renderer go through.
         if !is_http_url(canon.clone()) { continue }
-        let key = blood_search.util.norm_url(canon)
+        let key = blood_search.util.norm_url(canon.clone())
         let engine = h.source.clone()
         let pos = ranks.lookup(engine.clone()) ?? 0u64
         ranks.insert(engine.clone(), pos + 1u64)
-        absorb(mut first_at, mut engines_of, mut score_of, mut order, key, i, engine, pos)
+        let base = base_score(tokens.clone(), h, canon, pos)
+        absorb(mut first_at, mut engines_of, mut score_of, mut order, key, i, engine, base)
     }
     materialize(hits, first_at, engines_of, score_of, order, category)
 }
@@ -644,7 +739,7 @@ fn absorb(
     key: str,
     at: u64,
     engine: str,
-    pos: u64,
+    base: u64,
 ) {
     match first_at.lookup(key.clone()) {
         .Some(_) => {
@@ -653,14 +748,14 @@ fn absorb(
             let more = many
             more.push(engine.clone())
             engines_of.insert(key.clone(), move more)
-            let base = score_of.lookup(key.clone()) ?? 0u64
-            score_of.insert(key.clone(), base + CONVERGE_BOOST)
+            let score = score_of.lookup(key.clone()) ?? 0u64
+            score_of.insert(key.clone(), score + CONVERGE_BOOST)
         },
         .None => {
             first_at.insert(key.clone(), at)
             let one: Vec<str> = [engine.clone()]
             engines_of.insert(key.clone(), move one)
-            score_of.insert(key.clone(), engine_weight(engine.clone()) + rank_bonus(pos))
+            score_of.insert(key.clone(), base)
             order.push(key.clone())
         },
     }
@@ -682,7 +777,7 @@ fn materialize(
         out.push(Merged {
             title: h.title.clone(),
             url: canon_url(h.urls[0u64].clone()),
-            content: if h.snippet.is_empty() { h.meta.clone() } else { h.snippet.clone() },
+            content: content_of(h.snippet.clone(), h.meta.clone()),
             engine: h.source.clone(),
             engines: engines_of.lookup(key.clone()) ?? Vec.new(),
             score: score_of.lookup(key) ?? 0u64,
@@ -759,7 +854,7 @@ fn wire_entry(row: Merged, compact: bool) -> str {
 pub fn render_wire_json(query: str, hits: Vec<blood_search.fetch.SearchHit>, category: str, limit: u64, compact: bool) -> str {
     let cat = normalize_category(category)
     let n = clamp_wire_limit(limit)
-    let rows = merge_hits(hits, cat.clone())
+    let rows = merge_hits(hits, query.clone(), cat.clone())
     let picked = diversify(mut rows, HOST_CAP, n)
     let parts: Vec<str> = Vec.new()
     for i in 0..picked.len() {
@@ -792,7 +887,7 @@ pub fn search_tool(name: str, query: str, limit: u64, category: str) -> str
     if blood_search.cache.get(name, key.clone()) is .Some(hit) { return hit }
     let n = blood_search.fetch.clamp_limit(limit)
     let cat = normalize_category(category)
-    let merged = merge_hits(collect_for(cat.clone(), key.clone(), n, blood_search.fetch.user_agent()), cat.clone())
+    let merged = merge_hits(collect_for(cat.clone(), key.clone(), n, blood_search.fetch.user_agent()), key.clone(), cat.clone())
     let rows = diversify(mut merged, HOST_CAP, n)
     let out = blood_search.fetch.render_hits(name, query, to_search_hits(rows), Vec.new())
     blood_search.cache.put(name, key, out.clone())
