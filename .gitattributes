@@ -1,0 +1,2 @@
+# Mark the optional Python benchmark script as vendored so GitHub doesn't label a Blood repo "Python 100%".
+bench/*.py linguist-vendored
