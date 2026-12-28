@@ -506,7 +506,8 @@ test "search_papers answers from the disk cache without any upstream call" {
             std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
         } {
             let canned = "## search_papers: raft\n\ncached body\n"
-            blood_search.cache.put("search_papers", "raft", canned.clone())
+            let key = blood_search.cache.variant_key("search_papers", "raft", "science", 3u64, false)
+            blood_search.cache.store_in(dir.clone(), key, canned.clone(), blood_search.util.now_epoch_s())
             // The cached text comes back verbatim; a live fan-out would take seconds and differ.
             assert blood_search.rpc.search_papers("raft", 3u64) == canned
             // The cache key is the trimmed query, so surrounding space is the same query.
@@ -710,4 +711,72 @@ test "fetch_smart_at slices cached text from offset and clamps max_chars" {
             assert out0.contains("0123456789")
         }
     }
+}
+
+test "year_of never traps on multi-byte utf8 and only keeps four ascii digits" {
+    assert blood_search.fetch.year_of("2024-01-22T18:00:00Z") == "2024"
+    assert blood_search.fetch.year_of(" 2007-01-01 ") == "2007"
+    assert blood_search.fetch.year_of("€€") == ""
+    assert blood_search.fetch.year_of("€2024") == ""
+    assert blood_search.fetch.year_of("20") == ""
+    assert blood_search.fetch.year_of("abcd-01-01") == ""
+}
+
+test "sanitize_multiline strips ANSI and control bytes but keeps newlines and tabs" {
+    let dirty = "\x1b[31mRED\x1b[0m\nline\tend\x07\x00\r\x1b]0;title\x07ok"
+    let clean = blood_search.fetch.sanitize_multiline(dirty)
+    assert clean == "RED\nline\tendok"
+    assert !clean.contains("\x1b")
+    assert !clean.contains("\x07")
+    assert clean.contains("\n")
+    assert clean.contains("\t")
+    assert blood_search.fetch.sanitize_multiline("") == ""
+}
+
+test "ipv6_problem rejects 6to4 and Teredo prefixes" {
+    let six = blood_search.fetch.ip_problem("2002:7f00:1::") ?? ""
+    assert six.contains("6to4")
+    let teredo = blood_search.fetch.ip_problem("2001:0::1") ?? ""
+    assert teredo.contains("Teredo")
+    assert blood_search.fetch.ip_problem("2001:0000:4136:e378:8000:63bf:3fff:fdd2").is_some()
+    assert blood_search.fetch.url_problem("http://[2002:7f00:1::]/").is_some()
+    assert blood_search.fetch.url_problem("http://[2001:0::1]/").is_some()
+    // Ordinary global unicast IPv6 remains public.
+    assert blood_search.fetch.ip_problem("2001:4860:4860::8888").is_none()
+}
+
+test "ssrf guard rejects hostnames starting with - or _" {
+    assert blood_search.fetch.url_problem("http://-evil.example.com/").is_some()
+    assert blood_search.fetch.url_problem("http://_evil.example.com/").is_some()
+    assert blood_search.fetch.url_problem("https://example.com/-ok-path").is_none()
+}
+
+test "curl argument vectors start with -q and isolate proxy and redirects" {
+    let get_args = blood_search.fetch.curl_get_args(
+        "https://example.com", "text/html", "ua", 1500u64, 2500u64
+    )
+    assert get_args.len() > 0u64
+    assert get_args[0u64] == "-q"
+
+    let post_args = blood_search.fetch.curl_post_json_args(
+        "https://example.com/v2/scrape", "{}", "ua"
+    )
+    assert post_args.len() > 0u64
+    assert post_args[0u64] == "-q"
+    assert post_args.contains("--max-redirs")
+    assert post_args.contains("0")
+    assert post_args.contains("--max-filesize")
+    assert post_args.contains("5242880")
+
+    let file_args = blood_search.fetch.curl_to_file_args(
+        "https://example.com", "/tmp/body", "/tmp/headers", "example.com", 443u64,
+        "93.184.216.34", "ua"
+    )
+    assert file_args.len() > 0u64
+    assert file_args[0u64] == "-q"
+    assert file_args.contains("--noproxy")
+    assert file_args.contains("*")
+    assert file_args.contains("--max-redirs")
+    assert file_args.contains("--proto-redir")
+    assert file_args.contains("=http,https")
 }

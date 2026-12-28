@@ -53,6 +53,21 @@ fn get(port: u16, target: str) -> str
     send_raw(port, request)
 }
 
+fn send_half_closed(port: u16, raw: str) -> str
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let timeout: Option<std.os.Timespec> = .None
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout)? } catch {
+        std.sys.IoError { .. } => std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout) ?? return "",
+    }
+    let _ = try { std.sys.Net.send(fd, std.bytes.of_str(raw))? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Net.shutdown_write(fd)? } catch { std.sys.IoError { .. } => () }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let _ = try { std.sys.Net.recv_upto(fd, mut rx, 65536u64)? } catch { std.sys.IoError { .. } => 0u64 }
+    let text = rx.to_str() ?? ""
+    std.sys.Net.close_quiet(move fd)
+    text
+}
+
 fn repeat_byte(b: u8, n: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(n)
     for _ in 0..n {
@@ -557,5 +572,112 @@ test "the router ignores extra searxng knobs and still answers" {
         )
         assert res.status == 200u16
         assert res.body == CANNED
+    }
+}
+
+test "parse_request requires an HTTP/1.x version and a single Host header" {
+    assert blood_search.serve.parse_request("GET /healthz\r\n\r\n").is_none()
+    assert blood_search.serve.parse_request("GET /healthz HTTP/2.0\r\n\r\n").is_none()
+    assert blood_search.serve.parse_request("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n\r\n").is_none()
+    assert blood_search.serve.parse_request("GET /healthz HTTP/1.0\r\n\r\n").is_some()
+    assert blood_search.serve.parse_request("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").is_some()
+}
+
+test "HEAD /search validates q but never fans out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cfg = blood_search.serve.ServeCfg {
+            workers: 1u64, max_conns: 0u64, cache_dir: "".clone(), user_agent: "ua".clone(),
+            canned_json: CANNED.clone(), limit: 8u64,
+        }
+        let mem = blood_search.serve.new_mem()
+        defer std.sync.Shared.release_mutex(move mem)
+        let missing = blood_search.serve.route(
+            blood_search.serve.Request { method: "HEAD", path: "/search", query: "format=json" }, cfg, mem
+        )
+        assert missing.status == 400u16
+        let head = blood_search.serve.route(
+            blood_search.serve.Request { method: "HEAD", path: "/search", query: "format=json&q=raft" }, cfg, mem
+        )
+        assert head.status == 200u16
+        assert head.body == ""
+        assert head.content_length == 0i64
+        let rendered = blood_search.serve.render(head)
+        assert rendered.contains("Content-Length: 0\r\n")
+        assert rendered.ends_with("\r\n\r\n")
+    }
+}
+
+test "a partial HTTP request times out with 408 and never runs /search" {
+    provide {
+        std.sys.Host,
+        std.sys.Threads = std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), blood_search.serve.listen_options())?
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        if port == 0u16 {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+            return
+        }
+        let spawned = std.sys.Thread.spawn(
+            move ServerArg { fd: move listener, canned: CANNED.clone(), max_conns: 1u64, timeout_s: 1u64 },
+            std.sys.Thread.Options {},
+            serve_two,
+        )
+        let handle = match spawned {
+            .Ok(t) => t,
+            .Err(e) => {
+                let dead = e.arg
+                std.sys.Net.close_quiet(move dead.fd)
+                assert false
+                return
+            },
+        }
+        let partial = send_raw(port, "GET /search?format=json&q=raft HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        assert partial.starts_with("HTTP/1.1 408 Request Timeout\r\n")
+        assert !partial.contains("200 OK")
+        assert !partial.contains("404 Not Found")
+        assert !partial.contains(CANNED)
+        assert std.sys.Thread.join(move handle) == 0u64
+    }
+}
+
+test "incomplete headers at EOF and duplicate Host headers return 400" {
+    provide {
+        std.sys.Host,
+        std.sys.Threads = std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), blood_search.serve.listen_options())?
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        if port == 0u16 {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+            return
+        }
+        let spawned = std.sys.Thread.spawn(
+            move ServerArg { fd: move listener, canned: CANNED.clone(), max_conns: 2u64 },
+            std.sys.Thread.Options {},
+            serve_two,
+        )
+        let handle = match spawned {
+            .Ok(t) => t,
+            .Err(e) => {
+                let dead = e.arg
+                std.sys.Net.close_quiet(move dead.fd)
+                assert false
+                return
+            },
+        }
+        let incomplete = send_half_closed(port, "GET /search?format=json&q=raft HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        assert incomplete.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        assert !incomplete.contains("200 OK")
+        assert !incomplete.contains("404 Not Found")
+        assert !incomplete.contains(CANNED)
+        let dup = send_raw(port, "GET /search?format=json&q=raft HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n\r\n")
+        assert dup.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        assert !dup.contains(CANNED)
+        assert std.sys.Thread.join(move handle) == 0u64
     }
 }

@@ -10,9 +10,12 @@ pub const MAX_FILES: u64 = 256u64
 pub const MEM_MAX: u64 = 128u64
 /// Disk eviction is amortized: the directory is scanned only once every this many writes.
 pub const EVICT_EVERY: u64 = 16u64
+/// A `!done` flight older than this is treated as a zombie and replaced by a new leader.
+pub const INFLIGHT_STALE_NS: u64 = 20_000_000_000u64
 const SUFFIX: str = ".cache"
 const PREFIX: str = "bs-"
 const EVICT_COUNTER: str = ".bs-evict-counter"
+const EVICT_LOCK: str = ".bs-evict.lock"
 
 /// One hot response held in RAM: the key, when it was stored, and its ready-to-send body.
 pub struct MemEntry {
@@ -27,6 +30,7 @@ pub struct FlightEntry {
     pub done: bool,
     pub body: str,
     pub waiters: u64,
+    pub started_ns: u64 = 0u64,
 }
 
 /// The single-flight coalescer state. `serve` keeps one inside its mutex-guarded `MemCache`, so
@@ -154,7 +158,12 @@ fn flight_index(f: view InFlight, key: str) -> Option<u64> {
 
 /// Join or start the flight for `key`. Only one caller gets role 0 and runs the upstream work;
 /// everyone else waits (role 1) or receives an already-completed result (role 2).
-pub fn inflight_enter(mut f: InFlight, key: str) -> FlightTicket {
+pub fn inflight_enter(mut f: InFlight, key: str) -> FlightTicket needs { std.sys.Clock } {
+    inflight_enter_at(mut f, key, std.sys.Clock.now())
+}
+
+/// `inflight_enter` with an explicit clock, so stale-row takeover is deterministic in tests.
+pub fn inflight_enter_at(mut f: InFlight, key: str, now_ns: u64) -> FlightTicket {
     let at = flight_index(f, key.clone())
     match at {
         .Some(i) => {
@@ -162,12 +171,26 @@ pub fn inflight_enter(mut f: InFlight, key: str) -> FlightTicket {
             if e.done {
                 return FlightTicket { role: 2u8, body: e.body.clone() }
             }
-            let updated = FlightEntry { key: e.key.clone(), done: false, body: e.body.clone(), waiters: e.waiters + 1u64 }
+            let stale = now_ns > e.started_ns && now_ns - e.started_ns > INFLIGHT_STALE_NS
+            if stale {
+                // A dead or stuck leader must never pin followers forever: replace the zombie
+                // row and promote this caller to a fresh leader.
+                let fresh = FlightEntry {
+                    key: key.clone(), done: false, body: "".clone(), waiters: 0u64, started_ns: now_ns
+                }
+                let _ = try { std.Vec.set(mut f.entries, i, fresh)? } catch { std.NotFound { .. } => () }
+                return FlightTicket { role: 0u8, body: "".clone() }
+            }
+            let updated = FlightEntry {
+                key: e.key.clone(), done: false, body: e.body.clone(), waiters: e.waiters + 1u64, started_ns: e.started_ns
+            }
             let _ = try { std.Vec.set(mut f.entries, i, updated)? } catch { std.NotFound { .. } => () }
             FlightTicket { role: 1u8, body: "".clone() }
         },
         .None => {
-            f.entries.push(FlightEntry { key: key.clone(), done: false, body: "".clone(), waiters: 0u64 })
+            f.entries.push(FlightEntry {
+                key: key.clone(), done: false, body: "".clone(), waiters: 0u64, started_ns: now_ns
+            })
             FlightTicket { role: 0u8, body: "".clone() }
         },
     }
@@ -191,7 +214,9 @@ pub fn inflight_finish(mut f: InFlight, key: str, body: str) {
             if e.waiters == 0u64 {
                 let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "".clone(), done: false, body: "".clone(), waiters: 0u64 }
             } else {
-                let updated = FlightEntry { key: e.key.clone(), done: true, body: body.clone(), waiters: e.waiters }
+                let updated = FlightEntry {
+                    key: e.key.clone(), done: true, body: body.clone(), waiters: e.waiters, started_ns: e.started_ns
+                }
                 let _ = try { std.Vec.set(mut f.entries, i, updated)? } catch { std.NotFound { .. } => () }
             }
         },
@@ -199,20 +224,29 @@ pub fn inflight_finish(mut f: InFlight, key: str, body: str) {
     }
 }
 
-/// A follower stopped waiting (after reading the result or timing out): release its slot and drop
-/// the completed row once the last waiter leaves.
+/// The leader failed or returned early without finishing: drop the row so no zombie pins waiters.
+pub fn inflight_abort(mut f: InFlight, key: str) {
+    match flight_index(f, key) {
+        .Some(i) => {
+            let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "".clone(), done: false, body: "".clone(), waiters: 0u64 }
+        },
+        .None => (),
+    }
+}
+
+/// A follower stopped waiting (after reading the result or timing out): release its slot, and
+/// never leave a `{done: false, waiters: 0}` zombie behind when the last waiter leaves.
 pub fn inflight_leave(mut f: InFlight, key: str) {
     match flight_index(f, key) {
         .Some(i) => {
             let e = f.entries[i].clone()
             if e.waiters > 1u64 {
-                let updated = FlightEntry { key: e.key.clone(), done: e.done, body: e.body.clone(), waiters: e.waiters - 1u64 }
+                let updated = FlightEntry {
+                    key: e.key.clone(), done: e.done, body: e.body.clone(), waiters: e.waiters - 1u64, started_ns: e.started_ns
+                }
                 let _ = try { std.Vec.set(mut f.entries, i, updated)? } catch { std.NotFound { .. } => () }
-            } else if e.done {
-                let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "".clone(), done: false, body: "".clone(), waiters: 0u64 }
             } else {
-                let updated = FlightEntry { key: e.key.clone(), done: false, body: e.body.clone(), waiters: 0u64 }
-                let _ = try { std.Vec.set(mut f.entries, i, updated)? } catch { std.NotFound { .. } => () }
+                let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "".clone(), done: false, body: "".clone(), waiters: 0u64 }
             }
         },
         .None => (),
@@ -382,9 +416,20 @@ fn remove_quiet(path: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
 }
 
-fn ensure_dir(dir: str) needs { std.sys.Fs } {
-    let exists = try { std.sys.Fs.exists(dir.clone())? } catch { std.sys.IoError { .. } => false }
-    if exists { return }
+fn ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let existing: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(dir.clone())?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match existing {
+        .Some(kind) => {
+            // Use an existing directory only when it is a real directory: a symlink or regular
+            // file at the cache path is refused instead of followed or overwritten.
+            return kind is .Dir
+        },
+        .None => (),
+    }
     let made = try {
         std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
         true
@@ -394,12 +439,21 @@ fn ensure_dir(dir: str) needs { std.sys.Fs } {
     if !made {
         let _ = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => () }
     }
+    let after: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(dir.clone())?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match after {
+        .Some(kind) => kind is .Dir,
+        .None => false,
+    }
 }
 
 /// Write one entry atomically (temp file in the same directory, then rename).
 pub fn store_in(dir: str, key: str, body: str, now_s: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     if dir.is_empty() || key.is_empty() || body.is_empty() { return }
-    ensure_dir(dir)
+    if !ensure_dir(dir) { return }
     let tmp = "${dir}/.${PREFIX}${key}.${std.sys.Process.pid()}-${blood_search.util.rand_hex(4u64)}.tmp"
     let target = entry_path(dir, key)
     let wrote = try {
@@ -422,8 +476,17 @@ pub fn store_in(dir: str, key: str, body: str, now_s: u64) needs { std.sys.Fs, s
     maybe_evict(dir)
 }
 
+struct EvictItem {
+    pub name: str,
+    pub mtime_ns: i64,
+}
+
 fn maybe_evict(dir: str) needs { std.sys.Fs } {
     let path = "${dir}/${EVICT_COUNTER}"
+    let lock = try { std.sys.Fs.lock_path("${dir}/${EVICT_LOCK}")? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    defer std.sys.Fs.Lock.release(move lock)
     let raw = try { std.sys.Fs.read_text(path.clone())? } catch {
         std.sys.IoError { .. } => "0".clone(),
         std.Malformed { .. } => "0".clone(),
@@ -434,19 +497,32 @@ fn maybe_evict(dir: str) needs { std.sys.Fs } {
     if next % EVICT_EVERY == 0u64 { evict(dir, MAX_FILES) }
 }
 
-/// Lazy eviction: keep at most `cap` of our own `bs-*.cache` files, dropping the extras the
-/// directory lists first; foreign files in a shared directory are never touched.
+/// Lazy eviction: keep at most `cap` of our own `bs-*.cache` files, dropping the oldest
+/// (mtime-first) extras; foreign files in a shared directory are never touched.
 pub fn evict(dir: str, cap: u64) needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => return }
-    let names: Vec<str> = Vec.new()
+    let items: Vec<EvictItem> = Vec.new()
     for i in 0..entries.len() {
         let name = entries[i].name.clone()
-        if name.starts_with(PREFIX) && name.ends_with(SUFFIX) { names.push(name) }
+        if name.starts_with(PREFIX) && name.ends_with(SUFFIX) {
+            let path = "${dir}/${name}"
+            let mtime_ns = try {
+                std.sys.Fs.stat(path.clone())?.modified.ns
+            } catch {
+                std.sys.IoError { .. } => 0i64,
+            }
+            items.push(EvictItem { name: name.clone(), mtime_ns })
+        }
     }
-    if names.len() <= cap { return }
-    let extra = names.len() - cap
+    if items.len() <= cap { return }
+    items.sort_unstable_by(|a: EvictItem, b: EvictItem| -> std.Ordering {
+        if a.mtime_ns < b.mtime_ns { return .Less }
+        if a.mtime_ns > b.mtime_ns { return .Greater }
+        std.text.cmp(a.name.clone(), b.name.clone())
+    })
+    let extra = items.len() - cap
     for i in 0..extra {
-        remove_quiet("${dir}/${names[i]}")
+        remove_quiet("${dir}/${items[i].name.clone()}")
     }
 }
 

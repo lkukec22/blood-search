@@ -271,3 +271,56 @@ test "rpc wire finishing propagates unresponsive_engines and skips caching failu
         assert blood_search.cache.lookup_in(dir, key3, now) == .Some(good_json)
     }
 }
+
+// ---------------------------------------------------------------- Round-2 regressions
+
+test "search_is_cached uses the exact variant_key search_tool stores under" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-cached")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
+        } {
+            let now = blood_search.util.now_epoch_s()
+            let key = blood_search.cache.variant_key("search_web", "raft", "general", 15u64, false)
+            blood_search.cache.store_in(dir.clone(), key, "cached-markdown".clone(), now)
+            let p = blood_search.SearchArgs {
+                query: "raft".clone(),
+                json: false,
+                compact: false,
+                category: "general".clone(),
+                limit: 20u64,
+            }
+            assert blood_search.search_is_cached(p.clone())
+            let other_cat = blood_search.SearchArgs {
+                query: "raft".clone(),
+                json: false,
+                compact: false,
+                category: "it".clone(),
+                limit: 20u64,
+            }
+            assert !blood_search.search_is_cached(other_cat)
+            let json_mode = blood_search.SearchArgs {
+                query: "raft".clone(),
+                json: true,
+                compact: false,
+                category: "general".clone(),
+                limit: 20u64,
+            }
+            assert !blood_search.search_is_cached(json_mode)
+        }
+    }
+}
+
+test "newline_index scans raw bytes even when UTF-8 is split" {
+    let valid = std.bytes.of_str("é\n")
+    assert blood_search.rpc.newline_index(valid) == .Some(2u64)
+    let split = std.bytes.Bytes.new()
+    split.push_byte(230u8)
+    split.push_byte(151u8)
+    split.push_byte(10u8)
+    assert blood_search.rpc.newline_index(split.view_of()) == .Some(2u64)
+    let none = std.bytes.of_str("no newline")
+    assert blood_search.rpc.newline_index(none).is_none()
+}

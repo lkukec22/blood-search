@@ -98,7 +98,6 @@ class Server:
     def __init__(self, binary, port, no_cache, workdir):
         env = dict(os.environ)
         env["BLOOD_SEARCH_CACHE_DIR"] = os.path.join(workdir, "cache-{0}".format(port))
-        env["BLOOD_SEARCH_SERVE_WORKERS"] = "4"
         if no_cache:
             env["BLOOD_SEARCH_NO_CACHE"] = "1"
         else:
@@ -332,13 +331,20 @@ def searxng_rss(base):
         return None
     if not stats:
         return None
-    size = stats.split("/")[0].strip()
+    return parse_mem_mb(stats.split("/")[0].strip())
+
+
+def parse_mem_mb(size):
+    """Parse a docker `MemUsage` component (KiB/MiB/GiB or KB/MB/GB) into MiB."""
     number = "".join(ch for ch in size if ch.isdigit() or ch == ".")
     try:
         value = float(number)
     except ValueError:
         return None
-    if size.upper().endswith("GIB"):
+    unit = size.strip().upper()
+    if unit.endswith("KIB") or unit.endswith("KB"):
+        value /= 1024.0
+    elif unit.endswith("GIB") or unit.endswith("GB"):
         value *= 1024.0
     return value
 

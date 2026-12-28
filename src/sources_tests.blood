@@ -880,3 +880,121 @@ test "collect_tracked_bodies only flags .None as unresponsive, not 0-hit 200s" {
     assert unresponsive.len() == 1u64
     assert unresponsive[0u64] == "ddg-instant"
 }
+
+// ---------------------------------------------------------------- Round-2 regressions
+
+test "arXiv multi-word queries are encoded once with no 20 prefix" {
+    let sci = blood_search.sources.science_upstreams("DeepSeek R1 GRPO", 8u64)
+    assert sci[1u64].engine == "arxiv"
+    assert sci[1u64].url.contains("search_query=all:deepseek+AND+all:r1+AND+all:grpo")
+    assert !sci[1u64].url.contains("20grpo")
+    assert !sci[1u64].url.contains("%2520")
+    // Non-arXiv science engines still get a once-encoded query.
+    assert sci[0u64].url.contains("search=DeepSeek%20R1%20GRPO")
+    assert sci[2u64].url.contains("query=DeepSeek%20R1%20GRPO")
+    assert sci[3u64].url.contains("query=DeepSeek%20R1%20GRPO")
+    let direct = blood_search.sources.arxiv_url("DeepSeek R1 GRPO", 8u64)
+    assert direct.contains("all:deepseek+AND+all:r1+AND+all:grpo")
+    assert !direct.contains("20grpo")
+}
+
+test "non-ASCII query tokens survive and rank matching titles" {
+    let tokens = blood_search.sources.query_tokens("Straße 日本語")
+    assert tokens.len() == 2u64
+    assert tokens.contains("straße")
+    assert tokens.contains("日本語")
+    let strasse = blood_search.sources.query_tokens("Straße")
+    assert blood_search.sources.relevance_boost(strasse, "Die Straße in Berlin", "", "") > 0u64
+    let nihongo = blood_search.sources.query_tokens("日本語")
+    assert blood_search.sources.relevance_boost(nihongo, "日本語 入門", "", "") > 0u64
+    let cyrillic = blood_search.sources.query_tokens("Москва")
+    assert cyrillic.len() == 1u64
+}
+
+test "single-char technical tokens and c++/c# tokenize cleanly" {
+    let single = blood_search.sources.query_tokens("c")
+    assert single.len() == 1u64
+    assert single.contains("c")
+    let two = blood_search.sources.query_tokens("r c")
+    assert two.len() == 2u64
+    assert two.contains("r")
+    let long = blood_search.sources.query_tokens("c programming language")
+    assert long.len() == 2u64
+    assert !long.contains("c")
+    let cpp = blood_search.sources.query_tokens("c++")
+    assert cpp.contains("c++")
+    let csharp = blood_search.sources.query_tokens("c#")
+    assert csharp.contains("c#")
+    // `site:` is a search operator, not a topical token; a leading `-` is stripped.
+    let site = blood_search.sources.query_tokens("site:github.com rust")
+    assert site.len() == 1u64
+    assert site.contains("rust")
+    let excluded = blood_search.sources.query_tokens("-rust async")
+    assert excluded.contains("rust")
+    assert excluded.contains("async")
+}
+
+test "title-only dedup is restricted to scholarly engines" {
+    let title = "A Very Long Shared Title About Consensus Protocols"
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("hn", title, "https://example.org/hn-story", "discussion"))
+    hits.push(hit("lobsters", title, "https://example.net/blog-post", "blog"))
+    let rows = blood_search.sources.merge_hits(hits, "consensus", "general")
+    assert rows.len() == 2u64
+
+    let papers: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    papers.push(hit("crossref", title, "https://doi.org/10.1000/a", "journal"))
+    papers.push(hit("europepmc", title, "https://europepmc.org/article/MED/1", "clinic"))
+    let prows = blood_search.sources.merge_hits(papers, "consensus", "science")
+    assert prows.len() == 1u64
+}
+
+test "is_dep_noise keeps legitimate bump and renovated topics" {
+    assert blood_search.sources.is_dep_noise("chore(deps): update lockfile")
+    assert blood_search.sources.is_dep_noise("build(deps): bump foo to 2.0")
+    assert blood_search.sources.is_dep_noise("[dependabot] bump x")
+    assert blood_search.sources.is_dep_noise("renovate[bot] update")
+    assert blood_search.sources.is_dep_noise("Renovate: pin action")
+    assert blood_search.sources.is_dep_noise("Bump tokio to 1.40")
+    assert !blood_search.sources.is_dep_noise("bump allocator design")
+    assert !blood_search.sources.is_dep_noise("renovated kitchen")
+    assert !blood_search.sources.is_dep_noise("Fix crash in parser")
+}
+
+test "is_arxiv_abs checks the host and the /abs/ path" {
+    assert blood_search.sources.is_arxiv_abs("https://arxiv.org/abs/2401.12345")
+    assert blood_search.sources.is_arxiv_abs("https://export.arxiv.org/abs/2401.12345")
+    assert blood_search.sources.is_arxiv_abs("https://arxiv.org:443/abs/2401.12345")
+    assert !blood_search.sources.is_arxiv_abs("https://evil.example/arxiv.org/abs/2401.12345")
+    assert !blood_search.sources.is_arxiv_abs("https://arxiv.org/pdf/2401.12345")
+    assert !blood_search.sources.is_arxiv_abs("https://notarxiv.org/abs/2401.12345")
+}
+
+test "host_of strips a port and host_family maps it" {
+    assert blood_search.sources.host_of("https://arxiv.org:443/abs/2401.1") == "arxiv.org"
+    assert blood_search.sources.host_of("https://www.Example.org:8443/x") == "example.org"
+}
+
+const ARCHWIKI_NO_WORDCOUNT: str = r#"
+{"query":{"search":[
+ {"title":"Curl (command)","snippet":"<span class=\"searchmatch\">curl</span> is a tool"}
+]}}
+"#
+
+test "archwiki encodes special chars and omits missing word counts" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_archwiki(ARCHWIKI_NO_WORDCOUNT, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].urls[0u64] == "https://wiki.archlinux.org/title/Curl_%28command%29"
+    assert !hits[0u64].meta.contains("0 words")
+}
+
+test "diversify treats per_host zero as uncapped" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("hn", "a", "https://a.example/x", ""))
+    hits.push(hit("hn", "b", "https://b.example/x", ""))
+    hits.push(hit("hn", "c", "https://c.example/x", ""))
+    let merged = blood_search.sources.merge_hits(hits, "", "general")
+    let rows = blood_search.sources.diversify(mut merged, 0u64, 0u64)
+    assert rows.len() == 3u64
+}

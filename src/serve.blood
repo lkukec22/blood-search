@@ -13,8 +13,10 @@ const DEFAULT_LIMIT: u64 = blood_search.sources.WIRE_DEFAULT_LIMIT
 /// Maximum decoded `q` parameter length accepted over HTTP.
 pub const MAX_Q_BYTES: u64 = 512u64
 const DEFAULT_IO_TIMEOUT_S: u64 = 5u64
+const HEADER_TIMEOUT_NS: u64 = 2_000_000_000u64
+const ACCEPT_ERROR_SLEEP_MS: i64 = 10i64
 const INFLIGHT_POLL_MS: i64 = 5i64
-const INFLIGHT_TIMEOUT_NS: u64 = 60_000_000_000u64
+const INFLIGHT_TIMEOUT_NS: u64 = 15_000_000_000u64
 
 // The process-wide hot cache: one shared, mutex-guarded in-memory tier every worker reads.
 // Its type is spelled out at each use: `std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>`.
@@ -245,6 +247,23 @@ pub fn query_param(query: str, key: str) -> Option<str> {
     .None
 }
 
+fn count_header(raw: str, want: str) -> u64 {
+    let lines = raw.lines()
+    let count: u64 = 0u64
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.trim().is_empty() { continue }
+        match try line.find(":") {
+            .Ok(c) => {
+                let name = blood_search.util.ascii_lower(line[0u64..c].trim().clone())
+                if name == want { count = count + 1u64 }
+            },
+            .Err(_) => (),
+        }
+    }
+    count
+}
+
 /// First value of a named request header (case-insensitive); empty when absent.
 pub fn header_value(raw: str, want: str) -> str {
     let lines = raw.lines()
@@ -264,7 +283,7 @@ pub fn header_value(raw: str, want: str) -> str {
     "".clone()
 }
 
-/// First request line of an HTTP/1.1 exchange, or `None` when it is not one.
+/// First request line of an HTTP/1.x exchange, or `None` when it is not one.
 pub fn parse_request(raw: str) -> Option<Request> {
     let head = if raw.contains("\r\n") {
         match try raw.find("\r\n") {
@@ -282,11 +301,17 @@ pub fn parse_request(raw: str) -> Option<Request> {
     let line = head.trim().clone()
     if line.is_empty() { return .None }
     let parts = line.split(" ")
-    if parts.len() < 2u64 { return .None }
+    if parts.len() < 3u64 { return .None }
     let method = parts[0u64].clone()
     if method.is_empty() { return .None }
     let target = parts[1u64].clone()
     if !target.starts_with("/") { return .None }
+    let version = parts[2u64].trim().clone()
+    if !version.starts_with("HTTP/1.") || version.len() != 8u64 { return .None }
+    let minor = version.byte(7u64)
+    if minor < 48u8 || minor > 57u8 { return .None }
+    // Duplicate Host headers are ambiguous and a smuggling/rebinding risk: reject the request.
+    if count_header(raw.clone(), "host") > 1u64 { return .None }
     let path = target.clone()
     let query = "".clone()
     match try target.clone().find("?") {
@@ -308,6 +333,7 @@ fn status_text(status: u16) -> str {
     if status == 403u16 { return "Forbidden" }
     if status == 404u16 { return "Not Found" }
     if status == 405u16 { return "Method Not Allowed" }
+    if status == 408u16 { return "Request Timeout" }
     if status == 414u16 { return "URI Too Long" }
     "OK"
 }
@@ -343,6 +369,15 @@ pub fn is_on(v: Option<str>) -> bool {
 /// not stick for ten minutes.
 pub fn cacheable_body(body: str) -> bool {
     !body.contains("\"results\":[]")
+}
+
+/// Deferred leader cleanup: if the leader did not finish normally, abort its flight row so no
+/// zombie entry can pin later callers.
+fn abort_unfinished(mut finished: bool, mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>, key: str) {
+    if finished { return }
+    std.sync.Shared.with_mutex(mem, |mut cache| {
+        blood_search.cache.inflight_abort(mut cache.inflight, key.clone())
+    })
 }
 
 /// One `/search` answer: the in-memory tier first, then the disk cache, then the network.
@@ -422,7 +457,10 @@ pub fn answer_with_canned(
         }
         return body
     }
-    // Leader: one upstream fan-out serves every waiter.
+    // Leader: one upstream fan-out serves every waiter. If this path returns or unwinds early
+    // before `inflight_finish`, the defer aborts the flight row instead of leaving a zombie.
+    let finished = false
+    defer abort_unfinished(mut finished, mem, key.clone())
     let body = if !canned.is_empty() {
         canned.clone()
     } else {
@@ -434,6 +472,7 @@ pub fn answer_with_canned(
     std.sync.Shared.with_mutex(mem, |mut cache| {
         blood_search.cache.inflight_finish(mut cache.inflight, key.clone(), body.clone())
     })
+    finished = true
     body
 }
 
@@ -503,6 +542,10 @@ pub fn route(
     if q.len() > MAX_Q_BYTES {
         return finish_head(json_response(400u16, "{\"error\":\"q is too long\"}"), req.method)
     }
+    if req.method == "HEAD" {
+        // HEAD validates the request but must not trigger an upstream fan-out for a body nobody reads.
+        return finish_head(json_response(200u16, ""), req.method)
+    }
     let cats = query_param(req.query.clone(), "categories") ?? (query_param(req.query.clone(), "category") ?? "general")
     let limit = query_param(req.query.clone(), "limit") ?? ""
     let n = std.num.parse_u64(limit) ?? cfg.limit
@@ -519,6 +562,11 @@ pub fn route(
 
 // ---------------------------------------------------------------- connections
 
+fn next_backoff_ms(current: i64) -> i64 {
+    if current < 5i64 { return 5i64 }
+    10i64
+}
+
 fn write_all_deadline(client: std.os.Fd, text: str, deadline_ns: u64)
     needs { std.sys.Net, std.sys.Clock } {
     let tx = std.bytes.Bytes.with_capacity(text.len())
@@ -526,6 +574,7 @@ fn write_all_deadline(client: std.os.Fd, text: str, deadline_ns: u64)
     let total = tx.len()
     if total == 0u64 { return }
     let sent: u64 = 0u64
+    let backoff_ms: i64 = 1i64
     while sent < total {
         if std.sys.Clock.now() >= deadline_ns { return }
         let n = try {
@@ -533,25 +582,50 @@ fn write_all_deadline(client: std.os.Fd, text: str, deadline_ns: u64)
         } catch {
             std.sys.IoError { kind, .. } => {
                 if kind is .WouldBlock {
-                    std.sys.Clock.sleep(std.time.millis(1i64))
+                    std.sys.Clock.sleep(std.time.millis(backoff_ms))
+                    backoff_ms = next_backoff_ms(backoff_ms)
                     continue
                 }
                 return
             },
         }
         if n == 0u64 {
-            std.sys.Clock.sleep(std.time.millis(1i64))
+            std.sys.Clock.sleep(std.time.millis(backoff_ms))
+            backoff_ms = next_backoff_ms(backoff_ms)
             continue
         }
         sent = sent + n
+        backoff_ms = 1i64
     }
 }
 
 fn head_complete(raw: str) -> bool {
-    raw.contains("\r\n\r\n") || raw.contains("\n\n")
+    raw.contains("\r\n\r\n")
 }
 
-/// Read one request (bounded by a 5s deadline and READ_BYTES), answer it, and let the caller close.
+fn response_for_read(
+    raw: str,
+    complete: bool,
+    timed_out: bool,
+    got: u64,
+    cfg: ServeCfg,
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+) -> Response
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if !complete && got >= READ_BYTES {
+        return json_response(414u16, "{\"error\":\"uri too long\"}")
+    }
+    if !complete {
+        if timed_out { return json_response(408u16, "{\"error\":\"request timeout\"}") }
+        return json_response(400u16, "{\"error\":\"bad request\"}")
+    }
+    match parse_request(raw) {
+        .Some(req) => route(req, cfg, mem),
+        .None => json_response(400u16, "{\"error\":\"bad request\"}"),
+    }
+}
+
+/// Read one request (header deadline at most 2s, bounded by READ_BYTES), answer it, and close.
 pub fn serve_conn(
     client: std.os.Fd,
     cfg: ServeCfg,
@@ -560,7 +634,8 @@ pub fn serve_conn(
     needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let timeout_s = if cfg.io_timeout_s == 0u64 { DEFAULT_IO_TIMEOUT_S } else { cfg.io_timeout_s }
     let timeout_ns = timeout_s * 1_000_000_000u64
-    let deadline = std.sys.Clock.now() + timeout_ns
+    let read_timeout_ns = std.num.min(timeout_ns, HEADER_TIMEOUT_NS)
+    let read_deadline = std.sys.Clock.now() + read_timeout_ns
     let nb = try {
         std.sys.Net.set_nonblocking(client, true)?
         true
@@ -571,14 +646,20 @@ pub fn serve_conn(
     let rx = std.bytes.Bytes.with_capacity(2048u64)
     let got: u64 = 0u64
     let complete = false
+    let timed_out = false
+    let backoff_ms: i64 = 1i64
     while got < READ_BYTES && !complete {
-        if std.sys.Clock.now() >= deadline { break }
+        if std.sys.Clock.now() >= read_deadline {
+            timed_out = true
+            break
+        }
         let n = try {
             std.sys.Net.recv_upto(client, mut rx, READ_BYTES - got)?
         } catch {
             std.sys.IoError { kind, .. } => {
                 if kind is .WouldBlock {
-                    std.sys.Clock.sleep(std.time.millis(1i64))
+                    std.sys.Clock.sleep(std.time.millis(backoff_ms))
+                    backoff_ms = next_backoff_ms(backoff_ms)
                     continue
                 }
                 0u64
@@ -586,18 +667,12 @@ pub fn serve_conn(
         }
         if n == 0u64 { break }
         got = got + n
+        backoff_ms = 1i64
         let s = rx.to_str() ?? ""
         if head_complete(s) { complete = true }
     }
     let raw = if got == 0u64 { "".clone() } else { rx.to_str() ?? "" }
-    let res = if !complete && got >= READ_BYTES {
-        json_response(414u16, "{\"error\":\"uri too long\"}")
-    } else {
-        match parse_request(raw) {
-            .Some(req) => route(req, cfg, mem),
-            .None => json_response(400u16, "{\"error\":\"bad request\"}"),
-        }
-    }
+    let res = response_for_read(raw, complete, timed_out, got, cfg, mem)
     let text = render(res)
     let write_deadline = std.sys.Clock.now() + timeout_ns
     write_all_deadline(client, text, write_deadline)
@@ -614,7 +689,12 @@ pub fn accept_loop_shared(
     let stop = false
     while !stop {
         if cfg.max_conns > 0u64 && handled >= cfg.max_conns { break }
-        let client = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => continue }
+        let client = try { std.sys.Net.accept(listener)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Clock.sleep(std.time.millis(ACCEPT_ERROR_SLEEP_MS))
+                continue
+            },
+        }
         serve_conn(client, cfg, mem)
         std.sys.Net.close_quiet(move client)
         handled = handled + 1u64

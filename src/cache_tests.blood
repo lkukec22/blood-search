@@ -307,22 +307,22 @@ test "the in-memory tier never grows past MEM_MAX entries" {
 
 test "single-flight gives one leader, waiters and an already-done result" {
     let f = blood_search.cache.inflight_new()
-    let a = blood_search.cache.inflight_enter(mut f, "k")
+    let a = blood_search.cache.inflight_enter_at(mut f, "k", 1000u64)
     assert a.role == 0u8
-    let b = blood_search.cache.inflight_enter(mut f, "k")
+    let b = blood_search.cache.inflight_enter_at(mut f, "k", 1000u64)
     assert b.role == 1u8
     assert f.entries[0u64].waiters == 1u64
     assert blood_search.cache.inflight_poll(f, "k").is_none()
     blood_search.cache.inflight_finish(mut f, "k", "body")
     assert blood_search.cache.inflight_poll(f, "k") == .Some("body")
-    let c = blood_search.cache.inflight_enter(mut f, "k")
+    let c = blood_search.cache.inflight_enter_at(mut f, "k", 1000u64)
     assert c.role == 2u8
     assert c.body == "body"
     assert blood_search.cache.inflight_poll(f, "k") == .Some("body")
     blood_search.cache.inflight_leave(mut f, "k")
     assert f.entries.len() == 0u64
     // Another key is independent.
-    let d = blood_search.cache.inflight_enter(mut f, "other")
+    let d = blood_search.cache.inflight_enter_at(mut f, "other", 1000u64)
     assert d.role == 0u8
     blood_search.cache.inflight_finish(mut f, "other", "o")
     assert f.entries.len() == 0u64
@@ -401,5 +401,82 @@ test "single-flight coalesces ten concurrent workers into one leader" {
         let got_count = std.sync.Shared.with_mutex(got, |mut n| n)
         assert leader_count == 1u64
         assert got_count == 9u64
+    }
+}
+
+test "a dead leader is aborted or taken over and never leaves a zombie" {
+    let f = blood_search.cache.inflight_new()
+    let a = blood_search.cache.inflight_enter_at(mut f, "k", 1000u64)
+    assert a.role == 0u8
+    let follower = blood_search.cache.inflight_enter_at(mut f, "k", 1000u64)
+    assert follower.role == 1u8
+    assert f.entries[0u64].waiters == 1u64
+    blood_search.cache.inflight_abort(mut f, "k")
+    assert f.entries.len() == 0u64
+    let again = blood_search.cache.inflight_enter_at(mut f, "k", 1000u64)
+    assert again.role == 0u8
+    // A waiter leaving while the leader is still running removes the stale !done row.
+    let waiter = blood_search.cache.inflight_enter_at(mut f, "k", 1000u64)
+    assert waiter.role == 1u8
+    blood_search.cache.inflight_leave(mut f, "k")
+    assert f.entries.len() == 0u64
+    // A !done row older than INFLIGHT_STALE_NS is replaced and the caller becomes leader.
+    let stale_leader = blood_search.cache.inflight_enter_at(mut f, "stale", 1000u64)
+    assert stale_leader.role == 0u8
+    let fresh_follower = blood_search.cache.inflight_enter_at(mut f, "stale", 1000u64 + 5_000_000_000u64)
+    assert fresh_follower.role == 1u8
+    let takeover = blood_search.cache.inflight_enter_at(
+        mut f, "stale", 1000u64 + blood_search.cache.INFLIGHT_STALE_NS + 1u64
+    )
+    assert takeover.role == 0u8
+    assert f.entries.len() == 1u64
+    assert f.entries[0u64].waiters == 0u64
+    assert f.entries[0u64].started_ns == 1000u64 + blood_search.cache.INFLIGHT_STALE_NS + 1u64
+    blood_search.cache.inflight_finish(mut f, "stale", "done")
+    assert f.entries.len() == 0u64
+}
+
+test "eviction drops the oldest cache files first" {
+    provide { std.sys.Host } {
+        let root = cache_dir("blood-cache-oldest")?
+        defer root.close()?
+        let dir = "${root.path()}/search"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let keys: Vec<str> = Vec.new()
+        for i in 0..5u64 {
+            let key = blood_search.cache.key_of("search_code", "old${i}")
+            let path = blood_search.cache.entry_path(dir.clone(), key.clone())
+            std.sys.Fs.write(path.clone(), std.bytes.of_str(blood_search.cache.encode_entry_key(1000u64, key.clone(), "body")))?
+            let when = std.sys.FileTime.At {
+                value: std.time.Timestamp { ns: 1_000_000_000i64 + i.to_i64() * 1_000_000_000i64 }
+            }
+            std.sys.Fs.set_times(path.clone(), std.sys.FileTime.Omit, when)?
+            keys.push(key)
+        }
+        blood_search.cache.evict(dir.clone(), 2u64)
+        assert cache_file_count(dir.clone()) == 2u64
+        for i in 0..3u64 {
+            assert !std.sys.Fs.exists(blood_search.cache.entry_path(dir.clone(), keys[i].clone()))?
+        }
+        for i in 3..5u64 {
+            assert std.sys.Fs.exists(blood_search.cache.entry_path(dir.clone(), keys[i].clone()))?
+        }
+    }
+}
+
+test "ensure_dir refuses a symlinked or regular-file cache path" {
+    provide { std.sys.Host } {
+        let root = cache_dir("blood-cache-dir-hygiene")?
+        defer root.close()?
+        let real = "${root.path()}/real"
+        std.sys.Fs.make_dir_all(real.clone())?
+        let link = "${root.path()}/link"
+        std.sys.Fs.symlink(real.clone(), link.clone())?
+        blood_search.cache.store_in(link.clone(), "key1".clone(), "body", 1000u64)
+        assert !std.sys.Fs.exists(blood_search.cache.entry_path(real.clone(), "key1".clone()))?
+        let file_dir = "${root.path()}/file-dir"
+        std.sys.Fs.write(file_dir.clone(), std.bytes.of_str("keep"))?
+        blood_search.cache.store_in(file_dir.clone(), "key2".clone(), "body", 1000u64)
+        assert std.sys.Fs.read_text(file_dir.clone())? == "keep"
     }
 }

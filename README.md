@@ -16,29 +16,35 @@ blood-search mcp                              # MCP server on stdio
   answers the shape clients already parse, so anything pointed at a SearXNG instance works.
 * **MCP server.** Five tools over JSON-RPC 2.0 on stdio: `search_web`, `search_papers`,
   `search_blogs`, `search_code`, `fetch_smart`.
-* **15 free, key-less sources.** Hacker News (Algolia), Lobsters, GitHub repositories, GitHub
-  issues/PRs, StackOverflow, arXiv, Wikipedia, Wikidata, MDN, crates.io, npm, Marginalia, OpenAlex,
-  Crossref and EuropePMC — routed per category and asked in parallel.
+* **19 free, key-less sources.** Wikipedia, Wikidata, DuckDuckGo Instant Answer, Wiby, Hacker News
+  (Algolia), Lobsters, StackOverflow, Unix & Linux SE, GitHub repositories, GitHub issues/PRs, MDN,
+  ArchWiki, crates.io, npm, Marginalia, OpenAlex, arXiv, Crossref and EuropePMC — routed per
+  category and asked in parallel.
 * **Exact result caps.** Markdown output returns at most 15 hits; JSON (`--json`, `--compact` or
   `/search?format=json`) accepts `limit` 1-40 (default 20).
-* **Real dedup, not a list of ten GitHub links.** URLs are canonicalized (scheme, `www.`, tracking
-  parameters, trailing slash), merged across engines with a convergence boost, then capped at two
-  results per host so a page of 20 spans many sites.
+* **Real dedup, not a list of ten GitHub links.** URLs are canonicalized (scheme, `www.` normalized
+  in dedup keys, tracking parameters, trailing slash), merged across engines with a convergence
+  boost, then capped at three results per host so a page of 20 spans many sites.
 * **Query-term reranking, so filler cannot win.** Every merged row is scored on how many distinct
   query tokens its title (18 each), URL (10 each) and snippet (5 each) contain, and a row that
   shares *no* token with the query is demoted by 40 points — no engine's off-topic rank-1 answer
   outranks an on-topic hit from a weaker source. MDN is `it`-only for the same reason: it only
   knows web-platform pages.
-* **SSRF-safe `fetch_smart`.** One public page as Markdown: local Firecrawl first, then `curl` plus
-  `pdftotext`. Loopback, RFC1918, link-local, CGNAT and IPv6 literals are refused before any socket
-  is opened.
+* **SSRF-safe `fetch_smart`.** One public page as Markdown with `curl` plus optional `pdftotext`.
+  Firecrawl is **100% optional and not a dependency**: it is only tried when you set
+  `BLOOD_SEARCH_FIRECRAWL_URL`. Loopback, RFC1918, link-local, CGNAT and IPv6 literals are refused
+  before any socket is opened.
 
 ## Prerequisites
 
-* [Blood toolchain](https://github.com/anomalyco/blood) (`blood`) to build from source.
-* `curl` — required for `search` and `fetch`.
+* [Blood toolchain](https://github.com/anomalyco/blood) (`blood`) to build from source. `package.blood`
+  has **zero dependencies**.
+* `curl` — **required** for `search` and `fetch`.
+* `getent` — **required on Linux** for `fetch` DNS/SSRF checks.
 * `pdftotext` from `poppler-utils` — optional, only needed to extract text from PDFs in `fetch`.
-* Python 3 — only for `bench/bench.py`; the binary itself has no runtime dependency.
+* Firecrawl — **not a dependency and never required**; optional only when you set
+  `BLOOD_SEARCH_FIRECRAWL_URL`.
+* Python 3 — only for `bench/bench.py`; the binary itself has no Python runtime dependency.
 
 ## Quickstart
 
@@ -55,7 +61,7 @@ Search from the shell:
 ./blood-search --json "raft consensus" --limit 20  # lean SearXNG-compatible JSON
 ./blood-search --compact --cat=it "borrow checker" # 80-char snippets, IT sources
 ./blood-search --cat=science "sparse attention"    # OpenAlex + arXiv + Crossref + EuropePMC
-./blood-search --cat=blogs "rust async runtime"    # Hacker News + Marginalia
+./blood-search --cat=blogs "rust async runtime"    # Hacker News + Lobsters + Marginalia
 ./blood-search --cat=facts "Raft consensus"        # Wikipedia + Wikidata
 ./blood-search fetch https://example.com/doc --max-chars=4000  # one public page as Markdown
 ```
@@ -68,7 +74,8 @@ curl -s localhost:8888/healthz
 curl -s "localhost:8888/search?format=json&q=raft&categories=it&limit=5" | head -c 400
 ```
 
-Point Firecrawl at it — `SEARXNG_ENDPOINT` replaces the Python SearXNG container entirely:
+Optionally point Firecrawl at it — Firecrawl is **not a dependency**; `SEARXNG_ENDPOINT` only
+replaces a Python SearXNG container if you already run Firecrawl:
 
 ```sh
 docker run --rm -p 3002:3002 \
@@ -117,21 +124,23 @@ Read that honestly, in both directions:
   (17.9 hosts against 10.8) because it queries far more general engines and does not cap per host.
   If you need the broadest cold crawl of the open web, a full SearXNG is still the better tool.
 * **`blood-search` wins everything after that.** 14x less RAM (6.9 MB against 97.8 MB), ~2.9x
-  smaller payloads (3.3x with `--compact`), and a repeat of the same question is 1400x faster
+  smaller payloads (17.4 KB vs 6.0 KB; 3.3x with `--compact`, 17.4 KB vs 5.3 KB), and a repeat of
+  the same question is 1400x faster
   (0.2 ms against 283 ms) because it is answered straight out of a 128-entry RAM tier — no engine
   is contacted at all.
 * **Against OpenCode, the win is speed, volume and cost; the loss is neural recall.** 2x faster cold
   (2245 ms against 4851 ms), 24,000x faster on a repeat (0.2 ms against 4851 ms), 4x more hits (20
-  against 4.5), 2x more distinct sites (10.8 against 3.8), $0 in API spend and 6.9 MB of RAM instead
+  against 4.5), ~2.8x more distinct sites (10.8 against 3.8), $0 in API spend and 6.9 MB of RAM instead
   of a cloud round-trip. Honestly: an LLM-planned, Exa-backed search still surfaces curated blog
   landing pages that pure token overlap cannot find, so 4.5 hand-picked hits can read better than 20
   keyword matches on a fuzzy question. What the query-term rerank above does buy is the other half —
   no more `Django/Deployment` for `sqlite fts5 bm25`, and no more `Array.prototype.map` for
   `bitemporal knowledge graph`, which is what made the top-4 unusable before.
 
-The latency gap is the deliberate trade: the fast categories hold every engine to a 2.5 s budget
-and ask fewer, higher-signal sources, which is what keeps the binary small, the payload lean and the
-second request free.
+The latency gap is the deliberate trade: the fast categories hold every engine to a 2.5 s budget,
+science holds its upstreams to 2.0 s (Crossref 1.4 s), Marginalia to 1.5 s, and each category asks
+fewer, higher-signal sources — which is what keeps the binary small, the payload lean and the second
+request free.
 
 Reproduce:
 
@@ -149,10 +158,10 @@ the same Markdown table with every row labelled by its actual category.
 
 | `--cat` | Sources |
 | --- | --- |
-| `general` (default) | Hacker News, Lobsters, GitHub repositories, StackOverflow, arXiv, Wikipedia |
-| `it` | GitHub repositories, GitHub issues/PRs, StackOverflow, MDN, crates.io, npm |
-| `science` | OpenAlex, arXiv, Crossref, EuropePMC |
-| `blogs` | Hacker News, Marginalia |
+| `general` (default) | Wikipedia, DuckDuckGo Instant Answer, Wiby, Hacker News, Lobsters, StackOverflow, GitHub repositories, GitHub issues/PRs (no arXiv) |
+| `it` | GitHub repositories, GitHub issues/PRs, StackOverflow, MDN, crates.io, npm, Unix & Linux SE, ArchWiki |
+| `science` | OpenAlex, arXiv, Crossref, EuropePMC (2.0 s budget, Crossref 1.4 s) |
+| `blogs` | Hacker News, Lobsters, Marginalia (1.5 s budget) |
 | `facts` | Wikipedia, Wikidata |
 
 ## Security defaults and environment variables
@@ -161,9 +170,9 @@ the same Markdown table with every row labelled by its actual category.
 | --- | --- | --- |
 | `BLOOD_SEARCH_CACHE_DIR` | `~/.cache/blood-search` | Disk cache directory (10-minute TTL, 256 files max) |
 | `BLOOD_SEARCH_NO_CACHE` | unset | `1` disables the disk cache: network only |
-| `BLOOD_SEARCH_FIRECRAWL_URL` | `http://127.0.0.1:3002` | Opt-in local Firecrawl base URL for `fetch_smart` (only contacted when you run Firecrawl) |
+| `BLOOD_SEARCH_FIRECRAWL_URL` | empty (disabled) | Optional Firecrawl base URL for `fetch_smart`; Firecrawl is not a dependency and is only contacted when you set this |
 | `BLOOD_SEARCH_USER_AGENT` | `blood-search/0.1 (+https://github.com/lkukec22/blood-search)` | User-Agent every upstream sees |
-| `BLOOD_SEARCH_SERVE_WORKERS` | `4` | Worker threads for `serve` (max 16) |
+| `BLOOD_SEARCH_SERVE_WORKERS` | `8` | Worker threads for `serve` (max 32) |
 | `TMPDIR` | `/tmp` | Scratch directory for `fetch_smart` downloads (removed after each fetch) |
 
 Defaults worth knowing:
@@ -173,10 +182,10 @@ Defaults worth knowing:
 * `fetch_smart` refuses non-`http(s)` schemes, `localhost`, `*.local`, `*.internal`, IPv6
   literals, credentials in the URL, and every private, loopback, link-local, CGNAT, multicast and
   reserved IPv4 range.
-* Upstream requests are bounded: gzip accepted, 1.5 s connect, 2.5 s total for fast engines, 3.5 s
-  for scholarly ones. A dead source is simply absent from the answer.
-* No keys, no accounts, no telemetry. Outbound traffic is the public search APIs above plus your
-  own Firecrawl instance.
+* Upstream requests are bounded: gzip accepted, 1.5 s connect, 2.5 s total for fast engines,
+  science 2.0 s (Crossref 1.4 s), Marginalia 1.5 s. A dead source is simply absent from the answer.
+* No keys, no accounts, no telemetry. Outbound traffic is the public search APIs above, plus your
+  own Firecrawl instance only if you explicitly opt in with `BLOOD_SEARCH_FIRECRAWL_URL`.
 
 ## Package layout
 
