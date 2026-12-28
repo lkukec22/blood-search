@@ -1127,3 +1127,36 @@ test "Exa URL, key header config, payload, enable switch and 60-second cooldown 
         assert !blood_search.fetch.exa_in_cooldown("", now)
     }
 }
+
+// ---------------------------------------------------------------- query-biased sentence snippets
+
+test "best_snippet skips GitHub checklist boilerplate and joins top matching sentences" {
+    let text = "### Pre-submission checklist\n- [x] I have searched existing issues\n- [ ] I have read the docs\n[!NOTE] Please include logs\n## Summary\nRaft leader election stalls when the term changes.\nRaft leader election also retries after a partition.\nCooking sourdough is unrelated."
+    let tokens: Vec<str> = Vec.new()
+    tokens.push("raft".clone())
+    tokens.push("leader".clone())
+    tokens.push("election".clone())
+    let snippet = blood_search.fetch.best_snippet(text, tokens, 240u64)
+    assert !snippet.contains("Pre-submission")
+    assert !snippet.contains("I have searched")
+    assert !snippet.contains("[!NOTE]")
+    assert !snippet.contains("## Summary")
+    assert !snippet.contains("Cooking")
+    assert snippet.contains("Raft leader election stalls")
+    assert snippet.contains(" // ")
+    assert snippet.contains("Raft leader election also")
+    // No query match falls back to the clean clipped text start.
+    let miss: Vec<str> = Vec.new()
+    miss.push("zzz".clone())
+    assert blood_search.fetch.best_snippet("plain text only", miss, 100u64) == "plain text only"
+    // URL-only lines are penalised below a real answer sentence.
+    let mixed = "https://example.org/raft\nRaft leader election is explained here."
+    let pair: Vec<str> = Vec.new()
+    pair.push("raft".clone())
+    pair.push("leader".clone())
+    let picked = blood_search.fetch.best_snippet(mixed, pair, 200u64)
+    assert picked.contains("Raft leader election is explained here.")
+    // Clipping respects UTF-8 character boundaries.
+    let clipped = blood_search.fetch.best_snippet("日本語のテキスト", Vec.new(), 4u64)
+    assert clipped.len() <= 4u64
+}

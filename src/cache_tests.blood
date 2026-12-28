@@ -480,3 +480,58 @@ test "ensure_dir refuses a symlinked or regular-file cache path" {
         assert std.sys.Fs.read_text(file_dir.clone())? == "keep"
     }
 }
+
+// ---------------------------------------------------------------- per-engine circuit breaker
+
+test "per-engine breaker backs off 20s, 60s, 180s and clears on success" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-breaker-backoff")?
+        defer root.close()?
+        let dir = root.path()
+        let now = 1_000_000u64
+        assert !blood_search.cache.breaker_open(dir.clone(), "crossref", now)
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        let (until1, strikes1) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        assert strikes1 == 1u64
+        assert until1 == now + 20u64
+        assert blood_search.cache.breaker_open(dir.clone(), "crossref", now + 19u64)
+        assert !blood_search.cache.breaker_open(dir.clone(), "crossref", now + 20u64)
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now + 20u64, false)
+        let (until2, strikes2) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        assert strikes2 == 2u64
+        assert until2 == now + 20u64 + 60u64
+        assert blood_search.cache.breaker_open(dir.clone(), "crossref", now + 79u64)
+        assert !blood_search.cache.breaker_open(dir.clone(), "crossref", now + 80u64)
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now + 80u64, false)
+        let (until3, strikes3) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        assert strikes3 == 3u64
+        assert until3 == now + 80u64 + 180u64
+        assert blood_search.cache.breaker_open(dir.clone(), "crossref", now + 259u64)
+        assert !blood_search.cache.breaker_open(dir.clone(), "crossref", now + 260u64)
+        // Strike 4+ stays capped at 180 s.
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now + 300u64, false)
+        let (until4, strikes4) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        assert strikes4 == 4u64
+        assert until4 == now + 300u64 + 180u64
+        // A success clears strikes so the next failure starts again at 20 s.
+        blood_search.cache.breaker_clear(dir.clone(), "crossref")
+        let (_, cleared) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        assert cleared == 0u64
+        assert !blood_search.cache.breaker_open(dir.clone(), "crossref", now + 300u64)
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now + 400u64, false)
+        let (until_again, strikes_again) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        assert strikes_again == 1u64
+        assert until_again == now + 400u64 + 20u64
+        // An explicit rate limit starts at 60 s even on its first strike.
+        blood_search.cache.breaker_record_failure(dir.clone(), "exa", now, true)
+        let (until_exa, strikes_exa) = blood_search.cache.breaker_state(dir.clone(), "exa")
+        assert strikes_exa == 1u64
+        assert until_exa == now + 60u64
+        assert blood_search.cache.breaker_open(dir.clone(), "exa", now + 59u64)
+        assert !blood_search.cache.breaker_open(dir.clone(), "exa", now + 60u64)
+        // Cache disabled (empty dir) never writes or suppresses anything.
+        assert !blood_search.cache.breaker_open("", "crossref", now)
+        blood_search.cache.breaker_record_failure("", "crossref", now, false)
+        assert !blood_search.cache.breaker_open("", "crossref", now)
+    }
+}

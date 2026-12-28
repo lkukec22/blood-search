@@ -547,9 +547,10 @@ test "an on-topic hit outranks a zero-overlap engine top hit" {
     assert rows[0u64].url == "https://example.org/sqlite-fts5"
     assert rows[0u64].engine == "hn"
     assert rows[0u64].score > rows[1u64].score
-    // The noise row keeps its slot but is crushed by the -40 penalty; MDN keeps its +12 authority.
+    // The noise row keeps its slot but is crushed by the -400 noise penalty; MDN keeps its +120
+    // official-docs authority alongside its RRF contribution.
     assert rows[1u64].url == "https://developer.mozilla.org/en-US/docs/Learn/Server-side/Django/Deployment"
-    assert rows[1u64].score == 4u64
+    assert rows[1u64].score == 920u64
     // Swap in a query the MDN page does match: it earns the boost again and leads.
     let hits2: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits2.push(hit("mdn", "Django/Deployment", "https://developer.mozilla.org/en-US/docs/Learn/Server-side/Django/Deployment", "Deploying a Django application to a server."))
@@ -1311,4 +1312,182 @@ test "Exa upstream is default-on, disableable, key-aware and skipped during cool
             assert general.contains("exa")
         }
     }
+}
+
+// ---------------------------------------------------------------- SOTA ranking, breaker & operators
+
+test "weighted RRF k=20 sums across engines and BM25F ranks fields, saturation and anchor coverage" {
+    assert blood_search.sources.rrf_score("wikipedia", 0u64) == 1500u64
+    assert blood_search.sources.rrf_score("wikipedia", 1u64) == 1428u64
+    assert blood_search.sources.rrf_score("hn", 0u64) == 950u64
+    // Multi-engine agreement sums each engine's RRF contribution with no magic constant.
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("wikipedia", "Raft", "https://example.org/raft", ""))
+    hits.push(hit("hn", "Raft", "https://example.org/raft", ""))
+    let rows = blood_search.sources.merge_hits(hits, "", "general")
+    assert rows.len() == 1u64
+    assert rows[0u64].score == 2450u64
+    let single: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    single.push(hit("wikipedia", "Raft", "https://example.org/raft", ""))
+    let one = blood_search.sources.merge_hits(single, "", "general")
+    assert rows[0u64].score > one[0u64].score
+
+    // BM25F field weights: title 2.0x > content 1.0x > URL 0.5x.
+    let tokens = blood_search.sources.query_tokens("raft")
+    let title = blood_search.sources.relevance_boost(tokens.clone(), "Raft guide", "", "")
+    let content = blood_search.sources.relevance_boost(tokens.clone(), "", "", "Raft guide")
+    let url = blood_search.sources.relevance_boost(tokens.clone(), "", "https://example.org/raft", "")
+    assert title > content
+    assert content > url
+    assert url > 0u64
+
+    // Term-frequency saturation: repeating one query word 5x must not beat two distinct terms.
+    let two = blood_search.sources.query_tokens("raft bm25")
+    let spam = blood_search.sources.relevance_boost(two.clone(), "raft raft raft raft raft", "", "")
+    let distinct = blood_search.sources.relevance_boost(two.clone(), "raft bm25", "", "")
+    assert distinct > spam
+
+    // Worst-term penalty: missing the longest anchor term loses to a partial match that keeps it.
+    let q = blood_search.sources.query_tokens("sqlite fts5 bm25")
+    let all = blood_search.sources.relevance_boost(q.clone(), "sqlite fts5 bm25 guide", "", "")
+    let keeps_anchor = blood_search.sources.relevance_boost(q.clone(), "sqlite fts5 guide", "", "")
+    let no_anchor = blood_search.sources.relevance_boost(q.clone(), "fts5 bm25 guide", "", "")
+    assert all > keeps_anchor
+    assert keeps_anchor > no_anchor
+}
+
+test "open per-engine breaker skips upstreams and reports them as suspended" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-breaker-skip")?
+        defer root.close()?
+        let dir = root.path()
+        let now = 1_000_000u64
+        let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
+        ups.push(blood_search.fetch.Upstream {
+            engine: "crossref", url: "https://api.crossref.org/works?query=raft",
+            accept: "application/json", budget_ms: 1400u64, post_body: "".clone(),
+        })
+        ups.push(blood_search.fetch.Upstream {
+            engine: "wikipedia", url: "https://en.wikipedia.org/w/api.php?action=query",
+            accept: "application/json", budget_ms: 2500u64, post_body: "".clone(),
+        })
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        let (active, suspended) = blood_search.sources.filter_suspended(ups.clone(), dir.clone(), now + 5u64)
+        assert active.len() == 1u64
+        assert active[0u64].engine == "wikipedia"
+        assert suspended.len() == 1u64
+        assert suspended[0u64] == "crossref"
+        // Once the window closes the engine is eligible again.
+        let (active2, suspended2) = blood_search.sources.filter_suspended(ups.clone(), dir.clone(), now + 20u64)
+        assert active2.len() == 2u64
+        assert suspended2.is_empty()
+        // A success clears the breaker immediately.
+        blood_search.cache.breaker_clear(dir.clone(), "crossref")
+        let (active3, suspended3) = blood_search.sources.filter_suspended(ups.clone(), dir.clone(), now + 5u64)
+        assert active3.len() == 2u64
+        assert suspended3.is_empty()
+        // Cache disabled (empty dir) never suppresses an engine.
+        let (active4, suspended4) = blood_search.sources.filter_suspended(ups, "".clone(), now + 5u64)
+        assert active4.len() == 2u64
+        assert suspended4.is_empty()
+    }
+}
+
+test "site: operator parses GitHub repo, Exa includeDomains, URL filtering and relaxation" {
+    let spec = blood_search.sources.parse_query_spec("site:github.com/searxng/searxng rate limit")
+    assert spec.raw == "site:github.com/searxng/searxng rate limit"
+    assert spec.clean_query == "rate limit"
+    assert spec.site_host == "github.com"
+    assert spec.site_path == "searxng/searxng"
+    assert spec.github_repo == "searxng/searxng"
+    assert blood_search.sources.github_query_for(spec.clone()) == "rate limit repo:searxng/searxng"
+    let spec2 = blood_search.sources.parse_query_spec("SITE:docs.turso.tech embedded replica")
+    assert spec2.site_host == "docs.turso.tech"
+    assert spec2.site_path.is_empty()
+    assert spec2.github_repo.is_empty()
+    assert spec2.clean_query == "embedded replica"
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_NO_CACHE", "1")])?),
+        } {
+            let it = blood_search.sources.upstreams_for(
+                "it", "site:github.com/searxng/searxng rate limit", 8u64
+            )
+            let found_repo = false
+            for i in 0..it.len() {
+                if it[i].engine == "github-issues" || it[i].engine == "github-repos" {
+                    assert it[i].url.contains("repo%3Asearxng%2Fsearxng")
+                    assert !it[i].url.contains("site%3A")
+                    found_repo = true
+                }
+            }
+            assert found_repo
+            let blogs = blood_search.sources.upstreams_for(
+                "blogs", "site:docs.turso.tech embedded replica", 8u64
+            )
+            let found_exa = false
+            for i in 0..blogs.len() {
+                if blogs[i].engine == "exa" {
+                    found_exa = true
+                    assert blogs[i].post_body.contains("\"includeDomains\":[\"docs.turso.tech\"]")
+                    assert !blogs[i].post_body.contains("site:")
+                }
+            }
+            assert found_exa
+        }
+    }
+    // Keyless URL builders strip site: operators instead of choking on literal tokens.
+    assert !blood_search.sources.wikipedia_url("site:docs.turso.tech embedded replica", 5u64).contains("site")
+    assert !blood_search.sources.hackernews_url("site:docs.turso.tech embedded replica", 5u64).contains("site")
+    assert !blood_search.sources.arxiv_url("site:docs.turso.tech embedded replica", 5u64).contains("site")
+    assert !blood_search.sources.lobsters_url("site:docs.turso.tech embedded replica").contains("site")
+
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("exa", "Turso docs", "https://docs.turso.tech/embedded-replica", "embedded replica"))
+    hits.push(hit("hn", "Other", "https://example.org/embedded-replica", "embedded replica"))
+    let rows = blood_search.sources.merge_hits(hits.clone(), "site:docs.turso.tech embedded replica", "blogs")
+    let (kept, note) = blood_search.sources.filter_site_rows(rows, spec2.clone())
+    assert kept.len() == 1u64
+    assert kept[0u64].url == "https://docs.turso.tech/embedded-replica"
+    assert note.is_empty()
+    let strict_json = blood_search.sources.render_wire_json_with(
+        "site:docs.turso.tech embedded replica", hits, "blogs", 20u64, false, Vec.new()
+    )
+    assert strict_json.contains("https://docs.turso.tech/embedded-replica")
+    assert !strict_json.contains("https://example.org/embedded-replica")
+    // Zero strict matches: keep unfiltered hits and add the graceful relaxation note.
+    let off: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    off.push(hit("hn", "Other", "https://example.org/embedded-replica", "embedded replica"))
+    let relaxed = blood_search.sources.render_wire_json_with(
+        "site:docs.turso.tech embedded replica", off, "blogs", 20u64, false, Vec.new()
+    )
+    assert relaxed.contains("https://example.org/embedded-replica")
+    assert relaxed.contains("site:docs.turso.tech relaxed (0 strict matches)")
+
+    let gh_spec = blood_search.sources.parse_query_spec("site:github.com/searxng/searxng rate limit")
+    let gh_hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    gh_hits.push(hit("github-issues", "Match", "https://github.com/searxng/searxng/issues/1", "rate limit"))
+    gh_hits.push(hit("github-issues", "Other", "https://github.com/other/repo/issues/2", "rate limit"))
+    let gh_rows = blood_search.sources.merge_hits(
+        gh_hits, "site:github.com/searxng/searxng rate limit", "it"
+    )
+    let (gh_kept, gh_note) = blood_search.sources.filter_site_rows(gh_rows, gh_spec)
+    assert gh_kept.len() == 1u64
+    assert gh_kept[0u64].url.contains("/searxng/searxng/issues/1")
+    assert gh_note.is_empty()
+}
+
+test "quoted phrases strip outer quotes and get a strong exact-match boost" {
+    let spec = blood_search.sources.parse_query_spec("\"consensus protocol\" raft")
+    assert spec.clean_query == "consensus protocol raft"
+    assert spec.quoted_phrases.len() == 1u64
+    assert spec.quoted_phrases[0u64] == "consensus protocol"
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("wikipedia", "Raft consensus protocol guide", "https://example.org/a", "consensus protocol"))
+    hits.push(hit("wikipedia", "Protocol for consensus in Raft", "https://example.org/b", "protocol consensus"))
+    let rows = blood_search.sources.merge_hits(hits, "\"consensus protocol\" raft", "general")
+    assert rows.len() == 2u64
+    assert rows[0u64].url == "https://example.org/a"
+    assert rows[0u64].score > rows[1u64].score
+    assert rows[0u64].score - rows[1u64].score >= blood_search.sources.QUOTED_PHRASE_BOOST
 }

@@ -16,6 +16,12 @@ const SUFFIX: str = ".cache"
 const PREFIX: str = "bs-"
 const EVICT_COUNTER: str = ".bs-evict-counter"
 const EVICT_LOCK: str = ".bs-evict.lock"
+/// Per-engine circuit-breaker files live beside the cache entries as `bs-breaker-<engine>`.
+pub const BREAKER_PREFIX: str = "bs-breaker-"
+/// Exponential backoff windows: first failure 20 s, second 60 s, third and later 180 s.
+pub const BREAKER_BACKOFF_1: u64 = 20u64
+pub const BREAKER_BACKOFF_2: u64 = 60u64
+pub const BREAKER_BACKOFF_3: u64 = 180u64
 
 /// One hot response held in RAM: the key, when it was stored, and its ready-to-send body.
 pub struct MemEntry {
@@ -84,6 +90,77 @@ pub fn key_of(tool: str, target: str) -> str {
 /// Cache key that also covers what changes the answer: category, result count and compactness.
 pub fn variant_key(tool: str, target: str, category: str, limit: u64, compact: bool) -> str {
     key_of(tool, "${target}\n${category}\n${limit}\n${compact}")
+}
+
+// ---------------------------------------------------------------- per-engine circuit breaker
+
+/// Path of one engine's breaker state; empty `dir` (cache disabled) never touches disk.
+pub fn breaker_path(dir: str, engine: str) -> str {
+    "${dir}/${BREAKER_PREFIX}${engine}"
+}
+
+fn parse_breaker(raw: str) -> (u64, u64) {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() { return (0u64, 0u64) }
+    match try trimmed.find("\t") {
+        .Ok(tab) => {
+            let until = std.num.parse_u64(trimmed[0u64..tab].trim().clone()) ?? 0u64
+            let strikes = std.num.parse_u64(trimmed[(tab + 1u64)..].trim().clone()) ?? 0u64
+            (until, strikes)
+        },
+        .Err(_) => (std.num.parse_u64(trimmed) ?? 0u64, 1u64),
+    }
+}
+
+/// The stored `(until_epoch_s, strikes)` for one engine; `(0, 0)` when missing or unreadable.
+pub fn breaker_state(dir: str, engine: str) -> (u64, u64) needs { std.sys.Fs } {
+    if dir.is_empty() || engine.is_empty() { return (0u64, 0u64) }
+    let raw = try { std.sys.Fs.read_text(breaker_path(dir, engine))? } catch {
+        std.sys.IoError { .. } => return (0u64, 0u64),
+        std.Malformed { .. } => return (0u64, 0u64),
+    }
+    parse_breaker(raw)
+}
+
+/// True while the engine is inside an open breaker window (`now_s < until_epoch_s`).
+pub fn breaker_open(dir: str, engine: str, now_s: u64) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let (until, strikes) = breaker_state(dir, engine)
+    if until == 0u64 && strikes == 0u64 { return false }
+    now_s < until
+}
+
+/// Record one failure and open the breaker with exponential backoff. An explicit rate limit
+/// (Exa's documented reply) starts at 60 s; every other first strike starts at 20 s.
+pub fn breaker_record_failure(
+    dir: str, engine: str, now_s: u64, explicit_rate_limit: bool
+) needs { std.sys.Fs } {
+    if dir.is_empty() || engine.is_empty() { return }
+    let (_, strikes) = breaker_state(dir, engine)
+    let next = strikes + 1u64
+    let base = if next == 1u64 {
+        BREAKER_BACKOFF_1
+    } else if next == 2u64 {
+        BREAKER_BACKOFF_2
+    } else {
+        BREAKER_BACKOFF_3
+    }
+    let backoff = if explicit_rate_limit && base < BREAKER_BACKOFF_2 {
+        BREAKER_BACKOFF_2
+    } else {
+        base
+    }
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => () }
+    let body = "${now_s + backoff}\t${next}"
+    let _ = try { std.sys.Fs.write_atomic(breaker_path(dir, engine), std.bytes.of_str(body))? } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+/// Clear an engine's breaker after a healthy reply (`strikes = 0` by removing the state file).
+pub fn breaker_clear(dir: str, engine: str) needs { std.sys.Fs } {
+    if dir.is_empty() || engine.is_empty() { return }
+    remove_quiet(breaker_path(dir, engine))
 }
 
 // ---------------------------------------------------------------- in-memory tier

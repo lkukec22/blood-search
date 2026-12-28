@@ -21,9 +21,11 @@ blood-search mcp                              # MCP server on stdio
   Hacker News (Algolia), Lobsters, StackOverflow, Unix & Linux SE, GitHub repositories, GitHub
   issues/PRs, MDN, ArchWiki, man.archlinux.org, docs.rs, crates.io, npm, Marginalia, OpenAlex,
   arXiv, Crossref, EuropePMC and Hugging Face Papers — routed per category and asked in parallel.
-  Exa MCP (`https://mcp.exa.ai/mcp`) is enabled by default via Exa's public free MCP endpoint with
-  an automatic 60 s rate-limit circuit breaker: when Exa is rate-limited or cooling down, the
-  request skips it and falls back seamlessly to the 21 keyless sources. Optional `EXA_API_KEY` or
+  Exa MCP (`https://mcp.exa.ai/mcp`) is enabled by default via Exa's public free MCP endpoint.
+  Every engine has a per-engine circuit breaker stored in the cache directory: a failure opens a
+  suspension with exponential backoff (strike 1 -> 20 s, strike 2 -> 60 s, strike 3+ -> 180 s; an
+  explicit Exa rate-limit starts at 60 s), the engine is skipped before `fan_out` and reported in
+  `unresponsive_engines`, and a healthy reply clears its breaker. Optional `EXA_API_KEY` or
   `BLOOD_SEARCH_EXA_KEY` raises limits (never logged, never placed in the URL or curl argv: it is
   sent via a private 0600 curl `-K` config file); set `BLOOD_SEARCH_EXA=0` to disable Exa
   completely, and its cache key is separated from the Exa-enabled variant so stale Exa answers are
@@ -33,14 +35,30 @@ blood-search mcp                              # MCP server on stdio
 * **Real dedup, not a list of ten GitHub links.** URLs are canonicalized (scheme, `www.` normalized
   in dedup keys, tracking parameters, trailing slash), merged across engines with a convergence
   boost, then capped at three results per host so a page of 20 spans many sites.
-* **Query-term reranking, so filler cannot win.** Every merged row is scored on how many distinct
-  query tokens its title (18 each), URL (10 each) and snippet (5 each) contain, and a row that
-  shares *no* token with the query is demoted by 40 points — no engine's off-topic rank-1 answer
-  outranks an on-topic hit from a weaker source. Popularity (stars, citations, votes, points,
-  downloads, upvotes) adds a capped logarithmic boost, accepted answers add +8, canonical docs
-  hosts add +12, exact man-page stems (`curl(1)`, `bwrap(1)`, `git-worktree(1)`) add +16 and exact
-  docs.rs crate stems (`tokio`) add +12. MDN is intent-routed in `it`: it joins web questions but
-  never Rust/CLI ones.
+* **Weighted RRF (k = 20) + BM25F ranking, so filler cannot win.** Each engine's rank contributes
+  `(engine_weight * 1000) / (20 + pos)` (Cormack SIGIR 2009 / SearXNG BM25F plugin), so a page
+  several engines agree on naturally sums their RRF contributions without a magic convergence
+  constant. Field relevance is BM25F-style — title 2.0x, content 1.0x, URL 0.5x — with
+  term-frequency saturation and length normalization, plus a Marginalia worst-term coverage
+  penalty: multi-term queries strongly reward matching all/most distinct terms and penalise
+  missing the longest anchor term. A row sharing *no* token with the query is demoted by 400
+  points. Popularity (stars, citations, votes, points, downloads, upvotes) adds a capped
+  logarithmic boost scaled alongside RRF, accepted answers add +80, canonical docs hosts add +120,
+  exact man-page stems (`curl(1)`, `bwrap(1)`, `git-worktree(1)`) add +160 and exact docs.rs crate
+  stems (`tokio`) add +120. MDN is intent-routed in `it`: it joins web questions but never
+  Rust/CLI ones.
+* **Query-biased sentence snippets.** A Marginalia-style `SentenceSnippetExtractor` strips GitHub
+  issue-template boilerplate (pre-submission checklists, checkboxes, `[!NOTE]`, `## Summary`),
+  scores sentences by distinct query-token hits (length-weighted) plus contiguous multi-term and
+  early-sentence bonuses, penalises URL/table/checkbox lines, and renders the top 1-2 non-duplicate
+  sentences in original order joined with ` // `, clipped safely to 240 (or 120 compact) bytes.
+  Both Markdown and wire JSON show the sentence that answers the query.
+* **Native `site:` and quoted-phrase operators.** `site:docs.turso.tech` filters hits to that host
+  (or its subdomains) and path prefix, passes Exa's documented `includeDomains`, strips `site:`
+  from keyless APIs, and relaxes gracefully with a `site:... relaxed (0 strict matches)` note when
+  nothing matches. `site:github.com/searxng/searxng` also sends GitHub's native
+  `repo:searxng/searxng` qualifier. `"quoted phrases"` have their outer quotes stripped for APIs
+  and earn a strong +400 boost when they match a title or snippet verbatim.
 * **SSRF-safe `fetch_smart`, with keyword jump.** One public page as Markdown with `curl` plus
   optional `pdftotext`. `--find=TERM` (MCP `find`) searches the full page case-insensitively and
   returns up to three context windows, so a 260 KB man page answers `--proto` immediately. Firecrawl
@@ -80,6 +98,7 @@ Search from the shell:
 ./blood-search --cat=science "sparse attention"    # OpenAlex + arXiv + Crossref + EuropePMC
 ./blood-search --cat=blogs "rust async runtime"    # Hacker News + Lobsters + Marginalia
 ./blood-search --cat=facts "Raft consensus"        # Wikipedia + Wikidata
+./blood-search 'site:github.com/searxng/searxng "rate limit"'  # site: + quoted phrase operators
 ./blood-search fetch https://example.com/doc --max-chars=4000  # one public page as Markdown
 ./blood-search fetch https://example.com/manpage --find=--proto  # keyword context windows
 ```
@@ -191,8 +210,8 @@ the same Markdown table with every row labelled by its actual category.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BLOOD_SEARCH_CACHE_DIR` | `~/.cache/blood-search` | Disk cache directory (10-minute TTL, 256 files max; also holds the Exa cooldown marker) |
-| `BLOOD_SEARCH_NO_CACHE` | unset | `1` disables the disk cache and disk cooldown suppression: network only |
+| `BLOOD_SEARCH_CACHE_DIR` | `~/.cache/blood-search` | Disk cache directory (10-minute TTL, 256 files max; also holds per-engine `bs-breaker-<engine>` circuit-breaker state) |
+| `BLOOD_SEARCH_NO_CACHE` | unset | `1` disables the disk cache and circuit-breaker suppression: network only |
 | `BLOOD_SEARCH_EXA` | `1` (enabled) | Exa MCP upstream; `0` or `false` disables it completely |
 | `BLOOD_SEARCH_EXA_KEY` | empty | Optional Exa API key (takes precedence over `EXA_API_KEY`; never logged, never in the URL/argv) |
 | `EXA_API_KEY` | empty | Optional Exa API key for higher limits on `https://mcp.exa.ai/mcp` (sent via a 0600 curl config) |
@@ -211,13 +230,16 @@ Defaults worth knowing:
 * Upstream requests are bounded: gzip accepted, 1.5 s connect, 2.5 s total for fast engines,
   science 2.0 s (Crossref 1.4 s), Marginalia 2.0 s, Exa 1.8 s. A dead source is simply absent from
   the answer.
-* Exa MCP is enabled by default (`https://mcp.exa.ai/mcp`) and runs in the same parallel fan-out
-  with an automatic 60 s rate-limit circuit breaker; a rate-limit/error reply marks Exa
-  unresponsive and is never leaked as a result, and the search falls back to the keyless sources.
-  A valid hit whose snippet merely mentions "rate limit" is still parsed normally. Exa settings are
-  resolved once at `serve` startup and passed down, so `BLOOD_SEARCH_EXA=0` works on every OS and
-  the cache key separates Exa-enabled and Exa-disabled answers. With `BLOOD_SEARCH_NO_CACHE=1` the
-  disk cooldown marker is ignored for deterministic cold runs.
+* Every engine runs behind a per-engine circuit breaker (`bs-breaker-<engine>` in the cache
+  directory): failures open exponential backoff windows of 20 s, 60 s and 180 s (an explicit Exa
+  rate-limit starts at 60 s), open engines are skipped before `fan_out` and reported in
+  `unresponsive_engines`, and a success clears the breaker. Exa MCP is enabled by default
+  (`https://mcp.exa.ai/mcp`) and runs in the same parallel fan-out; a rate-limit/error reply marks
+  Exa unresponsive and is never leaked as a result, and the search falls back to the keyless
+  sources. A valid hit whose snippet merely mentions "rate limit" is still parsed normally. Exa
+  settings are resolved once at `serve` startup and passed down, so `BLOOD_SEARCH_EXA=0` works on
+  every OS and the cache key separates Exa-enabled and Exa-disabled answers. With
+  `BLOOD_SEARCH_NO_CACHE=1` breaker state is ignored for deterministic cold runs.
 * Failed, empty or heavily degraded (at least half the upstreams down) results are never cached on
   disk or in RAM, and Markdown output notes any unavailable engines (for example
   `- note: unavailable: stackoverflow, exa`) instead of silently omitting them.
@@ -233,9 +255,9 @@ Defaults worth knowing:
 package.blood         name blood_search, version 0.1.0, entry blood_search.main
 src/main.blood        CLI: search, fetch, serve, mcp, --help, --version
 src/util.blood        lowercase, env, clock, hex, UTF-8 truncation, URL normalization, JSON helpers
-src/cache.blood       disk TTL cache plus the 128-entry in-memory tier
-src/fetch.blood       curl, the SSRF guard, upstream parsers, fetch_smart
-src/sources.blood     source routing, query relevance reranking, canonical dedup, host diversity
+src/cache.blood       disk TTL cache, 128-entry in-memory tier and per-engine circuit breaker
+src/fetch.blood       curl, the SSRF guard, upstream parsers, fetch_smart, best_snippet
+src/sources.blood     source routing, RRF+BM25F ranking, site:/quote operators, dedup, diversity
 src/serve.blood       HTTP/1.1 server, worker threads, shared RAM cache
 src/rpc.blood         JSON-RPC 2.0 framing, MCP tool schemas and dispatch
 src/*_tests.blood     test suite (run with `blood test`)

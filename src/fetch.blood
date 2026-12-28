@@ -32,14 +32,14 @@ pub const DEFAULT_USER_AGENT: str = "blood-search/0.1 (+https://github.com/lkuke
 /// Firecrawl is strictly opt-in: empty means skip it and go straight to the direct fetch path.
 const DEFAULT_FIRECRAWL_URL: str = ""
 pub const SNIPPET_MAX: u64 = 240u64
+/// Parsers keep enough source text for the query-biased sentence extractor to find the answer
+/// after boilerplate; the final renderer still clips to `SNIPPET_MAX` (or 120 compact).
+pub const SNIPPET_SOURCE_MAX: u64 = 1200u64
 /// Exa's public MCP endpoint: free neural web search, no key required, optional key for limits.
 pub const EXA_MCP_BASE: str = "https://mcp.exa.ai/mcp"
 pub const EXA_ACCEPT: str = "application/json, text/event-stream"
 /// Exa's fast neural search answers in ~350-450 ms; 1.8 s leaves room for a busy host.
 pub const EXA_BUDGET_MS: u64 = 1800u64
-/// Rate-limited Exa is skipped for a minute so bursts fall back to the keyless sources.
-pub const EXA_COOLDOWN_S: u64 = 60u64
-pub const EXA_COOLDOWN_FILE: str = "bs-exa-cooldown"
 const HEADER_READ_CAP: u64 = 65536u64
 const PDF_TEXT_CAP: u64 = 524288u64
 const MAX_PDF_BYTES: u64 = 10485760u64
@@ -194,6 +194,241 @@ pub fn sanitize_multiline(s: str) -> str {
         }
     }
     out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------- query-biased snippets
+
+fn snippet_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn snippet_bound_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || b == 95u8 || b >= 128u8
+}
+
+fn snippet_is_checkbox(low: str) -> bool {
+    low.starts_with("- [x]") || low.starts_with("- [ ]")
+        || low.starts_with("* [x]") || low.starts_with("* [ ]")
+}
+
+fn strip_known_prefix(raw: str, low: str, prefix: str) -> Option<str> {
+    if !low.starts_with(prefix.clone()) { return .None }
+    let rest = raw[prefix.len()..].trim().clone()
+    if rest.starts_with(":") || rest.starts_with("-") { rest = rest[1u64..].trim().clone() }
+    .Some(rest)
+}
+
+fn boilerplate_line(raw: str) -> Option<str> {
+    let low = blood_search.util.ascii_lower(raw.clone())
+    if snippet_is_checkbox(low.clone()) { return .Some("".clone()) }
+    if low.starts_with("### pre-submission checklist") {
+        return .Some("".clone())
+    }
+    if low.starts_with("## summary") {
+        return .Some(strip_known_prefix(raw, low, "## summary".clone()) ?? "".clone())
+    }
+    if low.starts_with("[!note]") {
+        return .Some(strip_known_prefix(raw, low, "[!note]".clone()) ?? "".clone())
+    }
+    if low.starts_with("[!important]") {
+        return .Some(strip_known_prefix(raw, low, "[!important]".clone()) ?? "".clone())
+    }
+    if low.starts_with("[!warning]") || low.starts_with("[!tip]") {
+        let prefix = if low.starts_with("[!warning]") { "[!warning]" } else { "[!tip]" }
+        return .Some(strip_known_prefix(raw, low, prefix.clone()) ?? "".clone())
+    }
+    .None
+}
+
+/// Remove GitHub issue template headings, checkboxes and callout markers line by line while
+/// keeping any substantive prose that followed a marker on the same line.
+fn strip_issue_boilerplate(text: str) -> str {
+    let lines = text.split("\n")
+    let kept: Vec<str> = Vec.new()
+    for i in 0..lines.len() {
+        let raw = lines[i].trim().clone()
+        if raw.is_empty() { continue }
+        match boilerplate_line(raw.clone()) {
+            .Some(rest) => {
+                if !rest.is_empty() { kept.push(rest) }
+            },
+            .None => kept.push(raw),
+        }
+    }
+    std.text.join(kept, "\n")
+}
+
+fn snippet_sentences(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        let is_end = b == 46u8 || b == 33u8 || b == 63u8
+        let boundary = b == 10u8 || (is_end && (i + 1u64 >= n || snippet_ws_byte(text.byte(i + 1u64))))
+        if boundary {
+            let end = if b == 10u8 { i } else { i + 1u64 }
+            let cand = collapse_ws(text[start..end].clone())
+            if !cand.is_empty() { out.push(cand) }
+            let j = i + 1u64
+            if b != 10u8 {
+                while j < n && snippet_ws_byte(text.byte(j)) { j = j + 1u64 }
+            }
+            i = j
+            start = j
+        } else {
+            i = i + 1u64
+        }
+    }
+    if start < n {
+        let cand = collapse_ws(text[start..n].clone())
+        if !cand.is_empty() { out.push(cand) }
+    }
+    out
+}
+
+fn snippet_token_hit(low: str, tok: str) -> bool {
+    if tok.is_empty() || low.is_empty() { return false }
+    let hay_len = low.len()
+    let tok_len = tok.len()
+    if tok_len > hay_len { return false }
+    let last = hay_len - tok_len
+    let at: u64 = 0u64
+    while at <= last {
+        let found = match try low[at..].find(tok.clone()) {
+            .Ok(off) => at + off,
+            .Err(_) => break,
+        }
+        let left_ok = found == 0u64 || !snippet_bound_byte(low.byte(found - 1u64))
+        let end = found + tok_len
+        let right_ok = end >= hay_len || !snippet_bound_byte(low.byte(end))
+        if left_ok && right_ok { return true }
+        at = found + tok_len
+    }
+    false
+}
+
+fn snippet_contiguous_bonus(low: str, tokens: Vec<str>) -> u64 {
+    if tokens.len() < 2u64 { return 0u64 }
+    let bonus: u64 = 0u64
+    for i in 0..(tokens.len() - 1u64) {
+        let a = tokens[i].clone()
+        let b = tokens[i + 1u64].clone()
+        if low.contains("${a} ${b}") || low.contains("${a}-${b}") { bonus = bonus + 8u64 }
+    }
+    let full = std.text.join(tokens.clone(), " ")
+    if low.contains(full.clone()) { bonus = bonus + 12u64 }
+    bonus
+}
+
+fn snippet_noise_penalty(low: str) -> u64 {
+    let trimmed = low.trim().clone()
+    let pen: u64 = 0u64
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") { pen = pen + 30u64 }
+    if trimmed.contains("://") && trimmed.split(" ").len() <= 2u64 { pen = pen + 20u64 }
+    if trimmed.contains("|") && (trimmed.starts_with("|") || trimmed.contains("---")) { pen = pen + 25u64 }
+    if snippet_is_checkbox(trimmed) { pen = pen + 30u64 }
+    pen
+}
+
+fn snippet_score(sentence: str, tokens: Vec<str>, idx: u64) -> (u64, bool) {
+    let low = blood_search.util.ascii_lower(sentence)
+    let score: u64 = 0u64
+    let matched = false
+    for i in 0..tokens.len() {
+        let tok = tokens[i].clone()
+        if snippet_token_hit(low.clone(), tok.clone()) {
+            matched = true
+            let w = if tok.len() < 2u64 { 2u64 } else { tok.len() }
+            score = score + w
+        }
+    }
+    if !matched { return (0u64, false) }
+    score = score + snippet_contiguous_bonus(low.clone(), tokens.clone())
+    if idx == 0u64 { score = score + 2u64 } else if idx == 1u64 { score = score + 1u64 }
+    let pen = snippet_noise_penalty(low)
+    if score > pen { score = score - pen } else { score = 0u64 }
+    (score, matched)
+}
+
+fn same_snippet_sentence(a: str, b: str) -> bool {
+    let la = blood_search.util.ascii_lower(collapse_ws(a))
+    let lb = blood_search.util.ascii_lower(collapse_ws(b))
+    if la == lb { return true }
+    la.contains(lb.clone()) || lb.contains(la)
+}
+
+fn better_sentence(candidate: u64, current: u64, scores: Vec<u64>) -> bool {
+    scores[candidate] > scores[current]
+        || (scores[candidate] == scores[current] && candidate < current)
+}
+
+fn pick_top_sentences(scores: Vec<u64>, hits: Vec<bool>) -> Vec<u64> {
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    for i in 0..scores.len() {
+        if !hits[i] || scores[i] == 0u64 { continue }
+        let Some(fi) = first else {
+            first = .Some(i)
+            continue
+        }
+        if better_sentence(i, fi, scores.clone()) {
+            second = first
+            first = .Some(i)
+            continue
+        }
+        match second {
+            .None => { second = .Some(i) },
+            .Some(si) => {
+                if better_sentence(i, si, scores.clone()) { second = .Some(i) }
+            },
+        }
+    }
+    let out: Vec<u64> = Vec.new()
+    let Some(fi) = first else { return out }
+    out.push(fi)
+    if second is .Some(si) { out.push(si) }
+    if out.len() == 2u64 && out[0u64] > out[1u64] {
+        let tmp = out[0u64].clone()
+        out[0u64] = out[1u64].clone()
+        out[1u64] = tmp
+    }
+    out
+}
+
+/// Marginalia-style query-biased sentence extractor: skip GitHub template boilerplate, score each
+/// sentence by distinct query-token hits (length-weighted) plus contiguous-phrase and early
+/// bonuses, penalize URL/table/checkbox noise, then join the top 1-2 sentences with ` // ` and
+/// clip safely to `max_bytes`. Falls back to the clean text start when nothing matches.
+pub fn best_snippet(text: str, query_tokens: Vec<str>, max_bytes: u64) -> str {
+    if max_bytes == 0u64 { return "".clone() }
+    let cleaned = strip_issue_boilerplate(sanitize_multiline(text))
+    let sentences = snippet_sentences(cleaned.clone())
+    let scores: Vec<u64> = Vec.new()
+    let hits: Vec<bool> = Vec.new()
+    for i in 0..sentences.len() {
+        let (s, m) = snippet_score(sentences[i].clone(), query_tokens.clone(), i)
+        scores.push(s)
+        hits.push(m)
+    }
+    let top = pick_top_sentences(scores, hits)
+    if top.is_empty() {
+        let flat = collapse_ws(cleaned)
+        return blood_search.util.truncate_utf8(flat, max_bytes)
+    }
+    let chosen: Vec<str> = Vec.new()
+    for i in 0..top.len() {
+        let s = sentences[top[i]].clone()
+        let dup = false
+        for j in 0..chosen.len() {
+            if same_snippet_sentence(chosen[j].clone(), s.clone()) { dup = true }
+        }
+        if !dup { chosen.push(s) }
+    }
+    let joined = std.text.join(chosen, " // ")
+    blood_search.util.truncate_utf8(joined, max_bytes)
 }
 
 pub fn year_of(s: str) -> str {
@@ -891,7 +1126,7 @@ fn openalex_title(w: std.json.Value) -> str {
 
 fn openalex_abstract(w: std.json.Value) -> str {
     match w.get_view("abstract_inverted_index") {
-        .Some(inv) => reconstruct_abstract(inv, 45u64),
+        .Some(inv) => reconstruct_abstract(inv, 120u64),
         .None => "",
     }
 }
@@ -918,14 +1153,14 @@ pub fn parse_openalex(json: str, max: u64, mut out: Vec<SearchHit>) {
         add_url(mut urls, mut seen, pdf.clone())
         add_url(mut urls, mut seen, blood_search.util.json_str_at(w, "id"))
         let cite_meta = if cites > 0u64 { "${cites} citations" } else { "" }
-        let abstract = clean_html_snippet(openalex_abstract(w))
+        let abstract = clean_snippet_source(openalex_abstract(w))
         let fallback = if !venue.is_empty() { venue.clone() } else { blood_search.util.json_str_at(w, "type") }
-        let snippet = if abstract.is_empty() { fallback } else { abstract }
+        let snippet = if abstract.is_empty() { clean_snippet_source(fallback) } else { abstract }
         out.push(SearchHit {
             source: "openalex",
             title: clean_html_snippet(title),
             meta: meta_line([venue, "${year}", cite_meta, authors]),
-            snippet: clip(clean_html_snippet(snippet), SNIPPET_MAX),
+            snippet,
             urls,
             popularity: cites,
             is_accepted: false,
@@ -1297,6 +1532,23 @@ pub fn clean_html_snippet(s: str) -> str {
     collapse_ws(strip_tags(decoded))
 }
 
+/// Like `clean_html_snippet` but keeps line breaks and up to `SNIPPET_SOURCE_MAX` bytes, so the
+/// renderer's query-biased sentence extractor can skip issue-template boilerplate and pick the
+/// exact answer sentence instead of whatever happened to land in the first 240 bytes.
+pub fn clean_snippet_source(s: str) -> str {
+    let once = strip_tags(s)
+    let decoded = decode_entities(once)
+    let no_tags = strip_tags(decoded)
+    let clean = sanitize_multiline(no_tags)
+    let lines = clean.split("\n")
+    let kept: Vec<str> = Vec.new()
+    for i in 0..lines.len() {
+        let line = collapse_ws(lines[i].trim().clone())
+        if !line.is_empty() { kept.push(line) }
+    }
+    blood_search.util.truncate_utf8(std.text.join(kept, "\n"), SNIPPET_SOURCE_MAX)
+}
+
 /// Marginalia public search: personal blogs and small sites, no rankings to game.
 pub fn parse_marginalia(json: str, max: u64, mut out: Vec<SearchHit>) {
     let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
@@ -1350,7 +1602,7 @@ pub fn parse_github_issues(json: str, max: u64, mut out: Vec<SearchHit>) {
             source: "github",
             title: clean_html_snippet(title),
             meta: meta_line([kind, blood_search.util.json_str_at(it, "state"), year_of(blood_search.util.json_str_at(it, "created_at"))]),
-            snippet: clip(clean_html_snippet(blood_search.util.json_str_at(it, "body")), SNIPPET_MAX),
+            snippet: clean_snippet_source(blood_search.util.json_str_at(it, "body")),
             urls,
             popularity,
             is_accepted: false,
@@ -1642,8 +1894,8 @@ fn se_is_excerpt(it: std.json.Value) -> bool {
 }
 
 fn parse_se_excerpt(it: std.json.Value, site: str) -> Option<SearchHit> {
-    let excerpt = clean_html_snippet(blood_search.util.json_str_at(it, "excerpt"))
-    let body = clean_html_snippet(blood_search.util.json_str_at(it, "body"))
+    let excerpt = clean_snippet_source(blood_search.util.json_str_at(it, "excerpt"))
+    let body = clean_snippet_source(blood_search.util.json_str_at(it, "body"))
     let rich = if !excerpt.is_empty() { excerpt } else { body }
     let qid = u64_field(it, "question_id")
     let aid = u64_field(it, "answer_id")
@@ -1654,7 +1906,7 @@ fn parse_se_excerpt(it: std.json.Value, site: str) -> Option<SearchHit> {
     let title = if raw_title.is_empty() { clip(rich.clone(), 80u64) } else { raw_title }
     if title.is_empty() { return .None }
     let tags = clean_html_snippet(json_str_list(it, "tags"))
-    let snippet = if rich.is_empty() { tags } else { rich }
+    let snippet = if rich.is_empty() { clean_snippet_source(tags.clone()) } else { rich }
     let score = u64_field(it, "score")
     let qscore = u64_field(it, "question_score")
     let votes = if score > 0u64 { score } else { qscore }
@@ -1668,7 +1920,7 @@ fn parse_se_excerpt(it: std.json.Value, site: str) -> Option<SearchHit> {
         source: "stackoverflow",
         title,
         meta,
-        snippet: clip(snippet, SNIPPET_MAX),
+        snippet,
         urls: [url],
         popularity: votes,
         is_accepted: accepted,
@@ -2052,30 +2304,37 @@ pub fn exa_header_config(key: str) -> str {
 }
 
 pub fn exa_payload(raw_q: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${json_str(raw_q)},\"numResults\":5,\"type\":\"fast\"}}}"
+    exa_payload_with(raw_q, Vec.new())
 }
 
+/// `exa_payload` plus Exa's documented `includeDomains` filter when a `site:` operator is present.
+pub fn exa_payload_with(raw_q: str, include_domains: Vec<str>) -> str {
+    let domain_json = if include_domains.is_empty() {
+        "".clone()
+    } else {
+        let quoted: Vec<str> = Vec.new()
+        for i in 0..include_domains.len() {
+            quoted.push(json_str(include_domains[i].clone()))
+        }
+        ",\"includeDomains\":[${std.text.join(quoted, ",")}]".clone()
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${json_str(raw_q)},\"numResults\":5,\"type\":\"fast\"${domain_json}}}}"
+}
+
+/// Legacy Exa cooldown helpers delegate to the generalized per-engine breaker for `"exa"`.
 pub fn exa_cooldown_path(cache_dir: str) -> str {
-    "${cache_dir}/${EXA_COOLDOWN_FILE}"
+    if cache_dir.is_empty() { return "".clone() }
+    blood_search.cache.breaker_path(cache_dir, "exa")
 }
 
 pub fn exa_in_cooldown(cache_dir: str, now_s: u64) -> bool needs { std.sys.Fs } {
-    if cache_dir.is_empty() { return false }
-    let raw = try { std.sys.Fs.read_text(exa_cooldown_path(cache_dir))? } catch {
-        std.sys.IoError { .. } => return false,
-        std.Malformed { .. } => return false,
-    }
-    let stamp = std.num.parse_u64(raw.trim().clone()) ?? 0u64
-    if stamp == 0u64 { return false }
-    if stamp <= now_s { return now_s - stamp < EXA_COOLDOWN_S }
-    stamp - now_s < EXA_COOLDOWN_S
+    let path = exa_cooldown_path(cache_dir.clone())
+    if path.is_empty() { return false }
+    blood_search.cache.breaker_open(cache_dir, "exa", now_s)
 }
 
 pub fn mark_exa_cooldown(cache_dir: str, now_s: u64) needs { std.sys.Fs } {
-    if cache_dir.is_empty() { return }
-    let _ = try { std.sys.Fs.make_dir_all(cache_dir.clone())? } catch { std.sys.IoError { .. } => () }
-    let path = exa_cooldown_path(cache_dir)
-    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${now_s}"))? } catch { std.sys.IoError { .. } => () }
+    blood_search.cache.breaker_record_failure(cache_dir, "exa", now_s, true)
 }
 
 fn exa_rate_limit_prose(text: str) -> bool {
@@ -2126,12 +2385,12 @@ fn exa_push_block(
     let t = sanitize_text(title.clone())
     let u = url.trim().clone()
     if t.is_empty() || !is_http_url(u.clone()) { return }
-    let clean = sanitize_text(text.clone())
+    let clean = clean_snippet_source(text.clone())
     out.push(SearchHit {
         source: "exa".clone(),
         title: t,
         meta: exa_author_meta(author, date),
-        snippet: clip(clean, SNIPPET_MAX),
+        snippet: clean,
         urls: [u],
         popularity: 0u64,
         is_accepted: false,
@@ -2288,6 +2547,43 @@ pub fn parse_exa_mcp(body: str, max: u64, mut out: Vec<SearchHit>) -> bool {
 
 // ---------------------------------------------------------------- rendering
 
+fn snippet_stop_word(tok: str) -> bool {
+    if tok == "the" || tok == "and" || tok == "for" || tok == "with" || tok == "that" { return true }
+    if tok == "from" || tok == "this" || tok == "what" || tok == "how" || tok == "why" { return true }
+    tok == "are" || tok == "was" || tok == "were" || tok == "into" || tok == "about"
+}
+
+fn trim_snippet_token(raw: str) -> str {
+    let s = raw.trim().clone()
+    while !s.is_empty() {
+        let b = s.byte(0u64)
+        let trim_left = b == 34u8 || b == 39u8 || b == 40u8 || b == 44u8 || b == 46u8 || b == 58u8
+        if trim_left { s = s[1u64..].clone() } else { break }
+    }
+    while !s.is_empty() {
+        let b = s.byte(s.len() - 1u64)
+        let trim_right = b == 34u8 || b == 39u8 || b == 41u8 || b == 44u8 || b == 46u8
+            || b == 58u8 || b == 59u8 || b == 63u8 || b == 33u8
+        if trim_right { s = s[0u64..(s.len() - 1u64)].clone() } else { break }
+    }
+    s
+}
+
+/// Lightweight query terms for `render_hits` when the caller is outside `sources` (which owns the
+/// full symbol-aware tokenizer). Operators like `site:` and quotes are stripped.
+fn render_query_tokens(query: str) -> Vec<str> {
+    let parts = blood_search.util.ascii_lower(query.trim().clone()).split(" ")
+    let out: Vec<str> = Vec.new()
+    for i in 0..parts.len() {
+        let tok = trim_snippet_token(parts[i].clone())
+        if tok.is_empty() || tok.len() < 2u64 { continue }
+        if tok.starts_with("site:") { continue }
+        if snippet_stop_word(tok.clone()) { continue }
+        if !out.contains(tok.clone()) { out.push(tok) }
+    }
+    out
+}
+
 /// Two crisp lines per hit: `N. **Title** (src · meta) — snippet` then the exact URLs on one
 /// line, so URI grounding can copy them verbatim and an agent sees twice the sites per token.
 pub fn render_hits(tool: str, query: str, hits: Vec<SearchHit>, notes: Vec<str>) -> str {
@@ -2299,12 +2595,13 @@ pub fn render_hits(tool: str, query: str, hits: Vec<SearchHit>, notes: Vec<str>)
         lines.push("No results.")
         return std.text.join(lines, "\n")
     }
+    let qtokens = render_query_tokens(query.clone())
     for i in 0..hits.len() {
         let h = hits[i]
         let raw_meta = if h.meta.is_empty() { h.source.clone() } else { "${h.source} · ${h.meta}" }
         let title = sanitize_text(h.title.clone())
         let meta = sanitize_text(raw_meta)
-        let snippet = sanitize_text(h.snippet.clone())
+        let snippet = sanitize_text(best_snippet(h.snippet.clone(), qtokens.clone(), SNIPPET_MAX))
         let head = "${i + 1u64}. **${title}** (${meta})"
         if snippet.is_empty() {
             lines.push(head)

@@ -16,22 +16,33 @@ pub const HOST_CAP: u64 = 3u64
 /// Shared cap for the arXiv/DOI paper family, so one paper host cannot take over the page.
 const FAMILY_CAP: u64 = 4u64
 const FAMILY_MIN_TOTAL: u64 = 6u64
-const CONVERGE_BOOST: u64 = 6u64
 const PER_ENGINE_MIN: u64 = 4u64
 const PER_ENGINE_MAX: u64 = 12u64
-const RANK_SPAN: u64 = 8u64
-/// Query-token relevance weights: a title match says the most, a URL next, a snippet least.
-const RELEVANCE_TITLE: u64 = 18u64
-const RELEVANCE_URL: u64 = 10u64
-const RELEVANCE_CONTENT: u64 = 5u64
+/// Weighted Reciprocal Rank Fusion: `(engine_weight * 1000) / (20 + pos)` (Cormack SIGIR 2009).
+pub const RRF_K: u64 = 20u64
+const RRF_SCALE: u64 = 1000u64
+/// BM25F field weights in tenths: title 2.0x, content 1.0x, URL 0.5x.
+const BM25F_TITLE_WEIGHT: u64 = 20u64
+const BM25F_CONTENT_WEIGHT: u64 = 10u64
+const BM25F_URL_WEIGHT: u64 = 5u64
+const BM25F_TITLE_REF: u64 = 60u64
+const BM25F_CONTENT_REF: u64 = 240u64
+const BM25F_URL_REF: u64 = 60u64
+const BM25F_DIVISOR: u64 = 50u64
 /// Exact phrase matches in the title or snippet are strong evidence of the topic.
 const PHRASE_TITLE: u64 = 40u64
 const PHRASE_CONTENT: u64 = 20u64
+/// A user-quoted `"phrase"` is a hard intent signal: +400 when it appears verbatim.
+pub const QUOTED_PHRASE_BOOST: u64 = 400u64
 /// Flags, scoped identifiers and snake_case names carry extra weight over plain words.
 const SYMBOL_BONUS: u64 = 8u64
 /// A row sharing no token with the query is noise: demoted far enough that an engine's own rank-1
 /// filler can never outrank an on-topic page from a weaker engine.
-const IRRELEVANT_PENALTY: u64 = 40u64
+const IRRELEVANT_PENALTY: u64 = 400u64
+/// Missing the longest/rarest anchor term on a multi-term query is penalised on top of coverage.
+const ANCHOR_MISS_PENALTY: u64 = 180u64
+/// Matching every distinct query term on a multi-term query earns an explicit bonus.
+const FULL_COVERAGE_BONUS: u64 = 120u64
 /// A multi-term hit matching fewer than 40% of the query terms is penalised as a coincidence.
 const COVERAGE_MIN_PCT: u64 = 40u64
 /// Query tokens shorter than this ("a", "is", "of") carry no topic and are dropped.
@@ -44,9 +55,14 @@ const SCIENCE_BUDGET_MS: u64 = 2000u64
 const MARGINALIA_BUDGET_MS: u64 = 2000u64
 /// Hacker News and Lobsters share the 2.5 s fast-query budget so a busy fan-out never empties `blogs`.
 const BLOG_BUDGET_MS: u64 = 2500u64
-/// Exact man-page stem (`curl(1)` for `curl`) and docs.rs crate stem (`tokio`) matches.
-const MAN_STEM_BOOST: u64 = 16u64
-const DOCSRS_STEM_BOOST: u64 = 12u64
+/// Exact man-page stem (`curl(1)` for `curl`) and docs.rs crate stem (`tokio`) matches, scaled to
+/// sit alongside RRF and BM25F.
+const MAN_STEM_BOOST: u64 = 160u64
+const DOCSRS_STEM_BOOST: u64 = 120u64
+/// Popularity, accepted answers and docs authority are scaled with RRF (was 1x, now 10x).
+const POP_SCALE: u64 = 10u64
+const ACCEPTED_BOOST: u64 = 80u64
+const AUTHORITY_BOOST: u64 = 120u64
 /// Hugging Face paper search answers in ~700-900 ms, so it gets a little more room.
 const HF_PAPERS_BUDGET_MS: u64 = 1800u64
 
@@ -107,6 +123,173 @@ pub fn wire_key_parts(
     (cat, n, key)
 }
 
+// ---------------------------------------------------------------- query operators
+
+/// One parsed query: the raw string, the operator-free `clean_query` for keyless APIs, the
+/// `site:` host/path (plus a GitHub `owner/repo` shortcut) and any `"quoted phrases"`.
+pub struct QuerySpec {
+    pub raw: str,
+    pub clean_query: str,
+    pub site_host: str,
+    pub site_path: str,
+    pub github_repo: str,
+    pub quoted_phrases: Vec<str>,
+}
+
+fn extract_quoted_phrases(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw.byte(i) == 34u8 {
+            let j: u64 = i + 1u64
+            let found: Option<u64> = .None
+            let k: u64 = i + 1u64
+            while k < n && found.is_none() {
+                if raw.byte(k) == 34u8 { found = .Some(k) }
+                k = k + 1u64
+            }
+            match found {
+                .Some(end) => {
+                    let phrase = blood_search.fetch.collapse_ws(raw[j..end].clone())
+                    if !phrase.is_empty() { out.push(phrase) }
+                    i = end + 1u64
+                },
+                .None => { i = i + 1u64 },
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+fn trim_slashes_both(s: str) -> str {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && s.byte(a) == 47u8 { a = a + 1u64 }
+    while b > a && s.byte(b - 1u64) == 47u8 { b = b - 1u64 }
+    s[a..b].clone()
+}
+
+fn strip_url_scheme(s: str) -> str {
+    let low = blood_search.util.ascii_lower(s.clone())
+    if low.starts_with("https://") { return s[8u64..].clone() }
+    if low.starts_with("http://") { return s[7u64..].clone() }
+    s.clone()
+}
+
+fn normalize_site_host(raw: str) -> str {
+    let h = blood_search.util.ascii_lower(raw.trim().clone())
+    while h.ends_with(".") { h = h[0u64..(h.len() - 1u64)].clone() }
+    if h.starts_with("www.") { h = h[4u64..].clone() }
+    h
+}
+
+fn split_site_value(value: str) -> (str, str) {
+    let v = trim_slashes_both(strip_url_scheme(value.trim().clone()))
+    if v.is_empty() { return ("".clone(), "".clone()) }
+    match try v.find("/") {
+        .Ok(i) => (normalize_site_host(v[0u64..i].clone()), trim_slashes_both(v[(i + 1u64)..].clone())),
+        .Err(_) => (normalize_site_host(v), "".clone()),
+    }
+}
+
+fn github_repo_from_path(host: str, path: str) -> str {
+    if host != "github.com" || path.is_empty() { return "".clone() }
+    let raw_segs = path.split("/")
+    let segs: Vec<str> = Vec.new()
+    for i in 0..raw_segs.len() {
+        let seg = raw_segs[i].trim().clone()
+        if !seg.is_empty() { segs.push(seg) }
+    }
+    if segs.len() != 2u64 { return "".clone() }
+    "${segs[0u64]}/${segs[1u64]}"
+}
+
+fn site_token_at(raw: str, i: u64) -> bool {
+    if i > 0u64 {
+        let prev = raw.byte(i - 1u64)
+        if !(prev == 32u8 || prev == 9u8 || prev == 10u8 || prev == 13u8) { return false }
+    }
+    if i + 5u64 > raw.len() { return false }
+    blood_search.util.ascii_lower(raw[i..(i + 5u64)].clone()) == "site:"
+}
+
+/// Parse `site:<host>[/<path>]` (case-insensitive) and `"quoted phrases"` out of a raw query.
+pub fn parse_query_spec(raw: str) -> QuerySpec {
+    let trimmed = raw.trim().clone()
+    let quoted = extract_quoted_phrases(trimmed.clone())
+    let bytes = std.bytes.of_str(trimmed.clone())
+    let n = bytes.len()
+    let clean = std.bytes.Bytes.with_capacity(n)
+    let site_host = "".clone()
+    let site_path = "".clone()
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b == 34u8 {
+            i = i + 1u64
+            continue
+        }
+        if site_token_at(trimmed.clone(), i) {
+            let j = i + 5u64
+            while j < n && !(bytes[j] == 32u8 || bytes[j] == 9u8 || bytes[j] == 10u8 || bytes[j] == 13u8) {
+                j = j + 1u64
+            }
+            if site_host.is_empty() {
+                let (h, p) = split_site_value(trimmed[(i + 5u64)..j].clone())
+                site_host = h
+                site_path = p
+            }
+            i = j
+            continue
+        }
+        clean.push_byte(b)
+        i = i + 1u64
+    }
+    let clean_query = blood_search.fetch.collapse_ws(clean.to_str() ?? "")
+    let github_repo = github_repo_from_path(site_host.clone(), site_path.clone())
+    QuerySpec {
+        raw: trimmed,
+        clean_query,
+        site_host,
+        site_path,
+        github_repo,
+        quoted_phrases: quoted,
+    }
+}
+
+/// Query text for APIs that cannot parse `site:`/quotes; a site-only query falls back to the host.
+pub fn clean_query_for(spec: QuerySpec) -> str {
+    if !spec.clean_query.is_empty() { return spec.clean_query.clone() }
+    if !spec.site_host.is_empty() {
+        return if spec.site_path.is_empty() {
+            spec.site_host.clone()
+        } else {
+            "${spec.site_host}/${spec.site_path}"
+        }
+    }
+    "".clone()
+}
+
+/// GitHub search query with the native `repo:<owner>/<repo>` qualifier when `site:github.com/...`
+/// names exactly one repository.
+pub fn github_query_for(spec: QuerySpec) -> str {
+    let base = spec.clean_query.clone()
+    if spec.github_repo.is_empty() {
+        return if base.is_empty() { clean_query_for(spec) } else { base }
+    }
+    if base.is_empty() { return "repo:${spec.github_repo}" }
+    "${base} repo:${spec.github_repo}"
+}
+
+pub fn site_target(spec: QuerySpec) -> str {
+    if spec.site_host.is_empty() { return "".clone() }
+    if spec.site_path.is_empty() { return spec.site_host.clone() }
+    "${spec.site_host}/${spec.site_path}"
+}
+
 // ---------------------------------------------------------------- source URLs
 
 fn github_repos_url(q: str, n: u64) -> str {
@@ -131,7 +314,8 @@ fn hn_filler(tok: str) -> bool {
 }
 
 pub fn hackernews_url(q: str, n: u64) -> str {
-    let trimmed = q.trim().clone()
+    let spec = parse_query_spec(q.trim().clone())
+    let trimmed = clean_query_for(spec)
     let toks = query_tokens(trimmed.clone())
     let kept: Vec<str> = Vec.new()
     for i in 0..toks.len() {
@@ -164,7 +348,9 @@ fn arxiv_soft_word(tok: str) -> bool {
 /// `paper` are dropped, soft buzzwords are skipped on long queries, and the AND list is capped at
 /// three distinctive tokens so canonical papers whose abstracts omit one word still match.
 pub fn arxiv_url(q: str, n: u64) -> str {
-    let tokens = query_tokens(q.clone())
+    let spec = parse_query_spec(q.trim().clone())
+    let clean = clean_query_for(spec)
+    let tokens = query_tokens(clean.clone())
     let base: Vec<str> = Vec.new()
     for i in 0..tokens.len() {
         let tok = tokens[i].clone()
@@ -184,7 +370,7 @@ pub fn arxiv_url(q: str, n: u64) -> str {
         terms.push("all:${blood_search.fetch.url_encode(picked[i].clone())}")
     }
     let query = if terms.is_empty() {
-        "all:${blood_search.fetch.url_encode(q.trim().clone())}"
+        "all:${blood_search.fetch.url_encode(clean.trim().clone())}"
     } else {
         std.text.join(terms, "+AND+")
     }
@@ -200,13 +386,15 @@ fn wikipedia_filler(tok: str) -> bool {
 /// Strip conversational filler words before the Wikipedia search so "difference between TCP and
 /// UDP" queries "TCP UDP" and "best sourdough hydration percentage" queries the topic terms.
 pub fn wikipedia_query(q: str) -> str {
-    let tokens = query_tokens(q.trim().clone())
+    let spec = parse_query_spec(q.trim().clone())
+    let clean = clean_query_for(spec)
+    let tokens = query_tokens(clean.trim().clone())
     let kept: Vec<str> = Vec.new()
     for i in 0..tokens.len() {
         let tok = tokens[i].clone()
         if !wikipedia_filler(tok.clone()) { kept.push(tok) }
     }
-    if kept.is_empty() { return blood_search.fetch.url_encode(q.trim().clone()) }
+    if kept.is_empty() { return blood_search.fetch.url_encode(clean.trim().clone()) }
     blood_search.fetch.url_encode(std.text.join(kept, " "))
 }
 
@@ -218,7 +406,10 @@ pub fn wikipedia_url(q: str, n: u64) -> str {
 /// `select` trims OpenAlex's 178 KB work payload while keeping every field parsed, including the
 /// abstract inverted index used to reconstruct a real snippet sentence.
 pub fn openalex_url(q: str, n: u64) -> str {
-    "https://api.openalex.org/works?search=${q}&per-page=${n}&select=id,doi,title,publication_year,cited_by_count,primary_location,authorships,abstract_inverted_index"
+    let spec = parse_query_spec(q.trim().clone())
+    let clean = clean_query_for(spec)
+    let eq = blood_search.fetch.url_encode(clean.trim().clone())
+    "https://api.openalex.org/works?search=${eq}&per-page=${n}&select=id,doi,title,publication_year,cited_by_count,primary_location,authorships,abstract_inverted_index"
 }
 
 /// DuckDuckGo Instant Answer API: abstract plus related topics, no HTML and no disambiguation.
@@ -243,8 +434,10 @@ fn marginalia_url(q: str, n: u64) -> str {
 /// Relax a long query to its first three distinctive tokens, so Lobsters does not return zero
 /// hits for a four-word systems query.
 fn lobsters_query(q: str) -> str {
-    let toks = query_tokens(q.trim().clone())
-    if toks.len() <= 3u64 { return q.trim().clone() }
+    let spec = parse_query_spec(q.trim().clone())
+    let clean = clean_query_for(spec)
+    let toks = query_tokens(clean.clone())
+    if toks.len() <= 3u64 { return clean }
     let picked: Vec<str> = Vec.new()
     for i in 0..3u64 { picked.push(toks[i].clone()) }
     std.text.join(picked, " ")
@@ -258,12 +451,18 @@ pub fn lobsters_url(q: str) -> str {
 
 /// Peer-reviewed journals (ACM, IEEE, Nature, Springer...) beyond what arXiv carries.
 pub fn crossref_url(q: str, n: u64) -> str {
-    "https://api.crossref.org/works?query=${q}&rows=${n}&select=DOI,title,author,published,URL,is-referenced-by-count"
+    let spec = parse_query_spec(q.trim().clone())
+    let clean = clean_query_for(spec)
+    let eq = blood_search.fetch.url_encode(clean.trim().clone())
+    "https://api.crossref.org/works?query=${eq}&rows=${n}&select=DOI,title,author,published,URL,is-referenced-by-count"
 }
 
 /// Biomedical and clinical literature as well as physics and preprints.
 pub fn europepmc_url(q: str, n: u64) -> str {
-    "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${q}&format=json&pageSize=${n}&resultType=lite"
+    let spec = parse_query_spec(q.trim().clone())
+    let clean = clean_query_for(spec)
+    let eq = blood_search.fetch.url_encode(clean.trim().clone())
+    "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${eq}&format=json&pageSize=${n}&resultType=lite"
 }
 
 /// MDN: web platform, JavaScript, CSS and HTTP reference pages.
@@ -354,13 +553,21 @@ fn fast_json_up(engine: str, url: str) -> blood_search.fetch.Upstream {
     fast_up(engine, url, "application/json")
 }
 
-fn exa_up_with(raw_q: str, exa_key: str) -> blood_search.fetch.Upstream {
+fn exa_up_with(spec: QuerySpec, exa_key: str) -> blood_search.fetch.Upstream {
+    let domains: Vec<str> = Vec.new()
+    if !spec.site_host.is_empty() { domains.push(site_target(spec.clone())) }
+    let clean = clean_query_for(spec)
+    let body = if domains.is_empty() {
+        blood_search.fetch.exa_payload(clean)
+    } else {
+        blood_search.fetch.exa_payload_with(clean, domains)
+    }
     blood_search.fetch.Upstream {
         engine: "exa".clone(),
         url: blood_search.fetch.exa_url(),
         accept: blood_search.fetch.EXA_ACCEPT.clone(),
         budget_ms: blood_search.fetch.EXA_BUDGET_MS,
-        post_body: blood_search.fetch.exa_payload(raw_q),
+        post_body: body,
         api_key: exa_key.clone(),
     }
 }
@@ -385,13 +592,14 @@ fn exa_env_settings() -> (bool, str, str) needs { std.sys.Env } {
 /// trials. Every upstream is capped at <= 2 s (Crossref 1.4 s, HF Papers 1.8 s).
 pub fn science_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
     let sci_budget = std.num.min(blood_search.fetch.SEARCH_MAX_MS, SCIENCE_BUDGET_MS)
-    let eq = blood_search.fetch.url_encode(q.trim().clone())
+    let spec = parse_query_spec(q.trim().clone())
+    let clean = clean_query_for(spec)
     [
-        up("openalex", openalex_url(eq.clone(), n), "application/json", sci_budget),
-        up("arxiv", arxiv_url(q.clone(), n), "application/atom+xml", sci_budget),
-        up("crossref", crossref_url(eq.clone(), n), "application/json", CROSSREF_BUDGET_MS),
-        up("europepmc", europepmc_url(eq, n), "application/json", sci_budget),
-        up("hf-papers", hf_papers_url(q.clone()), "application/json", HF_PAPERS_BUDGET_MS),
+        up("openalex", openalex_url(clean.clone(), n), "application/json", sci_budget),
+        up("arxiv", arxiv_url(clean.clone(), n), "application/atom+xml", sci_budget),
+        up("crossref", crossref_url(clean.clone(), n), "application/json", CROSSREF_BUDGET_MS),
+        up("europepmc", europepmc_url(clean.clone(), n), "application/json", sci_budget),
+        up("hf-papers", hf_papers_url(clean), "application/json", HF_PAPERS_BUDGET_MS),
     ]
 }
 
@@ -456,16 +664,25 @@ fn wants_man_general(q: str) -> bool {
     ])
 }
 
+/// Parse a query once for upstream construction: spec, clean query, URL-encoded query and the
+/// GitHub query with any `repo:` qualifier.
+fn query_plan(q: str) -> (QuerySpec, str, str, str) {
+    let spec = parse_query_spec(q.trim().clone())
+    let rawq = clean_query_for(spec.clone())
+    let eq = blood_search.fetch.url_encode(rawq.clone())
+    let gq = blood_search.fetch.url_encode(github_query_for(spec.clone()))
+    (spec, rawq, eq, gq)
+}
+
 /// Always-on developer sources plus intent-routed web and Rust references: MDN/npm join only for
 /// web questions (or language-neutral ones), docs.rs/crates only for Rust ones, and man pages always.
 fn it_upstreams_with(
     q: str, n: u64, exa_enabled: bool, exa_key: str, cache_dir: str
 ) -> Vec<blood_search.fetch.Upstream> needs { std.sys.Fs, std.sys.Clock } {
-    let rawq = q.trim().clone()
-    let eq = blood_search.fetch.url_encode(rawq.clone())
+    let (spec, rawq, eq, gq) = query_plan(q)
     let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
-    ups.push(fast_up("github-repos", github_repos_url(eq.clone(), n), "application/vnd.github+json"))
-    ups.push(fast_up("github-issues", github_issues_url(eq.clone(), n), "application/vnd.github+json"))
+    ups.push(fast_up("github-repos", github_repos_url(gq.clone(), n), "application/vnd.github+json"))
+    ups.push(fast_up("github-issues", github_issues_url(gq, n), "application/vnd.github+json"))
     ups.push(fast_json_up("stackoverflow", stackoverflow_url(eq.clone(), n)))
     if wants_mdn_npm(rawq.clone()) {
         ups.push(fast_json_up("mdn", mdn_url(eq.clone(), n)))
@@ -478,15 +695,17 @@ fn it_upstreams_with(
     ups.push(fast_json_up("unix-se", unix_se_url(eq.clone(), n)))
     ups.push(fast_json_up("archwiki", archwiki_url(eq, n)))
     ups.push(fast_up("man-arch", man_arch_url(rawq.clone()), "text/html"))
-    if exa_active(exa_enabled, cache_dir) { ups.push(exa_up_with(rawq, exa_key)) }
+    if exa_active(exa_enabled, cache_dir) { ups.push(exa_up_with(spec, exa_key)) }
     ups
 }
 
 /// Wikipedia + Wikidata: encyclopedic background and entity facts.
 pub fn facts_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
-    let eq = blood_search.fetch.url_encode(q.trim().clone())
+    let spec = parse_query_spec(q.trim().clone())
+    let clean = clean_query_for(spec)
+    let eq = blood_search.fetch.url_encode(clean.clone())
     [
-        fast_json_up("wikipedia", wikipedia_url(q.trim().clone(), n)),
+        fast_json_up("wikipedia", wikipedia_url(clean, n)),
         fast_json_up("wikidata", wikidata_url(eq, n)),
     ]
 }
@@ -496,13 +715,14 @@ fn blogs_upstreams_with(
     q: str, n: u64, exa_enabled: bool, exa_key: str, cache_dir: str
 ) -> Vec<blood_search.fetch.Upstream> needs { std.sys.Fs, std.sys.Clock } {
     let marg_budget = std.num.min(blood_search.fetch.MARGINALIA_MAX_MS, MARGINALIA_BUDGET_MS)
-    let rawq = q.trim().clone()
+    let spec = parse_query_spec(q.trim().clone())
+    let rawq = clean_query_for(spec.clone())
     let eq = blood_search.fetch.url_encode(rawq.clone())
     let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
     ups.push(up("hn", hackernews_url(rawq.clone(), n), "application/json", BLOG_BUDGET_MS))
     ups.push(up("lobsters", lobsters_url(rawq.clone()), "text/html", BLOG_BUDGET_MS))
     ups.push(up("marginalia", marginalia_url(eq, n), "application/json", marg_budget))
-    if exa_active(exa_enabled, cache_dir) { ups.push(exa_up_with(rawq, exa_key)) }
+    if exa_active(exa_enabled, cache_dir) { ups.push(exa_up_with(spec, exa_key)) }
     ups
 }
 
@@ -511,20 +731,19 @@ fn blogs_upstreams_with(
 fn general_upstreams_with(
     q: str, n: u64, exa_enabled: bool, exa_key: str, cache_dir: str
 ) -> Vec<blood_search.fetch.Upstream> needs { std.sys.Fs, std.sys.Clock } {
-    let rawq = q.trim().clone()
-    let eq = blood_search.fetch.url_encode(rawq.clone())
+    let (spec, rawq, eq, gq) = query_plan(q)
     let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
     ups.push(fast_json_up("hn", hackernews_url(rawq.clone(), n)))
     ups.push(fast_up("lobsters", lobsters_url(rawq.clone()), "text/html"))
-    ups.push(fast_up("github-repos", github_repos_url(eq.clone(), n), "application/vnd.github+json"))
-    ups.push(fast_up("github-issues", github_issues_url(eq.clone(), n), "application/vnd.github+json"))
+    ups.push(fast_up("github-repos", github_repos_url(gq.clone(), n), "application/vnd.github+json"))
+    ups.push(fast_up("github-issues", github_issues_url(gq, n), "application/vnd.github+json"))
     ups.push(fast_json_up("stackoverflow", stackoverflow_url(eq.clone(), n)))
     ups.push(fast_json_up("wikipedia", wikipedia_url(rawq.clone(), n)))
     ups.push(fast_json_up("ddg-instant", ddg_instant_url(eq)))
     if wants_man_general(rawq.clone()) {
         ups.push(fast_up("man-arch", man_arch_url(rawq.clone()), "text/html"))
     }
-    if exa_active(exa_enabled, cache_dir) { ups.push(exa_up_with(rawq, exa_key)) }
+    if exa_active(exa_enabled, cache_dir) { ups.push(exa_up_with(spec, exa_key)) }
     ups
 }
 
@@ -1136,17 +1355,75 @@ pub fn collect_tracked_bodies(
     (hits, unresponsive)
 }
 
+fn exa_body_rate_limited(body: Option<str>) -> bool {
+    match body {
+        .Some(b) => {
+            let low = blood_search.util.ascii_lower(b)
+            low.contains("rate limit") || low.contains("too many requests")
+                || low.contains("ratelimited") || low.contains("429")
+                || low.contains("sign in to a free exa account")
+        },
+        .None => false,
+    }
+}
+
+/// Split a fan-out into engines safe to call now and engines still inside an open breaker window.
+/// Suspended engines are reported back so callers can name them in `unresponsive_engines`.
+pub fn filter_suspended(
+    ups: Vec<blood_search.fetch.Upstream>, cache_dir: str, now_s: u64
+) -> (Vec<blood_search.fetch.Upstream>, Vec<str>) needs { std.sys.Fs } {
+    let active: Vec<blood_search.fetch.Upstream> = Vec.new()
+    let suspended: Vec<str> = Vec.new()
+    for i in 0..ups.len() {
+        let u = ups[i].clone()
+        if blood_search.cache.breaker_open(cache_dir.clone(), u.engine.clone(), now_s) {
+            suspended.push(u.engine.clone())
+        } else {
+            active.push(u)
+        }
+    }
+    (active, suspended)
+}
+
 fn run_upstreams(
     ups: Vec<blood_search.fetch.Upstream>, ua: str, n: u64, cache_dir: str
 ) -> (Vec<blood_search.fetch.SearchHit>, Vec<str>, u64)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let total = ups.len()
-    let bodies = blood_search.fetch.fan_out(ups.clone(), ua)
-    let (hits, unresponsive) = collect_tracked_bodies(ups, bodies, n)
-    if unresponsive.contains("exa".clone()) {
-        blood_search.fetch.mark_exa_cooldown(cache_dir, blood_search.util.now_epoch_s())
+    let now_s = blood_search.util.now_epoch_s()
+    let (active, suspended) = filter_suspended(ups.clone(), cache_dir.clone(), now_s)
+    let bodies = blood_search.fetch.fan_out(active.clone(), ua)
+    let (hits, failed) = collect_tracked_bodies(active.clone(), bodies.clone(), n)
+    let unresponsive: Vec<str> = Vec.new()
+    for i in 0..suspended.len() { unresponsive.push(suspended[i].clone()) }
+    for i in 0..failed.len() { unresponsive.push(failed[i].clone()) }
+    if !cache_dir.is_empty() {
+        for i in 0..active.len() {
+            let engine = active[i].engine.clone()
+            let body = bodies.get(i) ?? .None
+            if failed.contains(engine.clone()) {
+                let explicit = engine == "exa" && exa_body_rate_limited(body)
+                if explicit {
+                    blood_search.fetch.mark_exa_cooldown(cache_dir.clone(), now_s)
+                } else {
+                    blood_search.cache.breaker_record_failure(cache_dir.clone(), engine, now_s, false)
+                }
+            } else {
+                blood_search.cache.breaker_clear(cache_dir.clone(), engine)
+            }
+        }
     }
     (hits, unresponsive, total)
+}
+
+fn report_suspended_exa(
+    move unresponsive: Vec<str>, total: u64, exa_enabled: bool, cache_dir: str, now_s: u64
+) -> (Vec<str>, u64) needs { std.sys.Fs } {
+    if !exa_enabled || cache_dir.is_empty() { return (unresponsive, total) }
+    if unresponsive.contains("exa".clone()) { return (unresponsive, total) }
+    if !blood_search.cache.breaker_open(cache_dir, "exa", now_s) { return (unresponsive, total) }
+    unresponsive.push("exa".clone())
+    (unresponsive, total + 1u64)
 }
 
 fn collect_tracked_with(
@@ -1155,8 +1432,11 @@ fn collect_tracked_with(
 ) -> (Vec<blood_search.fetch.SearchHit>, Vec<str>, u64)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let n = per_engine(limit)
+    let now_s = blood_search.util.now_epoch_s()
     let ups = upstreams_for_with(category, query.trim().clone(), n, exa_enabled, exa_key, cache_dir.clone())
-    run_upstreams(ups, ua, n, cache_dir)
+    let (hits, unresponsive, total) = run_upstreams(ups, ua, n, cache_dir.clone())
+    let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir, now_s)
+    (hits, unresponsive, total)
 }
 
 /// Every source of one category asked at once, resolving Exa settings from the environment.
@@ -1164,9 +1444,13 @@ fn collect_tracked(category: str, query: str, limit: u64, ua: str)
     -> (Vec<blood_search.fetch.SearchHit>, Vec<str>, u64)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let n = per_engine(limit)
+    let now_s = blood_search.util.now_epoch_s()
+    let exa_enabled = blood_search.fetch.exa_enabled()
     let ups = upstreams_for(category, query.trim().clone(), n)
     let cache_dir = blood_search.cache.dir_path() ?? ""
-    run_upstreams(ups, ua, n, cache_dir)
+    let (hits, unresponsive, total) = run_upstreams(ups, ua, n, cache_dir.clone())
+    let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir, now_s)
+    (hits, unresponsive, total)
 }
 
 // ---------------------------------------------------------------- ranking
@@ -1197,10 +1481,10 @@ pub fn engine_weight(engine: str) -> u64 {
     10u64
 }
 
-/// Earlier answers of one engine rank slightly higher than later ones.
-fn rank_bonus(pos: u64) -> u64 {
-    if pos >= RANK_SPAN { return 0u64 }
-    RANK_SPAN - pos
+/// Weighted Reciprocal Rank Fusion (Cormack SIGIR 2009, k = 20): each engine's rank contributes
+/// `(engine_weight * 1000) / (20 + pos)`, so merged multi-engine hits sum their RRF naturally.
+pub fn rrf_score(engine: str, pos: u64) -> u64 {
+    (engine_weight(engine) * RRF_SCALE) / (RRF_K + pos)
 }
 
 // ---------------------------------------------------------------- query relevance
@@ -1344,16 +1628,15 @@ pub fn query_tokens(query: str) -> Vec<str> {
     out
 }
 
-/// Whole-word/token matching against a lowercased haystack. `net` does not match `internet`,
-/// `curl` does not match `curls`, `order` does not match `border`; `fts5` still matches
-/// `sqlite-fts5-bm25` because punctuation is a boundary.
-fn token_matches_low(low_hay: str, tok: str) -> bool {
-    if tok.is_empty() || low_hay.is_empty() { return false }
+/// Count non-overlapping whole-word occurrences of `tok` in a lowercased field.
+fn token_freq_low(low_hay: str, tok: str) -> u64 {
+    if tok.is_empty() || low_hay.is_empty() { return 0u64 }
     let hay_len = low_hay.len()
     let tok_len = tok.len()
-    if tok_len > hay_len { return false }
+    if tok_len > hay_len { return 0u64 }
     let last = hay_len - tok_len
     let at: u64 = 0u64
+    let count: u64 = 0u64
     while at <= last {
         let found = match try low_hay[at..].find(tok.clone()) {
             .Ok(off) => at + off,
@@ -1362,10 +1645,21 @@ fn token_matches_low(low_hay: str, tok: str) -> bool {
         let left_ok = found == 0u64 || !bound_byte(low_hay.byte(found - 1u64))
         let end = found + tok_len
         let right_ok = end >= hay_len || !bound_byte(low_hay.byte(end))
-        if left_ok && right_ok { return true }
-        at = found + tok_len
+        if left_ok && right_ok {
+            count = count + 1u64
+            at = end
+        } else {
+            at = found + tok_len
+        }
     }
-    false
+    count
+}
+
+/// Whole-word/token matching against a lowercased haystack. `net` does not match `internet`,
+/// `curl` does not match `curls`, `order` does not match `border`; `fts5` still matches
+/// `sqlite-fts5-bm25` because punctuation is a boundary.
+fn token_matches_low(low_hay: str, tok: str) -> bool {
+    token_freq_low(low_hay, tok) > 0u64
 }
 
 /// Public whole-word matcher used by the ranking and any caller needing the same rule.
@@ -1426,42 +1720,122 @@ pub fn matched_token_count(tokens: Vec<str>, title: str, url: str, content: str)
     n
 }
 
-fn relevance_score(tokens: Vec<str>, phrase: str, title: str, url: str, content: str) -> u64 {
-    if tokens.is_empty() { return 0u64 }
-    let t = blood_search.util.ascii_lower(title)
-    let u = blood_search.util.ascii_lower(url)
-    let c = blood_search.util.ascii_lower(content)
-    let total_w: u64 = 0u64
+/// BM25 term-frequency saturation (k1 = 1.2) scaled by 1000: tf=1 -> 1000, tf=5 -> 1774.
+fn sat_tf(tf: u64) -> u64 {
+    if tf == 0u64 { return 0u64 }
+    (tf * 22_000u64) / (10u64 * tf + 12u64)
+}
+
+/// Length normalization factor scaled by 1000: no penalty up to the reference length, then decays.
+fn len_factor(len: u64, ref_len: u64) -> u64 {
+    if len <= ref_len { return 1000u64 }
+    ref_len * 1000u64 / len
+}
+
+fn field_sat(tf: u64, len: u64, ref_len: u64, weight_tenths: u64) -> u64 {
+    if tf == 0u64 { return 0u64 }
+    let s = sat_tf(tf) * len_factor(len, ref_len) / 1000u64
+    s * weight_tenths / 10u64
+}
+
+struct Bm25fResult {
+    pub score: u64,
+    pub matched: u64,
+    pub anchor_missing: bool,
+}
+
+/// BM25F field-weighted score: title 2.0x, content 1.0x, URL 0.5x with term-frequency
+/// saturation and length normalization, squared coverage scaling, full-coverage bonus and a
+/// worst-term (longest anchor) missing flag.
+fn bm25f_eval(tokens: Vec<str>, title: str, url: str, content: str) -> Bm25fResult {
+    if tokens.is_empty() {
+        return Bm25fResult { score: 0u64, matched: 0u64, anchor_missing: false }
+    }
+    let t_low = blood_search.util.ascii_lower(title.clone())
+    let u_low = blood_search.util.ascii_lower(url.clone())
+    let c_low = blood_search.util.ascii_lower(content.clone())
+    let t_len = title.len()
+    let u_len = url.len()
+    let c_len = content.len()
+    let raw_score: u64 = 0u64
+    let matched: u64 = 0u64
     let matched_w: u64 = 0u64
-    let field_sum: u64 = 0u64
+    let total_w: u64 = 0u64
+    let anchor_idx: u64 = 0u64
+    let anchor_len: u64 = 0u64
+    let anchor_matched = false
     for i in 0..tokens.len() {
         let tok = tokens[i].clone()
         let w = token_weight(tok.clone())
         total_w = total_w + w
-        let in_t = token_matches_low(t.clone(), tok.clone()) || acronym_matches(title.clone(), tok.clone())
-        let in_u = token_matches_low(u.clone(), tok.clone())
-        let in_c = token_matches_low(c.clone(), tok.clone())
-        if in_t || in_u || in_c { matched_w = matched_w + w }
-        if in_t { field_sum = field_sum + RELEVANCE_TITLE * w }
-        if in_u { field_sum = field_sum + RELEVANCE_URL * w }
-        if in_c { field_sum = field_sum + RELEVANCE_CONTENT * w }
-    }
-    if matched_w == 0u64 { return 0u64 }
-    let boost = if total_w > 0u64 { field_sum * matched_w / total_w } else { field_sum }
-    let low_phrase = blood_search.util.ascii_lower(blood_search.fetch.collapse_ws(phrase))
-    if low_phrase.len() >= 3u64 && low_phrase.contains(" ") {
-        if t.contains(low_phrase.clone()) {
-            boost = boost + PHRASE_TITLE
-        } else if c.contains(low_phrase.clone()) {
-            boost = boost + PHRASE_CONTENT
+        if tok.len() > anchor_len {
+            anchor_len = tok.len()
+            anchor_idx = i
+            anchor_matched = false
         }
+        let tf_t = token_freq_low(t_low.clone(), tok.clone())
+        if tf_t == 0u64 && acronym_matches(title.clone(), tok.clone()) { tf_t = 1u64 }
+        let tf_u = token_freq_low(u_low.clone(), tok.clone())
+        let tf_c = token_freq_low(c_low.clone(), tok.clone())
+        if tf_t == 0u64 && tf_u == 0u64 && tf_c == 0u64 { continue }
+        matched = matched + 1u64
+        matched_w = matched_w + w
+        if i == anchor_idx { anchor_matched = true }
+        let fw = field_sat(tf_t, t_len, BM25F_TITLE_REF, BM25F_TITLE_WEIGHT)
+            + field_sat(tf_c, c_len, BM25F_CONTENT_REF, BM25F_CONTENT_WEIGHT)
+            + field_sat(tf_u, u_len, BM25F_URL_REF, BM25F_URL_WEIGHT)
+        raw_score = raw_score + fw * w / BM25F_DIVISOR
     }
-    boost
+    if matched == 0u64 {
+        return Bm25fResult { score: 0u64, matched: 0u64, anchor_missing: tokens.len() >= 2u64 }
+    }
+    let pct = if total_w > 0u64 { matched_w * 100u64 / total_w } else { 0u64 }
+    let score = raw_score * pct * pct / 10_000u64
+    if matched == tokens.len() && tokens.len() >= 2u64 { score = score + FULL_COVERAGE_BONUS }
+    Bm25fResult { score, matched, anchor_missing: tokens.len() >= 2u64 && !anchor_matched }
 }
 
-/// Weighted query-token overlap of one hit: title matches count 18, URL 10, content 5, scaled by
-/// the weighted coverage fraction of the query terms matched. Zero means the hit shares no word
-/// at all with the query — the noise signal `base_score` demotes.
+fn phrase_bonus(phrase: str, title: str, content: str) -> u64 {
+    let low_phrase = blood_search.util.ascii_lower(blood_search.fetch.collapse_ws(phrase))
+    if low_phrase.len() < 3u64 || !low_phrase.contains(" ") { return 0u64 }
+    let t = blood_search.util.ascii_lower(title)
+    let c = blood_search.util.ascii_lower(content)
+    if t.contains(low_phrase.clone()) {
+        PHRASE_TITLE
+    } else if c.contains(low_phrase) {
+        PHRASE_CONTENT
+    } else {
+        0u64
+    }
+}
+
+fn quoted_phrase_boost(quoted: Vec<str>, title: str, content: str) -> u64 {
+    if quoted.is_empty() { return 0u64 }
+    let t = blood_search.util.ascii_lower(title)
+    let c = blood_search.util.ascii_lower(content)
+    for i in 0..quoted.len() {
+        let low = blood_search.util.ascii_lower(blood_search.fetch.collapse_ws(quoted[i].clone()))
+        if !low.is_empty() && (t.contains(low.clone()) || c.contains(low)) {
+            return QUOTED_PHRASE_BOOST
+        }
+    }
+    0u64
+}
+
+fn relevance_score(tokens: Vec<str>, phrase: str, title: str, url: str, content: str) -> u64 {
+    if tokens.is_empty() { return 0u64 }
+    let r = bm25f_eval(tokens.clone(), title.clone(), url, content.clone())
+    if r.matched == 0u64 { return 0u64 }
+    let score = r.score + phrase_bonus(phrase, title, content)
+    if r.anchor_missing {
+        if score >= ANCHOR_MISS_PENALTY { score = score - ANCHOR_MISS_PENALTY } else { score = 0u64 }
+    }
+    score
+}
+
+/// BM25F query-term relevance of one hit: title matches weigh 2.0x, content 1.0x, URL 0.5x with
+/// term saturation and length normalization, plus a phrase bonus and worst-term penalty. Zero
+/// means the hit shares no word at all with the query — the noise signal `base_score` demotes.
 pub fn relevance_boost(tokens: Vec<str>, title: str, url: str, content: str) -> u64 {
     let phrase = std.text.join(tokens.clone(), " ")
     relevance_score(tokens, phrase, title, url, content)
@@ -1491,7 +1865,7 @@ pub fn official_docs_host(host: str) -> bool {
 }
 
 fn authority_boost(url: str) -> u64 {
-    if official_docs_host(host_of(url)) { 12u64 } else { 0u64 }
+    if official_docs_host(host_of(url)) { AUTHORITY_BOOST } else { 0u64 }
 }
 
 fn last_open_paren(s: str) -> Option<u64> {
@@ -1532,25 +1906,27 @@ fn exact_stem_boost(query: str, hit: blood_search.fetch.SearchHit) -> u64 {
     0u64
 }
 
-/// Engine weight, rank bonus, capped popularity, accepted-answer and official-docs authority,
-/// exact man-page/docs.rs stem match, plus the query-token boost — or, for a hit that shares not
-/// one word with the query, the noise penalty. A multi-term hit matching under 40% of the query
-/// terms is penalised as a single-word coincidence. An empty query leaves the static engine
-/// ranking untouched rather than flattening every row to zero.
-fn base_score(tokens: Vec<str>, query: str, hit: blood_search.fetch.SearchHit, canon: str, pos: u64) -> u64 {
-    let base = engine_weight(hit.source.clone()) + rank_bonus(pos)
-        + pop_boost(hit.popularity) + authority_boost(canon.clone())
+/// Weighted RRF rank contribution, capped popularity, accepted-answer and official-docs
+/// authority, exact man-page/docs.rs stem match, BM25F field relevance, quoted-phrase boost, and
+/// noise/coverage/worst-term penalties. An empty query keeps the static RRF ordering intact.
+fn base_score(
+    tokens: Vec<str>, query: str, quoted: Vec<str>, hit: blood_search.fetch.SearchHit,
+    canon: str, pos: u64
+) -> u64 {
+    let base = rrf_score(hit.source.clone(), pos)
+        + pop_boost(hit.popularity) * POP_SCALE
+        + authority_boost(canon.clone())
         + exact_stem_boost(query, hit.clone())
-    if hit.is_accepted { base += 8u64 }
+        + if hit.is_accepted { ACCEPTED_BOOST } else { 0u64 }
     if tokens.is_empty() { return base }
     let content = content_of(hit.snippet.clone(), hit.meta.clone())
-    let boost = relevance_boost(tokens.clone(), hit.title.clone(), canon.clone(), content.clone())
-    let matched = matched_token_count(tokens.clone(), hit.title.clone(), canon, content)
+    let rscore = relevance_boost(tokens.clone(), hit.title.clone(), canon.clone(), content.clone())
+    let matched = matched_token_count(tokens.clone(), hit.title.clone(), canon.clone(), content.clone())
+    let score = base + rscore + quoted_phrase_boost(quoted, hit.title.clone(), content)
     if matched == 0u64 {
-        if base >= IRRELEVANT_PENALTY { return base - IRRELEVANT_PENALTY }
+        if score >= IRRELEVANT_PENALTY { return score - IRRELEVANT_PENALTY }
         return 0u64
     }
-    let score = base + boost
     if tokens.len() >= 2u64 && matched * 100u64 < tokens.len() * COVERAGE_MIN_PCT {
         if score >= IRRELEVANT_PENALTY {
             score = score - IRRELEVANT_PENALTY
@@ -1719,7 +2095,8 @@ fn new_merge_acc() -> MergeAcc {
 }
 
 pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category: str) -> Vec<Merged> {
-    let tokens = query_tokens(query.clone())
+    let spec = parse_query_spec(query.clone())
+    let tokens = query_tokens(clean_query_for(spec.clone()))
     let acc = new_merge_acc()
     for i in 0..hits.len() {
         let h = hits[i].clone()
@@ -1731,7 +2108,10 @@ pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category:
         let engine = h.source.clone()
         let pos = acc.ranks.lookup(engine.clone()) ?? 0u64
         acc.ranks.insert(engine.clone(), pos + 1u64)
-        let base = base_score(tokens.clone(), query.clone(), h.clone(), canon.clone(), pos)
+        let base = base_score(
+            tokens.clone(), clean_query_for(spec.clone()), spec.quoted_phrases.clone(),
+            h.clone(), canon.clone(), pos
+        )
         let keys = paper_keys(canon.clone(), h.title.clone(), engine.clone())
         absorb_merged(
             mut acc, keys, canon, h.title.clone(),
@@ -1789,9 +2169,9 @@ fn merge_into(
     if !many.contains(engine.clone()) {
         many.push(engine.clone())
         acc.engines_of.insert(key.clone(), move many)
+        // Multi-engine agreement naturally adds each engine's weighted RRF contribution.
         let current = acc.score_of.lookup(key.clone()) ?? 0u64
-        let best = if base > current { base } else { current }
-        acc.score_of.insert(key.clone(), best + CONVERGE_BOOST)
+        acc.score_of.insert(key.clone(), current + base)
     }
     let cur_url = acc.url_of.lookup(key.clone()) ?? "".clone()
     let chosen = preferred_url(cur_url.clone(), canon.clone())
@@ -1862,6 +2242,50 @@ pub fn diversify(mut rows: Vec<Merged>, per_host: u64, cap: u64) -> Vec<Merged> 
     out
 }
 
+// ---------------------------------------------------------------- site: filtering
+
+fn url_path_only(raw: str) -> str {
+    let canon = canon_url(raw)
+    let Some(rest) = blood_search.fetch.strip_scheme(canon) else { return "".clone() }
+    match try rest.find("/") {
+        .Ok(i) => {
+            let tail = rest[i..].clone()
+            let bytes = std.bytes.of_str(tail.clone())
+            for j in 0..bytes.len() {
+                if bytes[j] == 63u8 || bytes[j] == 35u8 { return tail[0u64..j].clone() }
+            }
+            tail
+        },
+        .Err(_) => "/".clone(),
+    }
+}
+
+fn url_matches_site(url: str, spec: QuerySpec) -> bool {
+    if spec.site_host.is_empty() { return true }
+    let host = host_of(url.clone())
+    let host_ok = host == spec.site_host || host.ends_with(".${spec.site_host}")
+    if !host_ok { return false }
+    if spec.site_path.is_empty() { return true }
+    let want = "/${spec.site_path}"
+    url_path_only(url).starts_with(want)
+}
+
+/// Keep only rows on the query's `site:` host/path; when nothing matches, return the unfiltered
+/// rows plus the graceful-relaxation note `site:<target> relaxed (0 strict matches)`.
+pub fn filter_site_rows(rows: Vec<Merged>, spec: QuerySpec) -> (Vec<Merged>, str) {
+    if spec.site_host.is_empty() { return (rows.clone(), "".clone()) }
+    let kept: Vec<Merged> = Vec.new()
+    for i in 0..rows.len() {
+        if url_matches_site(rows[i].url.clone(), spec.clone()) { kept.push(rows[i].clone()) }
+    }
+    if kept.is_empty() {
+        if rows.is_empty() { return (rows.clone(), "".clone()) }
+        let note = "site:${site_target(spec)} relaxed (0 strict matches)"
+        return (rows.clone(), note)
+    }
+    (kept, "".clone())
+}
+
 // ---------------------------------------------------------------- wire format
 
 fn wire_entry(row: Merged, compact: bool) -> str {
@@ -1891,19 +2315,30 @@ pub fn render_wire_json_with(
     compact: bool,
     unresponsive: Vec<str>,
 ) -> str {
+    let spec = parse_query_spec(query.clone())
     let cat = normalize_category(category)
     let n = clamp_wire_limit(limit)
-    let rows = merge_hits(hits, query.clone(), cat.clone())
+    let merged = merge_hits(hits, query.clone(), cat.clone())
+    let (rows, relax_note) = filter_site_rows(merged, spec.clone())
     let picked = diversify(mut rows, HOST_CAP, n)
+    let tokens = query_tokens(clean_query_for(spec))
+    let cap = if compact { WIRE_CONTENT_COMPACT } else { WIRE_CONTENT_MAX }
     let parts: Vec<str> = Vec.new()
     for i in 0..picked.len() {
-        parts.push(wire_entry(picked[i].clone(), compact))
+        let row = picked[i].clone()
+        row.content = blood_search.fetch.best_snippet(row.content.clone(), tokens.clone(), cap)
+        parts.push(wire_entry(row, compact))
     }
     let un_parts: Vec<str> = Vec.new()
     for i in 0..unresponsive.len() {
         un_parts.push(blood_search.util.json_str(unresponsive[i].clone()))
     }
-    "{\"query\":${blood_search.util.json_str(query)},\"results\":[${std.text.join(parts, ",")}],\"unresponsive_engines\":[${std.text.join(un_parts, ",")}]}"
+    let notes_json = if relax_note.is_empty() {
+        "".clone()
+    } else {
+        ",\"notes\":[${blood_search.util.json_str(relax_note)}]".clone()
+    }
+    "{\"query\":${blood_search.util.json_str(query)},\"results\":[${std.text.join(parts, ",")}],\"unresponsive_engines\":[${std.text.join(un_parts, ",")}]${notes_json}}"
 }
 
 /// The wire body plus the failure metadata a caller needs to avoid negative-caching outages.
@@ -1999,13 +2434,16 @@ pub fn search_tool(name: str, query: str, limit: u64, category: str) -> str
     )
     let failed_all = hits.is_empty() && total > 0u64 && unresponsive.len() == total
     let degraded = total > 0u64 && unresponsive.len() * 2u64 >= total
+    let spec = parse_query_spec(key.clone())
     let merged = merge_hits(hits, key.clone(), cat.clone())
-    let rows = diversify(mut merged, HOST_CAP, n)
+    let (filtered, relax_note) = filter_site_rows(merged, spec)
+    let rows = diversify(mut filtered, HOST_CAP, n)
     let has_rows = !rows.is_empty()
     let notes: Vec<str> = Vec.new()
     if !unresponsive.is_empty() {
         notes.push("unavailable: ${std.text.join(unresponsive, ", ")}")
     }
+    if !relax_note.is_empty() { notes.push(relax_note) }
     let out = blood_search.fetch.render_hits(name, query, to_search_hits(rows), notes)
     if !failed_all && !degraded && has_rows {
         blood_search.cache.put(name, "${key}\n${cache_cat}\n${n}\nfalse", out.clone())
