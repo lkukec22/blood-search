@@ -8,7 +8,11 @@ pub const TTL_S: u64 = 600u64
 pub const MAX_FILES: u64 = 256u64
 /// The in-memory tier: 128 pre-serialized responses, ten minutes each, no disk I/O at all.
 pub const MEM_MAX: u64 = 128u64
+/// Disk eviction is amortized: the directory is scanned only once every this many writes.
+pub const EVICT_EVERY: u64 = 16u64
 const SUFFIX: str = ".cache"
+const PREFIX: str = "bs-"
+const EVICT_COUNTER: str = ".bs-evict-counter"
 
 /// One hot response held in RAM: the key, when it was stored, and its ready-to-send body.
 pub struct MemEntry {
@@ -17,10 +21,32 @@ pub struct MemEntry {
     pub body: str,
 }
 
+/// One in-flight upstream computation, so concurrent callers for the same key share its result.
+pub struct FlightEntry {
+    pub key: str,
+    pub done: bool,
+    pub body: str,
+    pub waiters: u64,
+}
+
+/// The single-flight coalescer state. `serve` keeps one inside its mutex-guarded `MemCache`, so
+/// every worker sees the same in-flight table without another lock.
+pub struct InFlight {
+    pub entries: Vec<FlightEntry>,
+}
+
+/// What a caller of `inflight_enter` should do: 0 = leader (run the work), 1 = follower (wait),
+/// 2 = the result is already ready in `body`.
+pub struct FlightTicket {
+    pub role: u8,
+    pub body: str,
+}
+
 /// A bounded, insertion-ordered in-memory cache. Cheap to clone, so `serve` keeps one
 /// behind a `std.sync.Mutex` and every worker reads the same hot entries.
 pub struct MemCache {
     pub entries: Vec<MemEntry>,
+    pub inflight: InFlight,
 }
 
 /// 64-bit FNV-1a: cheap, dependency-free and stable across runs (a hash, not a security claim).
@@ -59,7 +85,7 @@ pub fn variant_key(tool: str, target: str, category: str, limit: u64, compact: b
 // ---------------------------------------------------------------- in-memory tier
 
 pub fn mem_new() -> MemCache {
-    MemCache { entries: Vec.new() }
+    MemCache { entries: Vec.new(), inflight: inflight_new() }
 }
 
 /// The stored body for `key`, while it is younger than `ttl_s`; a stale row is dropped on sight.
@@ -113,6 +139,86 @@ fn oldest_index(mem: view MemCache) -> u64 {
     best
 }
 
+// ---------------------------------------------------------------- single flight
+
+pub fn inflight_new() -> InFlight {
+    InFlight { entries: Vec.new() }
+}
+
+fn flight_index(f: view InFlight, key: str) -> Option<u64> {
+    for i in 0..f.entries.len() {
+        if f.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Join or start the flight for `key`. Only one caller gets role 0 and runs the upstream work;
+/// everyone else waits (role 1) or receives an already-completed result (role 2).
+pub fn inflight_enter(mut f: InFlight, key: str) -> FlightTicket {
+    let at = flight_index(f, key.clone())
+    match at {
+        .Some(i) => {
+            let e = f.entries[i].clone()
+            if e.done {
+                return FlightTicket { role: 2u8, body: e.body.clone() }
+            }
+            let updated = FlightEntry { key: e.key.clone(), done: false, body: e.body.clone(), waiters: e.waiters + 1u64 }
+            let _ = try { std.Vec.set(mut f.entries, i, updated)? } catch { std.NotFound { .. } => () }
+            FlightTicket { role: 1u8, body: "".clone() }
+        },
+        .None => {
+            f.entries.push(FlightEntry { key: key.clone(), done: false, body: "".clone(), waiters: 0u64 })
+            FlightTicket { role: 0u8, body: "".clone() }
+        },
+    }
+}
+
+/// The finished body for `key`, if the leader has landed it.
+pub fn inflight_poll(f: view InFlight, key: str) -> Option<str> {
+    match flight_index(f, key) {
+        .Some(i) => {
+            if f.entries[i].done { .Some(f.entries[i].body.clone()) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+/// The leader landed `body`: hand it to waiters, or drop the row when nobody is waiting.
+pub fn inflight_finish(mut f: InFlight, key: str, body: str) {
+    match flight_index(f, key.clone()) {
+        .Some(i) => {
+            let e = f.entries[i].clone()
+            if e.waiters == 0u64 {
+                let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "".clone(), done: false, body: "".clone(), waiters: 0u64 }
+            } else {
+                let updated = FlightEntry { key: e.key.clone(), done: true, body: body.clone(), waiters: e.waiters }
+                let _ = try { std.Vec.set(mut f.entries, i, updated)? } catch { std.NotFound { .. } => () }
+            }
+        },
+        .None => (),
+    }
+}
+
+/// A follower stopped waiting (after reading the result or timing out): release its slot and drop
+/// the completed row once the last waiter leaves.
+pub fn inflight_leave(mut f: InFlight, key: str) {
+    match flight_index(f, key) {
+        .Some(i) => {
+            let e = f.entries[i].clone()
+            if e.waiters > 1u64 {
+                let updated = FlightEntry { key: e.key.clone(), done: e.done, body: e.body.clone(), waiters: e.waiters - 1u64 }
+                let _ = try { std.Vec.set(mut f.entries, i, updated)? } catch { std.NotFound { .. } => () }
+            } else if e.done {
+                let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "".clone(), done: false, body: "".clone(), waiters: 0u64 }
+            } else {
+                let updated = FlightEntry { key: e.key.clone(), done: false, body: e.body.clone(), waiters: 0u64 }
+                let _ = try { std.Vec.set(mut f.entries, i, updated)? } catch { std.NotFound { .. } => () }
+            }
+        },
+        .None => (),
+    }
+}
+
 /// True when `BLOOD_SEARCH_NO_CACHE=1` asks for a cold, network-only run.
 pub fn disabled() -> bool needs { std.sys.Env } {
     let v = blood_search.util.env_or("BLOOD_SEARCH_NO_CACHE", "0")
@@ -132,26 +238,110 @@ pub fn dir_path() -> Option<str> needs { std.sys.Env } {
     .Some("${home}/.cache/blood-search")
 }
 
-/// Path of one entry; the tests use it to plant corrupt files.
+/// Path of one entry; the `bs-` prefix keeps eviction away from unrelated files in a shared dir.
 pub fn entry_path(dir: str, key: str) -> str {
-    "${dir}/${key}${SUFFIX}"
+    "${dir}/${PREFIX}${key}${SUFFIX}"
 }
 
-/// `${stored_at_epoch_s}\n${body}`: one header line, then the payload untouched.
-pub fn encode_entry(stored_s: u64, body: str) -> str {
-    "${stored_s}\n${body}"
+fn escape_key(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 8u64)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
 }
 
-/// Split a cache file back into `(stored_s, body)`; `None` when the header is not a timestamp.
-pub fn decode_entry(raw: str) -> Option<(u64, str)> {
+fn unescape_key(s: str) -> Option<str> {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 92u8 {
+            if i + 1u64 >= bytes.len() { return .None }
+            let n = bytes[i + 1u64]
+            if n == 92u8 {
+                out.push_byte(92u8)
+            } else if n == 116u8 {
+                out.push_byte(9u8)
+            } else if n == 110u8 {
+                out.push_byte(10u8)
+            } else if n == 114u8 {
+                out.push_byte(13u8)
+            } else {
+                return .None
+            }
+            i = i + 2u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// `${stored_at_epoch_s}\t${escaped_key}\n${body}`: a timestamp/key header line, then payload.
+pub fn encode_entry_key(stored_s: u64, key: str, body: str) -> str {
+    let base = encode_entry(stored_s, body)
+    let nl = match try base.find("\n") {
+        .Ok(i) => i,
+        .Err(_) => return base,
+    }
+    "${base[0u64..nl]}${escape_key(key)}${base[nl..]}"
+}
+
+fn split_keyed(raw: str) -> Option<(u64, str, str)> {
     let nl = match try raw.find("\n") {
         .Ok(i) => i,
         .Err(_) => return .None,
     }
-    let head = raw[0u64..nl].trim().clone()
-    if !blood_search.util.is_digits(head.clone()) { return .None }
-    let stamp = std.num.parse_u64(head) ?? return .None
-    .Some((stamp, raw[(nl + 1u64)..].clone()))
+    let head = raw[0u64..nl].clone()
+    let tab = match try head.find("\t") {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    let stamp_s = head[0u64..tab].trim().clone()
+    if !blood_search.util.is_digits(stamp_s.clone()) { return .None }
+    let stamp = std.num.parse_u64(stamp_s) ?? return .None
+    .Some((stamp, head[(tab + 1u64)..].clone(), raw[(nl + 1u64)..].clone()))
+}
+
+/// Split a cache file into `(stored_s, key, body)`; `None` for legacy or corrupt headers.
+pub fn decode_entry_key(raw: str) -> Option<(u64, str, str)> {
+    let Some((stamp, body)) = decode_entry(raw.clone()) else { return .None }
+    let Some(parts) = split_keyed(raw) else { return .None }
+    let Some(key) = unescape_key(parts.1) else { return .None }
+    .Some((stamp, key, body))
+}
+
+/// `${stored_at_epoch_s}\t\n${body}` helper for callers that need no key (the keyed format with
+/// an empty key); `store_in`/`lookup_in` always use the keyed form.
+pub fn encode_entry(stored_s: u64, body: str) -> str {
+    "${stored_s}\t\n${body}"
+}
+
+/// Split a cache file back into `(stored_s, body)`; `None` when the header is not a keyed timestamp.
+pub fn decode_entry(raw: str) -> Option<(u64, str)> {
+    match split_keyed(raw) {
+        .Some(parts) => .Some((parts.0, parts.2)),
+        .None => .None,
+    }
 }
 
 /// A stored entry is fresh while `now_s - stamp_s <= ttl`; a stamp from the future is treated as
@@ -161,18 +351,25 @@ pub fn fresh(stamp_s: u64, now_s: u64, ttl_s: u64) -> bool {
     stamp_s - now_s <= ttl_s
 }
 
-/// Read one entry; `None` when missing, stale or corrupt (a corrupt file is removed).
+/// Read one entry; `None` when missing, stale, a symlink or corrupt (corrupt/stale files removed).
+/// The stored key must match `key` exactly, so a hash collision can never return another query's body.
 pub fn lookup_in(dir: str, key: str, now_s: u64) -> Option<str> needs { std.sys.Fs } {
     if dir.is_empty() || key.is_empty() { return .None }
     let path = entry_path(dir, key)
+    let st = try { std.sys.Fs.lstat(path.clone())? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if st.kind is .Symlink { return .None }
+    if !(st.kind is .File) { return .None }
     let raw = try { std.sys.Fs.read_text(path.clone())? } catch {
         std.sys.IoError { .. } => return .None,
         std.Malformed { .. } => return .None,
     }
-    let Some((stamp, body)) = decode_entry(raw) else {
+    let Some((stamp, stored_key, body)) = decode_entry_key(raw) else {
         remove_quiet(path)
         return .None
     }
+    if stored_key != key { return .None }
     if !fresh(stamp, now_s, TTL_S) {
         remove_quiet(path)
         return .None
@@ -185,14 +382,28 @@ fn remove_quiet(path: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
 }
 
+fn ensure_dir(dir: str) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dir.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists { return }
+    let made = try {
+        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made {
+        let _ = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
 /// Write one entry atomically (temp file in the same directory, then rename).
 pub fn store_in(dir: str, key: str, body: str, now_s: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     if dir.is_empty() || key.is_empty() || body.is_empty() { return }
-    let _ = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => () }
-    let tmp = "${dir}/.${key}.${std.sys.Process.pid()}-${blood_search.util.rand_hex(4u64)}.tmp"
+    ensure_dir(dir)
+    let tmp = "${dir}/.${PREFIX}${key}.${std.sys.Process.pid()}-${blood_search.util.rand_hex(4u64)}.tmp"
     let target = entry_path(dir, key)
     let wrote = try {
-        std.sys.Fs.write(tmp.clone(), std.bytes.of_str(encode_entry(now_s, body)))?
+        std.sys.Fs.write(tmp.clone(), std.bytes.of_str(encode_entry_key(now_s, key, body)))?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -208,17 +419,29 @@ pub fn store_in(dir: str, key: str, body: str, now_s: u64) needs { std.sys.Fs, s
     } else {
         remove_quiet(tmp)
     }
-    evict(dir, MAX_FILES)
+    maybe_evict(dir)
 }
 
-/// Lazy eviction: keep at most `cap` cache files, dropping the extras the directory lists first,
-/// so a long-lived cache directory stays small (well under 2 MB).
+fn maybe_evict(dir: str) needs { std.sys.Fs } {
+    let path = "${dir}/${EVICT_COUNTER}"
+    let raw = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => "0".clone(),
+        std.Malformed { .. } => "0".clone(),
+    }
+    let prev = std.num.parse_u64(raw.trim().clone()) ?? 0u64
+    let next = prev + 1u64
+    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${next}"))? } catch { std.sys.IoError { .. } => () }
+    if next % EVICT_EVERY == 0u64 { evict(dir, MAX_FILES) }
+}
+
+/// Lazy eviction: keep at most `cap` of our own `bs-*.cache` files, dropping the extras the
+/// directory lists first; foreign files in a shared directory are never touched.
 pub fn evict(dir: str, cap: u64) needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => return }
     let names: Vec<str> = Vec.new()
     for i in 0..entries.len() {
         let name = entries[i].name.clone()
-        if name.ends_with(SUFFIX) { names.push(name) }
+        if name.starts_with(PREFIX) && name.ends_with(SUFFIX) { names.push(name) }
     }
     if names.len() <= cap { return }
     let extra = names.len() - cap

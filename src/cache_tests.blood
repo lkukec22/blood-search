@@ -11,7 +11,8 @@ fn cache_file_count(dir: str) -> u64 needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(dir) ?? return 0u64
     let n: u64 = 0u64
     for i in 0..entries.len() {
-        if entries[i].name.ends_with(".cache") { n = n + 1u64 }
+        let name = entries[i].name.clone()
+        if name.starts_with("bs-") && name.ends_with(".cache") { n = n + 1u64 }
     }
     n
 }
@@ -34,23 +35,36 @@ test "FNV-1a keys are stable, per-tool and lowercase hex" {
     }
 }
 
-test "cache entries keep a timestamp header and their payload byte for byte" {
+test "cache entries keep a timestamp and key header and their payload byte for byte" {
     let body = "## search_papers: raft\n\n1. **Raft**\n   https://example.org/raft\n"
-    let raw = blood_search.cache.encode_entry(1700_000_000u64, body.clone())
-    assert raw.starts_with("1700000000\n")
-    let first = blood_search.cache.decode_entry(raw)
+    let raw = blood_search.cache.encode_entry_key(1700_000_000u64, "k\t1", body.clone())
+    assert raw.starts_with("1700000000\tk\\t1\n")
+    let first = blood_search.cache.decode_entry_key(raw)
     assert first.is_some()
     match first {
+        .Some(entry) => {
+            assert entry.0 == 1700_000_000u64
+            assert entry.1 == "k\t1"
+            assert entry.2 == body
+        },
+        .None => assert false,
+    }
+    let simple = blood_search.cache.encode_entry(1700_000_000u64, body.clone())
+    assert simple.starts_with("1700000000\t\n")
+    match blood_search.cache.decode_entry(simple) {
         .Some(entry) => {
             assert entry.0 == 1700_000_000u64
             assert entry.1 == body
         },
         .None => assert false,
     }
-    assert blood_search.cache.decode_entry("").is_none()
-    assert blood_search.cache.decode_entry("no-newline").is_none()
-    assert blood_search.cache.decode_entry("12ab\nbody").is_none()
-    assert blood_search.cache.decode_entry("\nbody").is_none()
+    assert blood_search.cache.decode_entry_key("").is_none()
+    assert blood_search.cache.decode_entry_key("no-newline").is_none()
+    assert blood_search.cache.decode_entry_key("12ab\tk\nbody").is_none()
+    assert blood_search.cache.decode_entry_key("\tk\nbody").is_none()
+    // Legacy timestamp-only headers are ignored gracefully, never misread as a keyed entry.
+    assert blood_search.cache.decode_entry_key("1000\nbody").is_none()
+    assert blood_search.cache.decode_entry("1000\nbody").is_none()
 }
 
 test "an entry stays fresh for exactly its ttl, in both clock directions" {
@@ -74,9 +88,13 @@ test "the disk cache misses, then hits, then expires and cleans up after itself"
         blood_search.cache.store_in(dir.clone(), key.clone(), "body-one", 1000u64)
         assert blood_search.cache.lookup_in(dir.clone(), key.clone(), 1000u64) == .Some("body-one")
         assert blood_search.cache.lookup_in(dir.clone(), key.clone(), 1600u64) == .Some("body-one")
-        // One second past the ttl: a miss, and the stale file is gone.
+        // The entry file carries the bs- prefix and the exact stored key.
         let path = blood_search.cache.entry_path(dir.clone(), key.clone())
+        assert path.ends_with("/bs-${key}.cache")
         assert std.sys.Fs.exists(path.clone())?
+        let stored = std.sys.Fs.read_text(path.clone())?
+        assert stored.starts_with("1000\t${key}\n")
+        // One second past the ttl: a miss, and the stale file is gone.
         assert blood_search.cache.lookup_in(dir.clone(), key.clone(), 1601u64).is_none()
         assert !std.sys.Fs.exists(path.clone())?
         // Storing again replaces the entry atomically: no temp files are left behind.
@@ -86,7 +104,7 @@ test "the disk cache misses, then hits, then expires and cleans up after itself"
     }
 }
 
-test "a corrupt or empty cache file is ignored and removed" {
+test "a corrupt, legacy or empty cache file is ignored and removed" {
     provide { std.sys.Host } {
         let root = cache_dir("blood-cache-corrupt")?
         defer root.close()?
@@ -97,10 +115,52 @@ test "a corrupt or empty cache file is ignored and removed" {
         std.sys.Fs.write(path.clone(), std.bytes.of_str("this is not a timestamp\nbody"))?
         assert blood_search.cache.lookup_in(dir.clone(), key.clone(), 1000u64).is_none()
         assert !std.sys.Fs.exists(path.clone())?
-        // A well-formed entry with an empty payload is a miss too, never an empty reply.
-        std.sys.Fs.write(path.clone(), std.bytes.of_str("1000\n"))?
+        // Legacy unkeyed files are ignored and removed too.
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("1000\nlegacy body"))?
+        assert blood_search.cache.lookup_in(dir.clone(), key.clone(), 1000u64).is_none()
+        assert !std.sys.Fs.exists(path.clone())?
+        // A well-formed keyed entry with an empty payload is a miss too, never an empty reply.
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(blood_search.cache.encode_entry_key(1000u64, key.clone(), "")))?
         assert blood_search.cache.lookup_in(dir.clone(), key.clone(), 1000u64).is_none()
         std.sys.Fs.remove(path.clone())?
+    }
+}
+
+test "a stored key mismatch is rejected instead of poisoning another key" {
+    provide { std.sys.Host } {
+        let root = cache_dir("blood-cache-collision")?
+        defer root.close()?
+        let dir = "${root.path()}/search"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let key_a = "aaaaaaaaaaaaaaaa".clone()
+        let key_b = "bbbbbbbbbbbbbbbb".clone()
+        let path_b = blood_search.cache.entry_path(dir.clone(), key_b.clone())
+        // Simulate a hash collision: key_b's file holds an entry stamped with key_a.
+        std.sys.Fs.write(path_b.clone(), std.bytes.of_str(blood_search.cache.encode_entry_key(1000u64, key_a.clone(), "wrong body")))?
+        assert blood_search.cache.lookup_in(dir.clone(), key_b.clone(), 1000u64).is_none()
+        // The mismatched file is left alone (it may belong to the other key).
+        assert std.sys.Fs.exists(path_b.clone())?
+        // The correct key at its own path still works.
+        blood_search.cache.store_in(dir.clone(), key_a.clone(), "right body", 1000u64)
+        assert blood_search.cache.lookup_in(dir.clone(), key_a.clone(), 1000u64) == .Some("right body")
+    }
+}
+
+test "a symlinked cache entry is rejected without touching its target" {
+    provide { std.sys.Host } {
+        let root = cache_dir("blood-cache-symlink")?
+        defer root.close()?
+        let dir = "${root.path()}/search"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let key = blood_search.cache.key_of("search_code", "symlink")
+        let target = "${root.path()}/target"
+        std.sys.Fs.write(target.clone(), std.bytes.of_str(blood_search.cache.encode_entry_key(1000u64, key.clone(), "secret")))?
+        let link = blood_search.cache.entry_path(dir.clone(), key.clone())
+        std.sys.Fs.symlink(target.clone(), link.clone())?
+        assert blood_search.cache.lookup_in(dir.clone(), key.clone(), 1000u64).is_none()
+        // The link and its target both survive: rejection is a plain miss, not a delete.
+        assert std.sys.Fs.exists(link.clone())?
+        assert std.sys.Fs.exists(target.clone())?
     }
 }
 
@@ -111,6 +171,7 @@ test "lazy eviction keeps at most the cap and never touches foreign files" {
         let dir = "${root.path()}/search"
         std.sys.Fs.make_dir_all(dir.clone())?
         std.sys.Fs.write("${dir}/keep.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("${dir}/other.cache", std.bytes.of_str("foreign"))?
         for i in 0..10u64 {
             let key = blood_search.cache.key_of("search_code", "q${i}")
             blood_search.cache.store_in(dir.clone(), key, "body", 1000u64)
@@ -122,6 +183,28 @@ test "lazy eviction keeps at most the cap and never touches foreign files" {
         blood_search.cache.evict(dir.clone(), 99u64)
         assert cache_file_count(dir.clone()) == 4u64
         assert std.sys.Fs.exists("${dir}/keep.json")?
+        assert std.sys.Fs.exists("${dir}/other.cache")?
+    }
+}
+
+test "disk eviction is amortized rather than scanning on every write" {
+    provide { std.sys.Host } {
+        let root = cache_dir("blood-cache-amortize")?
+        defer root.close()?
+        let dir = "${root.path()}/search"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        for i in 0..260u64 {
+            let p = blood_search.cache.entry_path(dir.clone(), "seed${i}")
+            std.sys.Fs.write(p, std.bytes.of_str("1000\n"))?
+        }
+        // First write only advances the counter: no directory scan, so 261 entries remain.
+        blood_search.cache.store_in(dir.clone(), "first".clone(), "body", 1000u64)
+        assert cache_file_count(dir.clone()) == 261u64
+        // By the 16th write eviction has run and bounded the directory at MAX_FILES.
+        for i in 0..15u64 {
+            blood_search.cache.store_in(dir.clone(), "later${i}".clone(), "body", 1000u64)
+        }
+        assert cache_file_count(dir.clone()) <= blood_search.cache.MAX_FILES
     }
 }
 
@@ -220,4 +303,103 @@ test "the in-memory tier never grows past MEM_MAX entries" {
     assert blood_search.cache.mem_get(mut mem, "k1", 2000u64, blood_search.cache.TTL_S).is_none()
     assert blood_search.cache.mem_get(mut mem, "k2", 2000u64, blood_search.cache.TTL_S) == .Some("b2")
     assert blood_search.cache.mem_get(mut mem, "k129", 2000u64, blood_search.cache.TTL_S) == .Some("b129")
+}
+
+test "single-flight gives one leader, waiters and an already-done result" {
+    let f = blood_search.cache.inflight_new()
+    let a = blood_search.cache.inflight_enter(mut f, "k")
+    assert a.role == 0u8
+    let b = blood_search.cache.inflight_enter(mut f, "k")
+    assert b.role == 1u8
+    assert f.entries[0u64].waiters == 1u64
+    assert blood_search.cache.inflight_poll(f, "k").is_none()
+    blood_search.cache.inflight_finish(mut f, "k", "body")
+    assert blood_search.cache.inflight_poll(f, "k") == .Some("body")
+    let c = blood_search.cache.inflight_enter(mut f, "k")
+    assert c.role == 2u8
+    assert c.body == "body"
+    assert blood_search.cache.inflight_poll(f, "k") == .Some("body")
+    blood_search.cache.inflight_leave(mut f, "k")
+    assert f.entries.len() == 0u64
+    // Another key is independent.
+    let d = blood_search.cache.inflight_enter(mut f, "other")
+    assert d.role == 0u8
+    blood_search.cache.inflight_finish(mut f, "other", "o")
+    assert f.entries.len() == 0u64
+}
+
+priv fn coalesce_worker(
+    _w: u64,
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+    leaders: view std.sync.Shared<std.sync.Mutex<u64>>,
+    got: view std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { std.sys.Clock } {
+    let key = "coalesce-key".clone()
+    let ticket = std.sync.Shared.with_mutex(mem, |mut cache| {
+        blood_search.cache.inflight_enter(mut cache.inflight, key.clone())
+    })
+    if ticket.role == 0u8 {
+        std.sync.Shared.with_mutex(leaders, |mut n| { n += 1u64 })
+        let deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while std.sys.Clock.now() < deadline {
+            let w = std.sync.Shared.with_mutex(mem, |mut cache| {
+                let count: u64 = 0u64
+                for i in 0..cache.inflight.entries.len() {
+                    if cache.inflight.entries[i].key == key { count = cache.inflight.entries[i].waiters }
+                }
+                count
+            })
+            if w >= 9u64 { break }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        std.sync.Shared.with_mutex(mem, |mut cache| {
+            blood_search.cache.inflight_finish(mut cache.inflight, key.clone(), "shared".clone())
+        })
+    } else if ticket.role == 2u8 {
+        if ticket.body == "shared" { std.sync.Shared.with_mutex(got, |mut n| { n += 1u64 }) }
+    } else {
+        let deadline = std.sys.Clock.now() + 2_000_000_000u64
+        let done = false
+        while !done {
+            let polled = std.sync.Shared.with_mutex(mem, |mut cache| {
+                blood_search.cache.inflight_poll(cache.inflight, key.clone())
+            })
+            match polled {
+                .Some(body) => {
+                    if body == "shared" { std.sync.Shared.with_mutex(got, |mut n| { n += 1u64 }) }
+                    std.sync.Shared.with_mutex(mem, |mut cache| {
+                        blood_search.cache.inflight_leave(mut cache.inflight, key.clone())
+                    })
+                    done = true
+                },
+                .None => {
+                    if std.sys.Clock.now() >= deadline {
+                        std.sync.Shared.with_mutex(mem, |mut cache| {
+                            blood_search.cache.inflight_leave(mut cache.inflight, key.clone())
+                        })
+                        done = true
+                    } else {
+                        std.sys.Clock.sleep(std.time.millis(1i64))
+                    }
+                },
+            }
+        }
+    }
+}
+
+test "single-flight coalesces ten concurrent workers into one leader" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let mem = blood_search.serve.new_mem()
+        defer std.sync.Shared.release_mutex(move mem)
+        let leaders = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move leaders)
+        let got = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move got)
+        std.tasks.parallel_for(10u64, |w| coalesce_worker(w, mem, leaders, got))
+        let leader_count = std.sync.Shared.with_mutex(leaders, |mut n| n)
+        let got_count = std.sync.Shared.with_mutex(got, |mut n| n)
+        assert leader_count == 1u64
+        assert got_count == 9u64
+    }
 }

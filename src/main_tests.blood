@@ -62,15 +62,135 @@ test "the usage text documents every subcommand and every setting" {
     let text = blood_search.usage_text()
     assert text.contains("blood-search serve")
     assert text.contains("blood-search mcp")
+    assert text.contains("fetch <url>")
     assert text.contains("--compact")
     assert text.contains("--limit")
+    assert text.contains("--max-chars")
+    // Every category is listed accurately.
+    assert text.contains("general")
+    assert text.contains("it")
+    assert text.contains("science")
+    assert text.contains("blogs")
+    assert text.contains("facts")
+    // Prerequisites are named.
+    assert text.contains("curl")
+    assert text.contains("pdftotext")
     // Every knob is documented under its own BLOOD_SEARCH_ name, never a generic one.
     assert text.contains("BLOOD_SEARCH_CACHE_DIR")
     assert text.contains("BLOOD_SEARCH_NO_CACHE")
     assert text.contains("BLOOD_SEARCH_FIRECRAWL_URL")
     assert text.contains("BLOOD_SEARCH_USER_AGENT")
     assert text.contains("BLOOD_SEARCH_SERVE_WORKERS")
+    assert text.contains("TMPDIR")
     assert text.contains(blood_search.VERSION)
+}
+
+test "subcommand --help prints usage and exits 0" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert blood_search.dispatch(["search".clone(), "--help".clone()]) == 0u8
+        assert blood_search.dispatch(["search".clone(), "-h".clone()]) == 0u8
+        assert blood_search.dispatch(["serve".clone(), "--help".clone()]) == 0u8
+        assert blood_search.dispatch(["mcp".clone(), "--help".clone()]) == 0u8
+        assert blood_search.dispatch(["fetch".clone(), "--help".clone()]) == 0u8
+        assert blood_search.dispatch(["fetch".clone(), "-h".clone()]) == 0u8
+        assert blood_search.dispatch(["--help".clone()]) == 0u8
+        assert blood_search.dispatch(["--version".clone()]) == 0u8
+    }
+}
+
+test "serve rejects a missing --bind value and unknown flags with exit 2" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert blood_search.dispatch(["serve".clone(), "--bind".clone()]) == 2u8
+        assert blood_search.dispatch(["serve".clone(), "--bind=".clone()]) == 2u8
+        assert blood_search.dispatch(["serve".clone(), "--nope".clone()]) == 2u8
+        assert blood_search.dispatch(["serve".clone(), "--bind".clone(), "--nope".clone()]) == 2u8
+    }
+    assert blood_search.parse_serve_args(["--bind".clone()]).is_err()
+    assert blood_search.parse_serve_args(["--bind=".clone()]).is_err()
+    assert blood_search.parse_serve_args(["--nope".clone()]).is_err()
+    assert blood_search.parse_serve_args(["extra".clone()]).is_err()
+    match blood_search.parse_serve_args(["--bind".clone(), "127.0.0.1:9999".clone()]) {
+        .Ok(spec) => assert spec == "127.0.0.1:9999",
+        .Err(_) => assert false,
+    }
+    match blood_search.parse_serve_args(["--bind=127.0.0.1:9999".clone()]) {
+        .Ok(spec) => assert spec == "127.0.0.1:9999",
+        .Err(_) => assert false,
+    }
+}
+
+test "fetch parses its URL and --max-chars" {
+    match blood_search.parse_fetch_args(["https://example.com/page".clone()]) {
+        .Ok(p) => {
+            assert p.url == "https://example.com/page"
+            assert p.max_chars == 12000u64
+        },
+        .Err(_) => assert false,
+    }
+    match blood_search.parse_fetch_args(["https://example.com".clone(), "--max-chars=500".clone()]) {
+        .Ok(p) => assert p.max_chars == 500u64,
+        .Err(_) => assert false,
+    }
+    match blood_search.parse_fetch_args(["--max-chars".clone(), "2000".clone(), "https://example.com".clone()]) {
+        .Ok(p) => {
+            assert p.url == "https://example.com"
+            assert p.max_chars == 2000u64
+        },
+        .Err(_) => assert false,
+    }
+    assert blood_search.parse_fetch_args(Vec.new()).is_err()
+    assert blood_search.parse_fetch_args(["https://example.com".clone(), "--max-chars".clone()]).is_err()
+    assert blood_search.parse_fetch_args(["https://example.com".clone(), "--max-chars=0".clone()]).is_err()
+    assert blood_search.parse_fetch_args(["https://example.com".clone(), "--nope".clone()]).is_err()
+}
+
+test "MCP returns JSON-RPC error codes and negotiates the protocol version" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let parse_err = blood_search.rpc.handle_rpc_line("not json") ?? ""
+        assert parse_err.contains("\"id\":null")
+        assert parse_err.contains("\"code\":-32700")
+        assert blood_search.rpc.handle_rpc_line("   ").is_none()
+
+        let init = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#
+        ) ?? ""
+        assert init.contains("\"protocolVersion\":\"2025-03-26\"")
+        assert init.contains("\"version\":\"0.1.0\"")
+        let init_old = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#
+        ) ?? ""
+        assert init_old.contains("\"protocolVersion\":\"2024-11-05\"")
+        let init_future = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#
+        ) ?? ""
+        assert init_future.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert !init_future.contains("2099")
+
+        let list = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#
+        ) ?? ""
+        assert list.contains("\"enum\":[\"general\",\"it\",\"science\",\"blogs\",\"facts\"]")
+        // fetch_smart exposes the optional paging offset (minimum 0, default 0).
+        assert list.contains("\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0")
+
+        let unknown_method = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/list"}"#
+        ) ?? ""
+        assert unknown_method.contains("\"code\":-32601")
+        assert unknown_method.contains("Unknown method: resources/list")
+
+        let missing_query = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"search_papers","arguments":{}}}"#
+        ) ?? ""
+        assert missing_query.contains("\"code\":-32602")
+        assert missing_query.contains("query is required")
+
+        let unknown_tool = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rm_rf","arguments":{}}}"#
+        ) ?? ""
+        assert unknown_tool.contains("\"isError\":true")
+        assert unknown_tool.contains("Unknown tool: rm_rf")
+    }
 }
 
 test "the wire limit clamps to 1..40 and defaults to 20" {
@@ -79,4 +199,75 @@ test "the wire limit clamps to 1..40 and defaults to 20" {
     assert blood_search.clamp_limit(20u64) == 20u64
     assert blood_search.clamp_limit(40u64) == 40u64
     assert blood_search.clamp_limit(400u64) == 40u64
+}
+
+
+test "MCP fetch_smart forwards offset to fetch_smart_at" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-rpc-fetch")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
+        } {
+            let url = "https://example.org/long"
+            blood_search.cache.put("fetch_smart", url, "0123456789abcdefghij".clone())
+            let call = blood_search.rpc.handle_rpc_line(
+                r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"https://example.org/long","offset":4}}}"#
+            ) ?? ""
+            assert call.contains("456789")
+            assert !call.contains("0123")
+        }
+    }
+}
+
+test "rpc wire finishing propagates unresponsive_engines and skips caching failures" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-rpc-wire")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        let now = blood_search.util.now_epoch_s()
+        let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+        let json = blood_search.sources.render_wire_json_with(
+            "raft", hits, "general", 20u64, false, ["wiby".clone()])
+        let res = blood_search.sources.WireResult {
+            json: json.clone(),
+            failed_all: true,
+            unresponsive: ["wiby".clone()],
+        }
+        let key = blood_search.cache.variant_key("search_all", "raft", "general", 20u64, false)
+        let out = blood_search.rpc.finish_wire_json(dir.clone(), key.clone(), now, res)
+        assert out.contains("\"unresponsive_engines\":[\"wiby\"]")
+        // A failed-all (or empty) result is never written to the cache.
+        assert blood_search.cache.lookup_in(dir.clone(), key.clone(), now).is_none()
+        let empty = blood_search.sources.WireResult {
+            json: json.clone(),
+            failed_all: false,
+            unresponsive: ["wiby".clone()],
+        }
+        let key2 = blood_search.cache.variant_key("search_all", "raft", "it", 20u64, false)
+        let out2 = blood_search.rpc.finish_wire_json(dir.clone(), key2.clone(), now, empty)
+        assert out2.contains("\"results\":[]")
+        assert blood_search.cache.lookup_in(dir.clone(), key2, now).is_none()
+        // A non-empty healthy result is cached and still carries its engine list.
+        let one: Vec<blood_search.fetch.SearchHit> = Vec.new()
+        one.push(blood_search.fetch.SearchHit {
+            source: "arxiv".clone(),
+            title: "Raft".clone(),
+            meta: "".clone(),
+            snippet: "consensus".clone(),
+            urls: ["https://arxiv.org/abs/2401.1".clone()],
+        })
+        let good_json = blood_search.sources.render_wire_json_with(
+            "raft", one, "general", 20u64, false, ["wiby".clone()])
+        let good = blood_search.sources.WireResult {
+            json: good_json.clone(),
+            failed_all: false,
+            unresponsive: ["wiby".clone()],
+        }
+        let key3 = blood_search.cache.variant_key("search_all", "raft", "blogs", 20u64, false)
+        let out3 = blood_search.rpc.finish_wire_json(dir.clone(), key3.clone(), now, good)
+        assert out3 == good_json
+        assert blood_search.cache.lookup_in(dir, key3, now) == .Some(good_json)
+    }
 }

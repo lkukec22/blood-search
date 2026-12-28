@@ -2,7 +2,8 @@ namespace blood_search
 
 // `blood-search`: one zero-dependency binary over the pure-Blood search engine.
 //
-//   blood-search <query> [--json|--compact|--cat=general|it|science|--limit=20]
+//   blood-search <query> [--json|--compact|--cat=general|it|science|blogs|facts|--limit=20]
+//   blood-search fetch <url> [--max-chars=N]
 //   blood-search serve [--bind 127.0.0.1:8888]
 //   blood-search mcp
 //   blood-search --help | --version
@@ -14,14 +15,16 @@ pub fn usage_text() -> str {
     std.text.join([
         "blood-search ${VERSION} — zero-key web search in one pure-Blood binary",
         "",
-        "Usage: blood-search <query> [--json|--compact|--cat=general|it|science|--limit=N]",
+        "Usage: blood-search <query> [--json|--compact|--cat=CAT|--limit=N]",
         "       blood-search search <query> [--json|--compact|--cat=CAT|--limit=N]",
+        "       blood-search fetch <url> [--max-chars=N]",
         "       blood-search serve [--bind ADDR[,ADDR]]",
         "       blood-search mcp",
         "       blood-search --help | --version",
         "",
         "Commands:",
         "  search <query>         Fan out over the free engines and print the answer (the default).",
+        "  fetch <url>            Fetch one public page as Markdown (Firecrawl first, curl fallback).",
         "  serve                  HTTP daemon: /healthz plus SearXNG-compatible /search?format=json.",
         "  mcp                    JSON-RPC 2.0 MCP server on stdio (search_web, search_papers,",
         "                         search_blogs, search_code, fetch_smart).",
@@ -29,9 +32,14 @@ pub fn usage_text() -> str {
         "Options:",
         "  --json                 Lean SearXNG-compatible JSON instead of Markdown.",
         "  --compact              JSON with 80-char snippets (implies --json).",
-        "  --cat CATEGORY         general (default), it, science or blogs.",
+        "  --cat CATEGORY         general (default), it, science, blogs or facts.",
         "  --limit N              Distinct sites to return, 1-40 (default 20, Markdown caps at 15).",
-        "  --bind ADDR[,ADDR]     Loopback or private HOST:PORT addresses (default ${DEFAULT_BIND}).",
+        "  --max-chars N          Maximum characters for fetch, 500-24000 (default 12000).",
+        "  --bind ADDR[,ADDR]     Loopback or private RFC1918 HOST:PORT addresses (default ${DEFAULT_BIND}).",
+        "",
+        "Prerequisites:",
+        "  curl                   Required for search and fetch.",
+        "  pdftotext              Optional (poppler-utils) for PDF pages in fetch.",
         "",
         "Environment:",
         "  BLOOD_SEARCH_CACHE_DIR      Disk cache directory (default ~/.cache/blood-search).",
@@ -39,6 +47,7 @@ pub fn usage_text() -> str {
         "  BLOOD_SEARCH_FIRECRAWL_URL  Local Firecrawl base URL (default http://127.0.0.1:3002).",
         "  BLOOD_SEARCH_USER_AGENT     User-Agent every upstream sees.",
         "  BLOOD_SEARCH_SERVE_WORKERS  serve worker threads (default 4, max 16).",
+        "  TMPDIR                      Temporary directory for fetch scratch files (default /tmp).",
     ], "\n")
 }
 
@@ -52,21 +61,6 @@ fn limit_from(raw: str) -> Option<u64> {
     let n = std.num.parse_u64(raw.trim().clone()) ?? 0u64
     if n == 0u64 { return .None }
     .Some(n)
-}
-
-/// Value of `--name VALUE` or `--name=VALUE`, or `None`.
-fn flag(args: Vec<str>, name: str) -> Option<str> {
-    let key = "--${name}"
-    for i in 0..args.len() {
-        let a = args.get_view(i) ?? continue
-        if a == key && i + 1u64 < args.len() {
-            return .Some((args.get_cloned(i + 1u64) ?? "").clone())
-        }
-        if a.starts_with("${key}=") {
-            return .Some(a[(key.len() + 1u64)..].clone())
-        }
-    }
-    .None
 }
 
 /// One search invocation: the query, the output shape and the routing knobs.
@@ -132,6 +126,103 @@ pub fn parse_search_args(args: Vec<str>) -> Result<SearchArgs, str> {
     })
 }
 
+/// One fetch invocation: the URL and the output character cap.
+pub struct FetchArgs {
+    pub url: str,
+    pub max_chars: u64,
+}
+
+/// Parse `fetch <url> [--max-chars=N]`.
+pub fn parse_fetch_args(args: Vec<str>) -> Result<FetchArgs, str> {
+    let words: Vec<str> = Vec.new()
+    let max_chars: u64 = blood_search.fetch.DEFAULT_MAX_CHARS
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i = i + 1u64
+        if a == "--max-chars" {
+            let Some(v) = args.get_cloned(i) else { return .Err("--max-chars needs a value") }
+            i = i + 1u64
+            match limit_from(v) {
+                .Some(n) => max_chars = n,
+                .None => return .Err("--max-chars takes a positive number"),
+            }
+        } else if a.starts_with("--max-chars=") {
+            match limit_from(a[12u64..].clone()) {
+                .Some(n) => max_chars = n,
+                .None => return .Err("--max-chars takes a positive number"),
+            }
+        } else if a.starts_with("--") {
+            return .Err("unknown flag ${a}")
+        } else {
+            words.push(a)
+        }
+    }
+    if words.is_empty() {
+        return .Err("usage: blood-search fetch <url> [--max-chars=N]")
+    }
+    .Ok(FetchArgs { url: std.text.join(words, " "), max_chars })
+}
+
+/// Parse `serve [--bind ADDR[,ADDR]]`; a flag without its value or an unknown flag is an error.
+pub fn parse_serve_args(args: Vec<str>) -> Result<str, str> {
+    let bind: str = DEFAULT_BIND.clone()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i = i + 1u64
+        if a == "--bind" {
+            let Some(v) = args.get_cloned(i) else { return .Err("--bind needs a value") }
+            if v.starts_with("-") { return .Err("--bind needs a value") }
+            i = i + 1u64
+            bind = v
+        } else if a.starts_with("--bind=") {
+            let v = a[7u64..].clone()
+            if v.is_empty() { return .Err("--bind needs a value") }
+            bind = v
+        } else {
+            return .Err("unknown serve argument ${a}")
+        }
+    }
+    .Ok(bind)
+}
+
+/// True when an executable named `curl` exists in one of the `PATH` directories.
+pub fn curl_in_path(path_env: str) -> bool needs { std.sys.Fs } {
+    if path_env.trim().is_empty() { return false }
+    let dirs = path_env.split(":")
+    for i in 0..dirs.len() {
+        let dir = dirs[i].clone()
+        let base = if dir.is_empty() { ".".clone() } else { dir }
+        let candidate = "${base}/curl"
+        let found = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+        if found { return true }
+    }
+    false
+}
+
+pub fn have_curl() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let Some(path) = std.sys.Env.var("PATH") else { return false }
+    curl_in_path(path)
+}
+
+/// True when this search would be answered from the disk cache, so `curl` is not needed.
+fn search_is_cached(p: SearchArgs) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let q = p.query.trim().clone()
+    if p.json {
+        let Some(dir) = blood_search.cache.dir_path() else { return false }
+        let key = blood_search.cache.variant_key(
+            "search_all",
+            q,
+            blood_search.sources.normalize_category(p.category.clone()),
+            clamp_limit(p.limit),
+            p.compact,
+        )
+        return blood_search.cache.lookup_in(dir, key, blood_search.util.now_epoch_s()).is_some()
+    }
+    blood_search.cache.get("search_web", q).is_some()
+}
+
 /// The rendered answer for one parsed invocation: lean JSON, or the two-line Markdown.
 pub fn search_text(p: SearchArgs) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
@@ -172,11 +263,42 @@ fn run_search(args: Vec<str>) -> u8
             return 2u8
         },
     }
+    if !search_is_cached(parsed.clone()) && !have_curl() {
+        err("[blood-search] curl is required for search (install curl or put it on PATH)")
+        return 3u8
+    }
     out(search_text(parsed))
     0u8
 }
 
-fn dispatch(args: Vec<str>) -> u8
+fn run_fetch(args: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let parsed = match parse_fetch_args(args) {
+        .Ok(p) => p,
+        .Err(why) => {
+            err("[blood-search] fetch: ${why}")
+            return 2u8
+        },
+    }
+    if !have_curl() {
+        err("[blood-search] curl is required for fetch (install curl or put it on PATH)")
+        return 3u8
+    }
+    out(blood_search.fetch.fetch_smart(parsed.url, parsed.max_chars))
+    0u8
+}
+
+fn rest_args(args: Vec<str>) -> Vec<str> {
+    let rest: Vec<str> = Vec.new()
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    rest
+}
+
+fn wants_help(args: Vec<str>) -> bool {
+    args.contains("--help") || args.contains("-h")
+}
+
+pub fn dispatch(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.tasks.Tasks } {
     let first = args.get_cloned(0u64) ?? ""
     if first == "--help" || first == "-h" {
@@ -188,23 +310,43 @@ fn dispatch(args: Vec<str>) -> u8
         return 0u8
     }
     if first == "mcp" {
+        let rest = rest_args(args)
+        if wants_help(rest.clone()) {
+            out(usage_text())
+            return 0u8
+        }
         serve_stdio()
         return 0u8
     }
     if first == "serve" {
-        let rest: Vec<str> = Vec.new()
-        for i in 1..args.len() { rest.push(args[i].clone()) }
-        if rest.contains("--help") || rest.contains("-h") {
+        let rest = rest_args(args)
+        if wants_help(rest.clone()) {
             out(usage_text())
             return 0u8
         }
-        let spec = flag(rest, "bind") ?? DEFAULT_BIND
-        return blood_search.serve.run(spec)
+        match parse_serve_args(rest) {
+            .Ok(spec) => return blood_search.serve.run(spec),
+            .Err(why) => {
+                err("[blood-search] serve: ${why}")
+                return 2u8
+            },
+        }
     }
     if first == "search" {
-        let rest: Vec<str> = Vec.new()
-        for i in 1..args.len() { rest.push(args[i].clone()) }
+        let rest = rest_args(args)
+        if wants_help(rest.clone()) {
+            out(usage_text())
+            return 0u8
+        }
         return run_search(rest)
+    }
+    if first == "fetch" {
+        let rest = rest_args(args)
+        if wants_help(rest.clone()) {
+            out(usage_text())
+            return 0u8
+        }
+        return run_fetch(rest)
     }
     run_search(args)
 }

@@ -25,11 +25,12 @@ pub const MARGINALIA_MAX_MS: u64 = 2500u64
 const FETCH_CONNECT_MS: u64 = 3000u64
 const FETCH_MAX_MS: u64 = 10000u64
 pub const SERVER_NAME: str = "blood_search"
-pub const SERVER_VERSION: str = "0.1"
+pub const SERVER_VERSION: str = "0.1.0"
 /// Wikipedia answers `429` to a generic or missing agent and `200` in ~175 ms to a descriptive
 /// one, so every search upstream introduces itself honestly instead of hiding behind a token.
 pub const DEFAULT_USER_AGENT: str = "blood-search/0.1 (+https://github.com/lkukec22/blood-search)"
-const DEFAULT_FIRECRAWL_URL: str = "http://127.0.0.1:3002"
+/// Firecrawl is strictly opt-in: empty means skip it and go straight to the direct fetch path.
+const DEFAULT_FIRECRAWL_URL: str = ""
 pub const SNIPPET_MAX: u64 = 240u64
 
 /// One result row, uniform across every upstream so the Markdown renderer is shared.
@@ -60,7 +61,7 @@ pub fn clamp_limit(n: u64) -> u64 {
 
 pub fn clamp_max_chars(n: u64) -> u64 {
     if n == 0u64 { return DEFAULT_MAX_CHARS }
-    std.num.min(n, MAX_CHARS_CAP)
+    std.num.clamp(n, 500u64, MAX_CHARS_CAP)
 }
 
 /// Percent-encode everything outside the RFC 3986 unreserved set, so a query is one safe token.
@@ -103,6 +104,59 @@ pub fn clip(s: str, max: u64) -> str {
     let flat = collapse_ws(s)
     if flat.len() <= max { return flat }
     "${blood_search.util.truncate_utf8(flat, max)}..."
+}
+
+fn skip_ansi(bytes: Vec<u8>, start: u64) -> u64 {
+    let len = bytes.len()
+    let i = start + 1u64
+    if i >= len { return len }
+    let n = bytes[i]
+    if n == 91u8 {
+        // CSI: ESC [ ... final byte in 0x40..0x7e
+        let j = i + 1u64
+        while j < len {
+            let c = bytes[j]
+            if c >= 64u8 && c <= 126u8 { return j + 1u64 }
+            j = j + 1u64
+        }
+        return len
+    }
+    if n == 93u8 {
+        // OSC: ESC ] ... BEL or ESC backslash
+        let j = i + 1u64
+        while j < len {
+            let c = bytes[j]
+            if c == 7u8 { return j + 1u64 }
+            if c == 27u8 && j + 1u64 < len && bytes[j + 1u64] == 92u8 { return j + 2u64 }
+            j = j + 1u64
+        }
+        return len
+    }
+    i + 1u64
+}
+
+/// Strip ANSI escape sequences and ASCII control bytes, turn line breaks and tabs into spaces,
+/// then collapse whitespace: titles, metadata and snippets can never smuggle terminal escapes.
+pub fn sanitize_text(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 8u64)
+    let len = bytes.len()
+    let i: u64 = 0u64
+    while i < len {
+        let b = bytes[i]
+        if b == 27u8 {
+            i = skip_ansi(bytes, i)
+        } else if b == 10u8 || b == 13u8 || b == 9u8 {
+            out.push_byte(32u8)
+            i = i + 1u64
+        } else if b < 32u8 || b == 127u8 {
+            i = i + 1u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    collapse_ws(out.to_str() ?? "")
 }
 
 fn year_of(s: str) -> str {
@@ -224,18 +278,55 @@ pub fn url_problem(raw: str) -> Option<str> {
     check_host(blood_search.util.ascii_lower(host))
 }
 
-fn check_host(host: str) -> Option<str> {
-    if host.is_empty() { return .Some("the URL has no host") }
-    if host.contains(":") || host.contains("[") || host.contains("]") {
+fn strip_trailing_dots(host: str) -> str {
+    let h = host.clone()
+    while h.ends_with(".") { h = h[0u64..(h.len() - 1u64)].clone() }
+    h
+}
+
+fn host_chars_ok(host: str) -> bool {
+    let hb = std.bytes.of_str(host)
+    for i in 0..hb.len() {
+        let b = hb[i]
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 46u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn host_labels_problem(labels: Vec<str>, numeric: bool) -> Option<str> {
+    for i in 0..labels.len() {
+        let label = labels[i].clone()
+        if label.is_empty() { return .Some("empty label in host name") }
+        if label.starts_with("0x") { return .Some("hexadecimal host names are not allowed") }
+        if numeric && label.len() > 1u64 && label.starts_with("0") {
+            return .Some("octal IPv4 addresses are not allowed")
+        }
+    }
+    .None
+}
+
+fn check_host(host_in: str) -> Option<str> {
+    let raw = blood_search.util.ascii_lower(host_in.trim().clone())
+    if raw.is_empty() { return .Some("the URL has no host") }
+    if raw.contains(":") || raw.contains("[") || raw.contains("]") {
         return .Some("IPv6 literals are not allowed")
     }
+    if raw.contains("..") || raw.starts_with(".") { return .Some("empty label in host name") }
+    let host = strip_trailing_dots(raw)
+    if host.is_empty() { return .Some("the URL has no host") }
+    if host.contains("..") || host.starts_with(".") { return .Some("empty label in host name") }
+    if !host_chars_ok(host.clone()) { return .Some("invalid character in host name") }
     if host == "localhost" || host.ends_with(".localhost") { return .Some("localhost is not a public host") }
     if host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".home.arpa") {
         return .Some("${host} is a private host name")
     }
     if !host.contains(".") { return .Some("${host} is not a public host name") }
     let labels = host.split(".")
+    if labels.is_empty() { return .Some("the URL has no host") }
     let numeric = is_numeric_host(labels.clone())
+    if host_labels_problem(labels.clone(), numeric) is .Some(why) { return .Some(why) }
     if numeric {
         return ipv4_problem(labels)
     }
@@ -249,18 +340,92 @@ fn is_numeric_host(labels: Vec<str>) -> bool {
     true
 }
 
+fn ipv4_label(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 3u64 { return .None }
+    if s.len() > 1u64 && s.starts_with("0") { return .None }
+    if !blood_search.util.is_digits(s.clone()) { return .None }
+    let n = std.num.parse_u64(s) ?? return .None
+    if n > 255u64 { return .None }
+    .Some(n)
+}
+
 fn ipv4_problem(labels: Vec<str>) -> Option<str> {
     if labels.len() != 4u64 { return .Some("only dotted-quad IPv4 addresses are allowed") }
-    let a = std.num.parse_u64(labels[0u64].clone()) ?? 999u64
-    let b = std.num.parse_u64(labels[1u64].clone()) ?? 999u64
-    if a == 999u64 || b == 999u64 { return .Some("malformed IPv4 address") }
-    if a == 10u64 || a == 127u64 || a == 0u64 || a == 255u64 { return .Some("private IPv4 address") }
+    let Some(a) = ipv4_label(labels[0u64].clone()) else { return .Some("malformed IPv4 address") }
+    let Some(b) = ipv4_label(labels[1u64].clone()) else { return .Some("malformed IPv4 address") }
+    let Some(c) = ipv4_label(labels[2u64].clone()) else { return .Some("malformed IPv4 address") }
+    let Some(d) = ipv4_label(labels[3u64].clone()) else { return .Some("malformed IPv4 address") }
+    if c > 255u64 || d > 255u64 { return .Some("malformed IPv4 address") }
+    if a == 0u64 || a == 10u64 || a == 127u64 { return .Some("private IPv4 address") }
     if a == 192u64 && b == 168u64 { return .Some("private IPv4 address") }
     if a == 172u64 && b >= 16u64 && b <= 31u64 { return .Some("private IPv4 address") }
     if a == 169u64 && b == 254u64 { return .Some("link-local address") }
     if a == 100u64 && b >= 64u64 && b <= 127u64 { return .Some("carrier-grade NAT address") }
     if a >= 224u64 { return .Some("multicast or reserved address") }
     .None
+}
+
+fn parse_hex(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 16u64 { return .None }
+    let bytes = std.bytes.of_str(s)
+    let v: u64 = 0u64
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let d = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u64()
+        } else if b >= 65u8 && b <= 90u8 {
+            (b - 65u8 + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        v = v * 16u64 + d
+    }
+    .Some(v)
+}
+
+fn ipv6_problem(addr_in: str) -> Option<str> {
+    let addr = addr_in.clone()
+    if addr.contains("%") {
+        match try addr.find("%") {
+            .Ok(i) => addr = addr[0u64..i].clone(),
+            .Err(_) => (),
+        }
+    }
+    if addr.is_empty() { return .Some("malformed IPv6 address") }
+    if addr == "::" { return .Some("unspecified IPv6 address") }
+    if addr == "::1" { return .Some("loopback IPv6 address") }
+    if addr.starts_with("::ffff:") { return .Some("IPv4-mapped IPv6 address") }
+    let first = match try addr.find(":") {
+        .Ok(i) => addr[0u64..i].clone(),
+        .Err(_) => return .Some("malformed IPv6 address"),
+    }
+    if first.is_empty() { return .Some("private IPv6 address") }
+    let Some(val) = parse_hex(first) else { return .Some("malformed IPv6 address") }
+    if val >= 0xfe80u64 && val <= 0xfebfu64 { return .Some("link-local address") }
+    if val >= 0xfc00u64 && val <= 0xfdffu64 { return .Some("unique-local address") }
+    if val >= 0xff00u64 { return .Some("multicast or reserved address") }
+    if val < 0x2000u64 || val > 0x3fffu64 { return .Some("private IPv6 address") }
+    .None
+}
+
+/// `None` when `raw` is a public IPv4 or IPv6 address; a short reason otherwise.
+pub fn ip_problem(raw: str) -> Option<str> {
+    let s = raw.trim().clone()
+    if s.is_empty() { return .Some("empty IP address") }
+    let t = s.clone()
+    if t.starts_with("[") && t.ends_with("]") && t.len() >= 2u64 {
+        t = t[1u64..(t.len() - 1u64)].clone()
+    }
+    let low = blood_search.util.ascii_lower(t)
+    if low.contains(":") { return ipv6_problem(low) }
+    let labels = low.split(".")
+    if labels.len() != 4u64 { return .Some("malformed IPv4 address") }
+    for i in 0..labels.len() {
+        if ipv4_label(labels[i].clone()) is .None { return .Some("malformed IPv4 address") }
+    }
+    ipv4_problem(labels)
 }
 
 // ---------------------------------------------------------------- HTTP (curl)
@@ -291,16 +456,43 @@ fn curl_capture(args: Vec<str>, hard_ns: u64) -> Option<str> needs { std.sys.Pro
     .Some(o.stdout)
 }
 
+/// Run one command and keep its output even on a non-zero exit; a missing program is reported
+/// distinctly so callers can say `curl not found in PATH` instead of blaming the network.
+fn run_command(program: str, args: Vec<str>, hard_ns: u64, capture_stderr: bool) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: if capture_stderr { std.sys.Stream.Capture } else { std.sys.Stream.Null },
+        timeout_ns: hard_ns,
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => .Ok(o),
+        .Err(e) => {
+            let missing = match e {
+                std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => true,
+                _ => false,
+            }
+            if missing { .Err("missing:${program}") } else { .Err("failed:${program}") }
+        },
+    }
+}
+
 /// One bounded GET: gzip accepted (StackExchange and GitHub both compress), connect and read
 /// budgets tight. `None` on timeout, HTTP error or offline.
 pub fn curl_get(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u64) -> Option<str> needs { std.sys.Process } {
     let body = curl_capture([
         "-fsSL",
         "--compressed",
+        "--proto", "=http,https",
+        "--max-redirs", "2",
+        "--max-filesize", "5242880",
         "--connect-timeout", secs_text(connect_ms),
         "--max-time", secs_text(max_ms),
         "-H", "User-Agent: ${ua}",
         "-H", "Accept: ${accept}",
+        "--",
         url.clone(),
     ], guard_ns(max_ms)) ?? ""
     if body.trim().is_empty() { return .None }
@@ -311,16 +503,196 @@ pub fn curl_post_json(url: str, payload: str) -> Option<str> needs { std.sys.Pro
     let body = curl_capture([
         "-fsSL",
         "--compressed",
+        "--proto", "=http,https",
         "--connect-timeout", secs_text(FETCH_CONNECT_MS),
         "--max-time", secs_text(FETCH_MAX_MS),
         "-X", "POST",
         "-H", "User-Agent: ${user_agent()}",
         "-H", "Content-Type: application/json",
         "-d", payload.clone(),
+        "--",
         url.clone(),
     ], guard_ns(FETCH_MAX_MS)) ?? ""
     if body.trim().is_empty() { return .None }
     .Some(body)
+}
+
+// ---------------------------------------------------------------- DNS validation & URL hops
+
+fn first_token(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let len = bytes.len()
+    let i: u64 = 0u64
+    while i < len && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 13u8) { i = i + 1u64 }
+    let start = i
+    while i < len && !(bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 13u8) { i = i + 1u64 }
+    s[start..i].clone()
+}
+
+/// Resolve `host` through `getent ahosts` and reject the target if ANY address is non-public.
+/// Returns one public address to pin curl with `--resolve` (prefers IPv4 when both exist).
+fn resolve_public_ip(host: str) -> Result<str, str> needs { std.sys.Process } {
+    let out = match run_command("getent", ["ahosts", host.clone()], 2_000_000_000u64, false) {
+        .Ok(o) => o,
+        .Err(e) => {
+            if e == "missing:getent" {
+                return .Err("could not resolve ${host} (getent not found in PATH)")
+            }
+            return .Err("could not resolve ${host}")
+        },
+    }
+    if !(out.status == (std.sys.Exit.Code { code: 0u8 })) {
+        return .Err("could not resolve ${host}")
+    }
+    let lines = out.stdout.lines()
+    let ips: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    for i in 0..lines.len() {
+        let ip = first_token(lines[i].trim().clone())
+        if ip.is_empty() { continue }
+        if seen.contains(ip.clone()) { continue }
+        seen.insert(ip.clone())
+        ips.push(ip)
+    }
+    if ips.is_empty() { return .Err("could not resolve ${host}") }
+    let chosen_v4 = "".clone()
+    let chosen_any = "".clone()
+    for i in 0..ips.len() {
+        let ip = ips[i].clone()
+        if ip_problem(ip.clone()) is .Some(why) {
+            return .Err("refusing to fetch ${host}: resolved to non-public address ${ip} (${why})")
+        }
+        if chosen_any.is_empty() { chosen_any = ip.clone() }
+        if !ip.contains(":") && chosen_v4.is_empty() { chosen_v4 = ip.clone() }
+    }
+    if !chosen_v4.is_empty() { return .Ok(chosen_v4) }
+    if !chosen_any.is_empty() { return .Ok(chosen_any) }
+    .Err("could not resolve ${host}")
+}
+
+fn normalize_host_for_dns(host: str) -> str {
+    let h = blood_search.util.ascii_lower(host.trim().clone())
+    while h.ends_with(".") { h = h[0u64..(h.len() - 1u64)].clone() }
+    h
+}
+
+/// `(host, port)` from an absolute http(s) URL, defaulting the port by scheme.
+fn host_port_of(url: str) -> Option<(str, u64)> {
+    let Some(rest) = strip_scheme(url.clone()) else { return .None }
+    let authority = authority_of(rest)
+    if authority.is_empty() || authority.contains("@") { return .None }
+    let low = blood_search.util.ascii_lower(url.trim().clone())
+    let default_port = if low.starts_with("https://") { 443u64 } else { 80u64 }
+    match try authority.find(":") {
+        .Ok(i) => {
+            let host = authority[0u64..i].clone()
+            let port_s = authority[(i + 1u64)..].clone()
+            if host.is_empty() || port_s.is_empty() || !blood_search.util.is_digits(port_s.clone()) {
+                return .None
+            }
+            let port = std.num.parse_u64(port_s) ?? 0u64
+            if port == 0u64 || port > 65535u64 { return .None }
+            .Some((host, port))
+        },
+        .Err(_) => .Some((authority, default_port)),
+    }
+}
+
+fn scheme_of(url: str) -> str {
+    let low = blood_search.util.ascii_lower(url.trim().clone())
+    if low.starts_with("https://") { return "https".clone() }
+    if low.starts_with("http://") { return "http".clone() }
+    "".clone()
+}
+
+fn origin_of(base: str) -> str {
+    let Some(rest) = strip_scheme(base.clone()) else { return "".clone() }
+    let authority = authority_of(rest)
+    let scheme = scheme_of(base)
+    if scheme.is_empty() || authority.is_empty() { return "".clone() }
+    "${scheme}://${authority}"
+}
+
+fn strip_query_fragment(url: str) -> str {
+    let bytes = std.bytes.of_str(url.clone())
+    for i in 0..bytes.len() {
+        if bytes[i] == 63u8 || bytes[i] == 35u8 { return url[0u64..i].clone() }
+    }
+    url.clone()
+}
+
+fn strip_fragment(url: str) -> str {
+    let bytes = std.bytes.of_str(url.clone())
+    for i in 0..bytes.len() {
+        if bytes[i] == 35u8 { return url[0u64..i].clone() }
+    }
+    url.clone()
+}
+
+fn split_path_suffix(s: str) -> (str, str) {
+    let bytes = std.bytes.of_str(s.clone())
+    for i in 0..bytes.len() {
+        if bytes[i] == 63u8 || bytes[i] == 35u8 {
+            return (s[0u64..i].clone(), s[i..].clone())
+        }
+    }
+    (s.clone(), "".clone())
+}
+
+fn last_slash(s: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(s.clone())
+    let found: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { found = .Some(i) }
+    }
+    found
+}
+
+fn normalize_url_path(path: str) -> str {
+    let segs = path.split("/")
+    let out: Vec<str> = Vec.new()
+    for i in 0..segs.len() {
+        let seg = segs[i].clone()
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !out.is_empty() {
+                let last = out.len() - 1u64
+                let _ = std.Vec.remove(mut out, last) ?? ""
+            }
+        } else {
+            out.push(seg)
+        }
+    }
+    if out.is_empty() { return "/".clone() }
+    "/${std.text.join(out, "/")}"
+}
+
+/// Resolve a `Location:` header against the URL it came from (absolute, protocol-relative,
+/// root-relative, query-relative and plain relative paths).
+pub fn resolve_url(base: str, location: str) -> str {
+    let loc = location.trim().clone()
+    if loc.is_empty() { return base.trim().clone() }
+    let low = blood_search.util.ascii_lower(loc.clone())
+    if low.starts_with("http://") || low.starts_with("https://") { return loc }
+    let origin = origin_of(base.clone())
+    if origin.is_empty() { return loc }
+    if loc.starts_with("//") { return "${scheme_of(base.clone())}:${loc}" }
+    if loc.starts_with("/") {
+        let (path, suffix) = split_path_suffix(loc)
+        return "${origin}${normalize_url_path(path)}${suffix}"
+    }
+    if loc.starts_with("?") { return "${strip_query_fragment(base.clone())}${loc}" }
+    if loc.starts_with("#") { return "${strip_fragment(base.clone())}${loc}" }
+    let base_no_qf = strip_query_fragment(base.clone())
+    let Some(rest) = strip_scheme(base_no_qf.clone()) else { return loc }
+    let authority = authority_of(rest.clone())
+    let path_part = rest[(authority.len())..].clone()
+    let dir = match last_slash(path_part) {
+        .Some(i) => path_part[0u64..(i + 1u64)].clone(),
+        .None => "/".clone(),
+    }
+    let (loc_path, suffix) = split_path_suffix(loc)
+    "${origin}${normalize_url_path("${dir}${loc_path}")}${suffix}"
 }
 
 // ---------------------------------------------------------------- upstream parsers
@@ -350,9 +722,9 @@ pub fn parse_openalex(json: str, max: u64, mut out: Vec<SearchHit>) {
         let snippet = if !venue.is_empty() { venue.clone() } else { blood_search.util.json_str_at(w, "type") }
         out.push(SearchHit {
             source: "openalex",
-            title: collapse_ws(title),
+            title: clean_html_snippet(title),
             meta: meta_line(["${year}", cite_meta, authors]),
-            snippet: clip(snippet, SNIPPET_MAX),
+            snippet: clip(clean_html_snippet(snippet), SNIPPET_MAX),
             urls,
         })
     }
@@ -394,7 +766,7 @@ pub fn parse_arxiv(xml: str, max: u64, mut out: Vec<SearchHit>) {
     for i in 0..entries.len() {
         let e = entries[i]
         let raw_title = text_between(e.clone(), "<title>", "</title>") ?? ""
-        let title = collapse_ws(raw_title)
+        let title = clean_html_snippet(raw_title)
         if title.is_empty() { continue }
         let published = text_between(e.clone(), "<published>", "</published>") ?? ""
         let summary = text_between(e.clone(), "<summary>", "</summary>") ?? ""
@@ -405,7 +777,7 @@ pub fn parse_arxiv(xml: str, max: u64, mut out: Vec<SearchHit>) {
             source: "arxiv",
             title,
             meta: meta_line([year_of(published), authors]),
-            snippet: clip(summary, SNIPPET_MAX),
+            snippet: clip(clean_html_snippet(summary), SNIPPET_MAX),
             urls,
         })
     }
@@ -452,9 +824,9 @@ pub fn parse_hn(json: str, max: u64, mut out: Vec<SearchHit>) {
         let comments_meta = if comments > 0u64 { "${comments} comments" } else { "" }
         out.push(SearchHit {
             source: "hn",
-            title: collapse_ws(title),
+            title: clean_html_snippet(title),
             meta: meta_line([year_of(blood_search.util.json_str_at(h, "created_at")), points_meta, comments_meta]),
-            snippet: clip(blood_search.util.json_str_at(h, "story_text"), SNIPPET_MAX),
+            snippet: clip(clean_html_snippet(blood_search.util.json_str_at(h, "story_text")), SNIPPET_MAX),
             urls,
         })
     }
@@ -498,7 +870,7 @@ pub fn parse_lobsters(html: str, max: u64, mut out: Vec<SearchHit>) {
             .Ok(i) => i,
             .Err(_) => break,
         }
-        let title = collapse_ws(decode_entities(strip_tags(tail[0u64..title_end].clone())))
+        let title = clean_html_snippet(tail[0u64..title_end].clone())
         rest = tail[(title_end + 4u64)..].clone()
         let url = lobsters_link(href)
         if url.is_empty() || title.is_empty() { continue }
@@ -521,12 +893,100 @@ fn lobsters_link(href: str) -> str {
     "".clone()
 }
 
-/// The handful of HTML entities real search pages emit, decoded once so titles read as prose.
-/// `&amp;` goes last: decoding it first would turn `&amp;lt;` into a stray tag.
+fn push_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    if cp == 0u64 || cp > 0x10ffffu64 { return }
+    if cp >= 0xd800u64 && cp <= 0xdfffu64 { return }
+    if cp < 0x80u64 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u64 {
+        out.push_byte((0xc0u64 | (cp >> 6u64)).to_u8())
+        out.push_byte((0x80u64 | (cp & 63u64)).to_u8())
+    } else if cp < 0x10000u64 {
+        out.push_byte((0xe0u64 | (cp >> 12u64)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 6u64) & 63u64)).to_u8())
+        out.push_byte((0x80u64 | (cp & 63u64)).to_u8())
+    } else {
+        out.push_byte((0xf0u64 | (cp >> 18u64)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 12u64) & 63u64)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 6u64) & 63u64)).to_u8())
+        out.push_byte((0x80u64 | (cp & 63u64)).to_u8())
+    }
+}
+
+fn entity_codepoint(ent: str) -> Option<u64> {
+    if ent == "lt" { return .Some(60u64) }
+    if ent == "gt" { return .Some(62u64) }
+    if ent == "quot" { return .Some(34u64) }
+    if ent == "apos" { return .Some(39u64) }
+    if ent == "amp" { return .Some(38u64) }
+    if ent == "nbsp" { return .Some(32u64) }
+    if ent.starts_with("#") {
+        let body = ent[1u64..].clone()
+        if body.is_empty() { return .None }
+        if body.starts_with("x") || body.starts_with("X") {
+            let hex = body[1u64..].clone()
+            if hex.is_empty() { return .None }
+            return parse_hex(hex)
+        }
+        let v = std.num.parse_u64(body) ?? 0u64
+        if v == 0u64 { return .None }
+        return .Some(v)
+    }
+    .None
+}
+
+/// The HTML entities real search pages emit, decoded once so titles read as prose: named
+/// entities plus decimal (`&#39;`) and hex (`&#x27;`) numeric references. `&amp;` decodes in
+/// the same single pass, so `&amp;lt;` becomes `&lt;` rather than a stray tag.
 pub fn decode_entities(s: str) -> str {
-    let a = s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
-    let b = a.replace("&#39;", "'").replace("&apos;", "'").replace("&nbsp;", " ")
-    b.replace("&amp;", "&")
+    let bytes = std.bytes.of_str(s.clone())
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 8u64)
+    let len = bytes.len()
+    let i: u64 = 0u64
+    while i < len {
+        let b = bytes[i]
+        if b != 38u8 {
+            out.push_byte(b)
+            i = i + 1u64
+            continue
+        }
+        let j = i + 1u64
+        let limit = if i + 12u64 < len { i + 12u64 } else { len }
+        let found = false
+        while j < limit {
+            let c = bytes[j]
+            if c == 59u8 { found = true; break }
+            let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8)
+                || (c >= 97u8 && c <= 122u8) || c == 35u8
+            if !ok { break }
+            j = j + 1u64
+        }
+        if !found {
+            out.push_byte(38u8)
+            i = i + 1u64
+            continue
+        }
+        let ent = s[(i + 1u64)..j].clone()
+        match entity_codepoint(ent) {
+            .Some(v) => {
+                push_codepoint(mut out, v)
+                i = j + 1u64
+            },
+            .None => {
+                out.push_byte(38u8)
+                i = i + 1u64
+            },
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Decode entities, strip tags, then strip again so an encoded `&lt;script&gt;` can never
+/// emerge as a live tag and raw markup from HN/GitHub bodies never leaks into a snippet.
+pub fn clean_html_snippet(s: str) -> str {
+    let once = strip_tags(s)
+    let decoded = decode_entities(once)
+    collapse_ws(strip_tags(decoded))
 }
 
 /// Marginalia public search: personal blogs and small sites, no rankings to game.
@@ -541,7 +1001,7 @@ pub fn parse_marginalia(json: str, max: u64, mut out: Vec<SearchHit>) {
         let url = blood_search.util.json_str_at(r, "url")
         if url.trim().is_empty() { continue }
         let title = blood_search.util.json_str_at(r, "title")
-        let label = if title.trim().is_empty() { url.clone() } else { collapse_ws(title) }
+        let label = if title.trim().is_empty() { url.clone() } else { clean_html_snippet(title) }
         let urls: Vec<str> = Vec.new()
         let seen: Set<str> = Set.new()
         add_url(mut urls, mut seen, url)
@@ -549,7 +1009,7 @@ pub fn parse_marginalia(json: str, max: u64, mut out: Vec<SearchHit>) {
             source: "marginalia",
             title: label,
             meta: meta_line([blood_search.util.json_str_at(r, "index")]),
-            snippet: clip(blood_search.util.json_str_at(r, "description"), SNIPPET_MAX),
+            snippet: clip(clean_html_snippet(blood_search.util.json_str_at(r, "description")), SNIPPET_MAX),
             urls,
         })
     }
@@ -573,9 +1033,9 @@ pub fn parse_github_issues(json: str, max: u64, mut out: Vec<SearchHit>) {
         add_url(mut urls, mut seen, html_url)
         out.push(SearchHit {
             source: "github",
-            title: collapse_ws(title),
+            title: clean_html_snippet(title),
             meta: meta_line([kind, blood_search.util.json_str_at(it, "state"), year_of(blood_search.util.json_str_at(it, "created_at"))]),
-            snippet: clip(blood_search.util.json_str_at(it, "body"), SNIPPET_MAX),
+            snippet: clip(clean_html_snippet(blood_search.util.json_str_at(it, "body")), SNIPPET_MAX),
             urls,
         })
     }
@@ -601,7 +1061,7 @@ pub fn parse_github_repos(json: str, max: u64, mut out: Vec<SearchHit>) {
             source: "github",
             title: if full_name.is_empty() { html_url.clone() } else { full_name },
             meta: meta_line(["${stars} stars", blood_search.util.json_str_at(it, "language"), year_of(blood_search.util.json_str_at(it, "created_at"))]),
-            snippet: clip(blood_search.util.json_str_at(it, "description"), SNIPPET_MAX),
+            snippet: clip(clean_html_snippet(blood_search.util.json_str_at(it, "description")), SNIPPET_MAX),
             urls,
         })
     }
@@ -623,6 +1083,215 @@ pub fn strip_tags(s: str) -> str {
         }
     }
     out.to_str() ?? ""
+}
+
+fn tag_name_of(part: str) -> str {
+    let bytes = std.bytes.of_str(part)
+    let end: u64 = 0u64
+    while end < bytes.len() {
+        let b = bytes[end]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 47u8 || b == 62u8 { break }
+        end = end + 1u64
+    }
+    blood_search.util.ascii_lower(part[0u64..end].clone())
+}
+
+fn push_newlines(mut out: std.bytes.Bytes, n: u64) {
+    let k: u64 = 0u64
+    while k < n {
+        out.push_byte(10u8)
+        k = k + 1u64
+    }
+}
+
+fn push_html_text(mut out: std.bytes.Bytes, chunk: str) {
+    let decoded = decode_entities(chunk)
+    let clean = strip_tags(decoded)
+    let bytes = std.bytes.of_str(clean)
+    let pending = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            if !pending {
+                out.push_byte(32u8)
+                pending = true
+            }
+        } else if b < 32u8 || b == 127u8 {
+            // drop control bytes
+        } else {
+            out.push_byte(b)
+            pending = false
+        }
+    }
+}
+
+fn apply_html_tag(mut out: std.bytes.Bytes, name: str, closing: bool) {
+    if name == "br" {
+        out.push_byte(10u8)
+        return
+    }
+    if name == "hr" {
+        push_newlines(mut out, 2u64)
+        return
+    }
+    if name == "li" {
+        if closing {
+            push_newlines(mut out, 1u64)
+        } else {
+            push_newlines(mut out, 1u64)
+            out.push_byte(45u8)
+            out.push_byte(32u8)
+        }
+        return
+    }
+    if name == "p" || name == "div" || name == "section" || name == "article" || name == "main"
+        || name == "blockquote" || name == "ul" || name == "ol" || name == "table" || name == "pre" {
+        push_newlines(mut out, 2u64)
+        return
+    }
+    if name == "tr" {
+        push_newlines(mut out, 1u64)
+        return
+    }
+    if name == "td" || name == "th" {
+        out.push_byte(32u8)
+        return
+    }
+    if name.len() == 2u64 && name.byte(0u64) == 104u8 {
+        let level_b = name.byte(1u64)
+        if level_b >= 49u8 && level_b <= 54u8 {
+            push_newlines(mut out, 2u64)
+            if !closing {
+                let level = (level_b - 48u8).to_u64()
+                let k: u64 = 0u64
+                while k < level {
+                    out.push_byte(35u8)
+                    k = k + 1u64
+                }
+                out.push_byte(32u8)
+            }
+        }
+    }
+}
+
+fn skip_html_element(low: str, name: str, from: u64) -> u64 {
+    let needle = "</${name}"
+    let pos = from
+    let len = low.len()
+    while pos < len {
+        let at = match try low.find_from(needle.clone(), pos) {
+            .Ok(i) => i,
+            .Err(_) => return len,
+        }
+        let after = at + needle.len()
+        if after >= len { return len }
+        let c = low.byte(after)
+        if c == 62u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 47u8 {
+            let rest = low[after..].clone()
+            match try rest.find(">") {
+                .Ok(k) => return at + needle.len() + k + 1u64,
+                .Err(_) => return len,
+            }
+        }
+        pos = after
+    }
+    len
+}
+
+fn normalize_html_lines(raw: str) -> str {
+    let lines = raw.split("\n")
+    let kept: Vec<str> = Vec.new()
+    let blank = false
+    for i in 0..lines.len() {
+        let line = collapse_ws(lines[i].clone())
+        if line.is_empty() {
+            if !kept.is_empty() && !blank {
+                kept.push("".clone())
+                blank = true
+            }
+        } else {
+            kept.push(line)
+            blank = false
+        }
+    }
+    std.text.join(kept, "\n").trim().clone()
+}
+
+fn skip_html_comment(bytes: Vec<u8>, start: u64) -> u64 {
+    let len = bytes.len()
+    let j = start + 4u64
+    while j + 2u64 < len {
+        if bytes[j] == 45u8 && bytes[j + 1u64] == 45u8 && bytes[j + 2u64] == 62u8 { return j + 3u64 }
+        j = j + 1u64
+    }
+    len
+}
+
+fn find_tag_end(bytes: Vec<u8>, start: u64) -> u64 {
+    let len = bytes.len()
+    let j = start + 1u64
+    let quote: u8 = 0u8
+    while j < len {
+        let c = bytes[j]
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+        } else if c == 34u8 || c == 39u8 {
+            quote = c
+        } else if c == 62u8 {
+            return j
+        }
+        j = j + 1u64
+    }
+    len
+}
+
+fn is_skipped_html_tag(name: str) -> bool {
+    name == "script" || name == "style" || name == "noscript"
+        || name == "svg" || name == "nav" || name == "header" || name == "footer"
+}
+
+/// Readable Markdown-ish text from a fetched HTML page: scripts/styles/navigation/chrome are
+/// dropped whole, headings become `#`/`##`, list items `- `, paragraphs keep blank lines, and
+/// entities are decoded before a final tag strip so encoded markup never leaks back in.
+pub fn html_to_text(html: str) -> str {
+    let s = html.clone()
+    let low = blood_search.util.ascii_lower(s.clone())
+    let bytes = std.bytes.of_str(s.clone())
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 64u64)
+    let len = bytes.len()
+    let i: u64 = 0u64
+    while i < len {
+        if bytes[i] != 60u8 {
+            let start = i
+            while i < len && bytes[i] != 60u8 { i = i + 1u64 }
+            push_html_text(mut out, s[start..i].clone())
+            continue
+        }
+        if i + 3u64 < len && bytes[i + 1u64] == 33u8 && bytes[i + 2u64] == 45u8 && bytes[i + 3u64] == 45u8 {
+            i = skip_html_comment(bytes, i)
+            continue
+        }
+        let tag_start = i
+        let j = find_tag_end(bytes, i)
+        if j >= len {
+            i = len
+            continue
+        }
+        let inner = s[(tag_start + 1u64)..j].trim().clone()
+        i = j + 1u64
+        if inner.is_empty() || inner.starts_with("!") || inner.starts_with("?") { continue }
+        let closing = inner.starts_with("/")
+        let name_part = if closing { inner[1u64..].trim().clone() } else { inner.clone() }
+        let name = tag_name_of(name_part)
+        if name.is_empty() { continue }
+        if !closing && is_skipped_html_tag(name.clone()) {
+            i = skip_html_element(low.clone(), name.clone(), i)
+            out.push_byte(10u8)
+            continue
+        }
+        apply_html_tag(mut out, name, closing)
+    }
+    normalize_html_lines(out.to_str() ?? "")
 }
 
 /// A JSON array of strings, flattened to one `a, b` line.
@@ -664,9 +1333,9 @@ pub fn parse_stackoverflow(json: str, max: u64, mut out: Vec<SearchHit>) {
         let tags = json_str_list(it, "tags")
         out.push(SearchHit {
             source: "stackoverflow",
-            title: collapse_ws(title),
+            title: clean_html_snippet(title),
             meta: meta_line(["${score} votes", answer_meta]),
-            snippet: clip(tags, SNIPPET_MAX),
+            snippet: clip(clean_html_snippet(tags), SNIPPET_MAX),
             urls,
         })
     }
@@ -682,7 +1351,7 @@ pub fn parse_wikipedia(json: str, max: u64, mut out: Vec<SearchHit>) {
     while i < items.len() && out.len() < stop_at {
         let Some(it) = items.at_view(i) else { break }
         i = i + 1u64
-        let title = collapse_ws(blood_search.util.json_str_at(it, "title"))
+        let title = clean_html_snippet(blood_search.util.json_str_at(it, "title"))
         if title.is_empty() { continue }
         let slug = title.replace(" ", "_")
         let urls: Vec<str> = Vec.new()
@@ -693,7 +1362,7 @@ pub fn parse_wikipedia(json: str, max: u64, mut out: Vec<SearchHit>) {
             source: "wikipedia",
             title,
             meta: meta_line([year_of(blood_search.util.json_str_at(it, "timestamp")), "${words} words"]),
-            snippet: clip(strip_tags(blood_search.util.json_str_at(it, "snippet")), SNIPPET_MAX),
+            snippet: clip(clean_html_snippet(blood_search.util.json_str_at(it, "snippet")), SNIPPET_MAX),
             urls,
         })
     }
@@ -738,12 +1407,15 @@ pub fn render_hits(tool: str, query: str, hits: Vec<SearchHit>, notes: Vec<str>)
     }
     for i in 0..hits.len() {
         let h = hits[i]
-        let meta = if h.meta.is_empty() { h.source.clone() } else { "${h.source} · ${h.meta}" }
-        let head = "${i + 1u64}. **${h.title}** (${meta})"
-        if h.snippet.is_empty() {
+        let raw_meta = if h.meta.is_empty() { h.source.clone() } else { "${h.source} · ${h.meta}" }
+        let title = sanitize_text(h.title.clone())
+        let meta = sanitize_text(raw_meta)
+        let snippet = sanitize_text(h.snippet.clone())
+        let head = "${i + 1u64}. **${title}** (${meta})"
+        if snippet.is_empty() {
             lines.push(head)
         } else {
-            lines.push("${head} — ${h.snippet}")
+            lines.push("${head} — ${snippet}")
         }
         if !h.urls.is_empty() { lines.push("   ${std.text.join(h.urls, " ")}") }
     }
@@ -776,38 +1448,77 @@ pub fn user_agent() -> str needs { std.sys.Env } {
 
 // ---------------------------------------------------------------- fetch_smart
 
-/// Firecrawl first (local, keeps its own cache), then a direct curl + pdftotext fallback.
-pub fn fetch_smart(url: str, max_chars: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+/// Firecrawl is opt-in (only when `BLOOD_SEARCH_FIRECRAWL_URL` is set), then a direct curl +
+/// pdftotext path with DNS pinning and manual redirect validation.
+pub fn fetch_smart(url: str, max_chars: u64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    fetch_smart_at(url, max_chars, 0u64)
+}
+
+/// Fetch one public page, cache its clean text on disk (unless `BLOOD_SEARCH_NO_CACHE=1`) and
+/// return a `max_chars` slice starting at `offset` so long documents can be paged safely.
+pub fn fetch_smart_at(url: str, max_chars: u64, offset: u64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
     let cap = clamp_max_chars(max_chars)
     if url_problem(url.clone()) is .Some(why) {
         return "error: ${why}"
     }
     let target = url.trim().clone()
-    match firecrawl_scrape(target.clone()) {
-        .Some(f) => return render_fetch(target, f, cap),
-        .None => (),
+    let text = "".clone()
+    let final_url = target.clone()
+    match blood_search.cache.get("fetch_smart", target.clone()) {
+        .Some(cached) => {
+            text = cached
+        },
+        .None => {
+            let fetched: Result<Fetched, str> = match firecrawl_scrape(target.clone()) {
+                .Some(f) => Result.Ok(f),
+                .None => direct_fetch(target.clone()),
+            }
+            match fetched {
+                .Ok(f) => {
+                    text = f.text.clone()
+                    final_url = f.final_url.clone()
+                    blood_search.cache.put("fetch_smart", target.clone(), text.clone())
+                },
+                .Err(why) => return "error: ${why}",
+            }
+        },
     }
-    match direct_fetch(target.clone()) {
-        .Some(f) => render_fetch(target, f, cap),
-        .None => "error: could not fetch ${target} (Firecrawl unreachable and curl failed)",
-    }
+    render_fetch_at(target, final_url, text, cap, offset)
 }
 
-fn render_fetch(requested: str, f: Fetched, cap: u64) -> str {
-    let body = blood_search.util.truncate_utf8(f.text.clone(), cap)
-    let truncated = if f.text.len() > cap {
-        "\n\n[truncated: showing ${cap} chars of ${f.text.len()}]".clone()
+fn render_fetch_at(requested: str, final_url: str, text: str, cap: u64, offset: u64) -> str {
+    let total = text.len()
+    let start_raw = if offset > total { total } else { offset }
+    let start = text.floor_char_boundary(start_raw)
+    let rest = text[start..].clone()
+    let body = blood_search.util.truncate_utf8(rest.clone(), cap)
+    let truncated = if rest.len() > cap {
+        if start == 0u64 {
+            "\n\n[truncated: showing ${cap} chars of ${total}]".clone()
+        } else {
+            "\n\n[truncated: showing ${cap} chars from offset ${start} of ${total}]".clone()
+        }
     } else {
         "".clone()
     }
-    "## fetch_smart\n\nfinal_url: ${f.final_url}\nrequested: ${requested}\n\n${body}${truncated}"
+    "## fetch_smart\n\nfinal_url: ${final_url}\nrequested: ${requested}\n\n${body}${truncated}"
 }
 
 /// POST `/v2/scrape` (markdown only, no maxAge so the local cache is never bypassed blindly).
 pub fn firecrawl_scrape(url: str) -> Option<Fetched> needs { std.sys.Env, std.sys.Process } {
     let base = blood_search.util.env_or("BLOOD_SEARCH_FIRECRAWL_URL", DEFAULT_FIRECRAWL_URL)
+    if base.is_empty() { return .None }
+    let low = blood_search.util.ascii_lower(base.clone())
+    if !(low.starts_with("http://") || low.starts_with("https://")) { return .None }
+    if base.contains(" ") || base.contains("\t") { return .None }
+    let trimmed = base.clone()
+    while trimmed.len() > 8u64 && trimmed.ends_with("/") {
+        trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    }
     let payload = "{\"url\":${json_str(url.clone())},\"formats\":[\"markdown\"]}"
-    let raw = curl_post_json("${base}/v2/scrape", payload) ?? ""
+    let raw = curl_post_json("${trimmed}/v2/scrape", payload) ?? ""
     parse_firecrawl(raw, url.clone())
 }
 
@@ -820,11 +1531,39 @@ fn scratch_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process
     }
 }
 
-fn split_meta(meta: str) -> (str, str) {
+fn split_fetch_meta(meta: str) -> (str, str, str) {
     match try meta.find("|") {
-        .Ok(i) => (meta[0u64..i].clone(), meta[(i + 1u64)..].clone()),
-        .Err(_) => (meta.clone(), "".clone()),
+        .Ok(i) => {
+            let rest = meta[(i + 1u64)..].clone()
+            match try rest.find("|") {
+                .Ok(j) => {
+                    let head = rest[0u64..j].clone()
+                    let tail = rest[(j + 1u64)..].clone()
+                    (meta[0u64..i].clone(), head, tail)
+                },
+                .Err(_) => (meta[0u64..i].clone(), rest, "".clone()),
+            }
+        },
+        .Err(_) => (meta.clone(), "".clone(), "".clone()),
     }
+}
+
+fn parse_location(headers: str) -> str {
+    let lines = headers.lines()
+    let loc = "".clone()
+    for i in 0..lines.len() {
+        let line = lines[i].trim().clone()
+        match try line.find(":") {
+            .Ok(c) => {
+                let name = blood_search.util.ascii_lower(line[0u64..c].trim().clone())
+                if name == "location" {
+                    loc = line[(c + 1u64)..].trim().clone()
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    loc
 }
 
 fn read_text_bytes(path: str) -> str needs { std.sys.Fs } {
@@ -838,63 +1577,162 @@ fn read_text_bytes(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
-fn pdf_to_text(path: str) -> Option<str> needs { std.sys.Process } {
-    let text = pdftotext_run(path) ?? ""
-    if text.trim().is_empty() { return .None }
-    .Some(text)
+fn looks_like_html(s: str) -> bool {
+    let _version = SERVER_VERSION
+    let head = blood_search.util.ascii_lower(blood_search.util.truncate_utf8(s.clone(), 256u64))
+    let t = head.trim().clone()
+    t.starts_with("<!doctype html") || t.starts_with("<html") || t.starts_with("<head")
+        || t.starts_with("<body") || t.starts_with("<meta") || t.starts_with("<div")
 }
 
-fn pdftotext_run(path: str) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.Command {
-        program: "pdftotext",
-        args: ["-q", path.clone(), "-"],
-        cwd: "",
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Null,
-        timeout_ns: HTTP_TIMEOUT_NS,
-    }
-    let .Ok(o) = try std.sys.Process.run_status(cmd) else { return .None }
-    if o.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
-    .Some(o.stdout)
+fn pdf_to_text(path: str) -> Result<str, str> needs { std.sys.Process } {
+    let text = pdftotext_run(path)?
+    if text.trim().is_empty() { return .Err("could not extract text from PDF (empty output)") }
+    .Ok(text)
 }
 
-/// `curl` into a file so PDFs stay binary, reporting content type and the final URL.
-fn curl_to_file(url: str, path: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
-    let meta = curl_capture([
-        "-fsSL",
-        "--compressed",
-        "--connect-timeout", secs_text(FETCH_CONNECT_MS),
-        "--max-time", secs_text(FETCH_MAX_MS),
-        "-H", "User-Agent: ${user_agent()}",
-        "-o", path.clone(),
-        "-w", "%{content_type}|%{url_effective}",
-        url.clone(),
-    ], guard_ns(FETCH_MAX_MS)) ?? ""
-    if meta.trim().is_empty() { return .None }
-    .Some(meta.trim().clone())
-}
-
-fn direct_fetch(url: str) -> Option<Fetched> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
-    let Some(dir) = scratch_dir() else { return .None }
-    let body = "${dir}/body"
-    let meta = match curl_to_file(url.clone(), body.clone()) {
-        .Some(m) => m,
-        .None => {
-            let _ = try std.sys.Fs.remove_tree(dir.clone())
-            return .None
+fn pdftotext_run(path: str) -> Result<str, str> needs { std.sys.Process } {
+    let out = match run_command("pdftotext", ["-q", "--", path.clone(), "-"], HTTP_TIMEOUT_NS, false) {
+        .Ok(o) => o,
+        .Err(e) => {
+            if e == "missing:pdftotext" {
+                return .Err("pdftotext not found in PATH; cannot extract PDF text")
+            }
+            return .Err("pdftotext failed")
         },
     }
-    let (ctype, final_url) = split_meta(meta)
-    let text = if ctype.contains("pdf") {
-        match pdf_to_text(body.clone()) {
-            .Some(t) => t,
-            .None => read_text_bytes(body.clone()),
-        }
+    if !(out.status == (std.sys.Exit.Code { code: 0u8 })) {
+        return .Err("pdftotext failed to extract PDF text")
+    }
+    if out.stdout.trim().is_empty() { return .Err("pdftotext produced no text") }
+    .Ok(out.stdout)
+}
+
+/// `curl` into a file so PDFs stay binary, reporting HTTP status, content type and final URL.
+/// The connection is pinned to a resolved public address with `--resolve`; redirects are handled
+/// by the caller so every hop is re-validated.
+fn curl_to_file(url: str, path: str, header_path: str, host: str, port: u64, ip: str) -> Result<str, str>
+    needs { std.sys.Process, std.sys.Env } {
+    let resolve_arg = if ip.contains(":") {
+        "${host}:${port}:[${ip}]"
     } else {
-        read_text_bytes(body.clone())
+        "${host}:${port}:${ip}"
+    }
+    let out = match run_command("curl", [
+        "-sS",
+        "--compressed",
+        "--proto", "=http,https",
+        "--connect-timeout", secs_text(FETCH_CONNECT_MS),
+        "--max-time", secs_text(FETCH_MAX_MS),
+        "--max-filesize", "10485760",
+        "-H", "User-Agent: ${user_agent()}",
+        "--resolve", resolve_arg,
+        "-D", header_path.clone(),
+        "-o", path.clone(),
+        "-w", "%{http_code}|%{content_type}|%{url_effective}",
+        "--",
+        url.clone(),
+    ], guard_ns(FETCH_MAX_MS), true) {
+        .Ok(o) => o,
+        .Err(e) => {
+            if e == "missing:curl" { return .Err("curl not found in PATH") }
+            return .Err("curl failed fetching ${url}")
+        },
+    }
+    if !(out.status == (std.sys.Exit.Code { code: 0u8 })) {
+        let detail = clip(out.stderr.trim().clone(), 120u64)
+        if detail.is_empty() { return .Err("curl failed fetching ${url}") }
+        return .Err("curl failed fetching ${url}: ${detail}")
+    }
+    if out.stdout.trim().is_empty() { return .Err("curl failed fetching ${url}") }
+    .Ok(out.stdout.trim().clone())
+}
+
+struct FetchHop {
+    status: u64,
+    ctype: str,
+    location: str,
+    effective: str,
+    text: str,
+}
+
+fn fetch_one_hop(url: str, host: str, port: u64, ip: str) -> Result<FetchHop, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let Some(dir) = scratch_dir() else { return .Err("could not create a temporary directory") }
+    let body = "${dir}/body"
+    let headers = "${dir}/headers"
+    let meta = match curl_to_file(url.clone(), body.clone(), headers.clone(), host, port, ip) {
+        .Ok(m) => m,
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove_tree(dir.clone())
+            return .Err(e)
+        },
+    }
+    let (code_s, ctype, effective) = split_fetch_meta(meta)
+    let status = std.num.parse_u64(code_s.trim().clone()) ?? 0u64
+    let location = parse_location(read_text_bytes(headers))
+    let text = "".clone()
+    if status >= 200u64 && status < 300u64 {
+        let low_ct = blood_search.util.ascii_lower(ctype.clone())
+        if low_ct.contains("pdf") {
+            match pdf_to_text(body.clone()) {
+                .Ok(t) => text = t,
+                .Err(e) => {
+                    let _ = try std.sys.Fs.remove_tree(dir.clone())
+                    return .Err(e)
+                },
+            }
+        } else {
+            let raw = read_text_bytes(body.clone())
+            if low_ct.contains("html") || looks_like_html(raw.clone()) {
+                text = html_to_text(raw)
+            } else {
+                text = raw
+            }
+        }
     }
     let _ = try std.sys.Fs.remove_tree(dir.clone())
-    if text.trim().is_empty() { return .None }
-    let resolved = if final_url.trim().is_empty() { url.clone() } else { final_url.trim().clone() }
-    .Some(Fetched { text, final_url: resolved })
+    .Ok(FetchHop { status, ctype, location, effective, text })
+}
+
+fn direct_fetch(url: str) -> Result<Fetched, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let current = url.trim().clone()
+    let redirects: u64 = 0u64
+    while true {
+        if url_problem(current.clone()) is .Some(why) { return .Err(why) }
+        let Some((host, port)) = host_port_of(current.clone()) else {
+            return .Err("the URL has an invalid host or port")
+        }
+        let dns_host = normalize_host_for_dns(host.clone())
+        let ip = match resolve_public_ip(dns_host) {
+            .Ok(v) => v,
+            .Err(why) => return .Err(why),
+        }
+        let hop = match fetch_one_hop(current.clone(), host, port, ip) {
+            .Ok(h) => h,
+            .Err(why) => return .Err(why),
+        }
+        if hop.status == 301u64 || hop.status == 302u64 || hop.status == 303u64
+            || hop.status == 307u64 || hop.status == 308u64 {
+            let loc = hop.location.trim().clone()
+            if loc.is_empty() {
+                return .Err("HTTP ${hop.status} redirect without Location fetching ${current}")
+            }
+            if redirects >= 3u64 { return .Err("too many redirects fetching ${url}") }
+            redirects = redirects + 1u64
+            current = resolve_url(current.clone(), loc)
+            continue
+        }
+        if hop.status < 200u64 || hop.status >= 300u64 {
+            return .Err("HTTP ${hop.status} fetching ${current}")
+        }
+        if hop.text.trim().is_empty() { return .Err("empty response fetching ${current}") }
+        let resolved = if hop.effective.trim().is_empty() {
+            current.clone()
+        } else {
+            hop.effective.trim().clone()
+        }
+        return .Ok(Fetched { text: hop.text, final_url: resolved })
+    }
+    .Err("too many redirects fetching ${url}")
 }

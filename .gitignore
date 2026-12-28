@@ -2,3 +2,6 @@
 /blood_search
 /blood-search
 *.bak
+
+__pycache__/
+*.pyc

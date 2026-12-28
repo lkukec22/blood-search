@@ -10,8 +10,12 @@ pub const WIRE_DEFAULT_LIMIT: u64 = 20u64
 pub const WIRE_MAX_LIMIT: u64 = 40u64
 pub const WIRE_CONTENT_MAX: u64 = 140u64
 pub const WIRE_CONTENT_COMPACT: u64 = 80u64
-/// Default cap on results from one host, so 20 results span many sites, not 15 GitHub links.
-pub const HOST_CAP: u64 = 2u64
+const WIRE_TITLE_MAX: u64 = 200u64
+/// Hard cap on results from one host, so 20 results span many sites, not a wall of GitHub links.
+pub const HOST_CAP: u64 = 3u64
+/// Shared cap for the arXiv/DOI paper family, so one paper host cannot take over the page.
+const FAMILY_CAP: u64 = 4u64
+const FAMILY_MIN_TOTAL: u64 = 6u64
 const CONVERGE_BOOST: u64 = 6u64
 const PER_ENGINE_MIN: u64 = 4u64
 const PER_ENGINE_MAX: u64 = 12u64
@@ -20,11 +24,24 @@ const RANK_SPAN: u64 = 8u64
 const RELEVANCE_TITLE: u64 = 18u64
 const RELEVANCE_URL: u64 = 10u64
 const RELEVANCE_CONTENT: u64 = 5u64
+/// Exact phrase matches in the title or snippet are strong evidence of the topic.
+const PHRASE_TITLE: u64 = 40u64
+const PHRASE_CONTENT: u64 = 20u64
+/// Flags, scoped identifiers and snake_case names carry extra weight over plain words.
+const SYMBOL_BONUS: u64 = 8u64
 /// A row sharing no token with the query is noise: demoted far enough that an engine's own rank-1
 /// filler can never outrank an on-topic page from a weaker engine.
 const IRRELEVANT_PENALTY: u64 = 40u64
+/// A multi-term hit matching fewer than 40% of the query terms is penalised as a coincidence.
+const COVERAGE_MIN_PCT: u64 = 40u64
 /// Query tokens shorter than this ("a", "is", "of") carry no topic and are dropped.
 const TOKEN_MIN_LEN: u64 = 2u64
+/// Crossref stalled at its old 3.5 s budget; a tight cap keeps it from dominating `science`.
+const CROSSREF_BUDGET_MS: u64 = 1400u64
+/// Every `science` upstream is capped at 2 s so the tail latency stays near 2.1 s, not 3.5 s.
+const SCIENCE_BUDGET_MS: u64 = 2000u64
+/// Marginalia is often rate-limited; keep it well under the fast-query tail budget.
+const MARGINALIA_BUDGET_MS: u64 = 1500u64
 
 /// One unified result: a canonical URL, every engine that returned it, and its ranking weight.
 pub struct Merged {
@@ -46,13 +63,18 @@ pub fn clamp_wire_limit(n: u64) -> u64 {
     std.num.min(n, WIRE_MAX_LIMIT)
 }
 
-/// One of `science`, `it`, `blogs` or `general`; anything else is the default fan-out.
+/// One of `science`, `it`, `blogs` or `general`; a comma-separated list picks the first
+/// recognized category, and anything else is the default fan-out.
 pub fn normalize_category(raw: str) -> str {
-    let c = blood_search.util.ascii_lower(raw.trim().clone())
-    if c == "science" { return "science" }
-    if c == "it" { return "it" }
-    if c == "blogs" { return "blogs" }
-    if c == "facts" { return "facts" }
+    let low = blood_search.util.ascii_lower(raw.trim().clone())
+    let parts = low.split(",")
+    for i in 0..parts.len() {
+        let c = parts[i].trim().clone()
+        if c == "science" { return "science" }
+        if c == "it" { return "it" }
+        if c == "blogs" { return "blogs" }
+        if c == "facts" { return "facts" }
+    }
     "general"
 }
 
@@ -79,16 +101,55 @@ fn hackernews_url(q: str, n: u64) -> str {
     "https://hn.algolia.com/api/v1/search?query=${q}&tags=story&hitsPerPage=${n}"
 }
 
-fn arxiv_url(q: str, n: u64) -> str {
-    "https://export.arxiv.org/api/query?search_query=all:${q}&start=0&max_results=${n}"
+/// Generic query words that narrow an arXiv `AND` query too far without adding topic signal.
+fn arxiv_generic_word(tok: str) -> bool {
+    if tok == "paper" || tok == "papers" || tok == "tutorial" || tok == "tutorials" { return true }
+    tok == "guide" || tok == "example" || tok == "examples"
+}
+
+/// arXiv's query syntax needs every significant term joined with `+AND+all:`; a single `all:`
+/// OR-matches every word and returns random papers instead of the exact one. Generic words like
+/// `paper` are dropped so the canonical work still matches the remaining distinctive terms.
+pub fn arxiv_url(q: str, n: u64) -> str {
+    let tokens = query_tokens(q.clone())
+    let terms: Vec<str> = Vec.new()
+    for i in 0..tokens.len() {
+        let tok = tokens[i].clone()
+        if arxiv_generic_word(tok.clone()) { continue }
+        if terms.len() >= 5u64 { break }
+        terms.push("all:${tok}")
+    }
+    let query = if terms.is_empty() { "all:${q}" } else { std.text.join(terms, "+AND+") }
+    "https://export.arxiv.org/api/query?search_query=${query}&start=0&max_results=${n}"
 }
 
 fn wikipedia_url(q: str, n: u64) -> str {
     "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=${n}&srsearch=${q}"
 }
 
-fn openalex_url(q: str, n: u64) -> str {
-    "https://api.openalex.org/works?search=${q}&per-page=${n}"
+/// `select` trims OpenAlex's 178 KB work payload to ~6.5 KB while keeping every field parsed.
+pub fn openalex_url(q: str, n: u64) -> str {
+    "https://api.openalex.org/works?search=${q}&per-page=${n}&select=id,doi,title,publication_year,cited_by_count,primary_location,authorships"
+}
+
+/// DuckDuckGo Instant Answer API: abstract plus related topics, no HTML and no disambiguation.
+pub fn ddg_instant_url(q: str) -> str {
+    "https://api.duckduckgo.com/?q=${q}&format=json&no_html=1&skip_disambig=1"
+}
+
+/// Wiby: the small, independent-web JSON search index.
+pub fn wiby_url(q: str) -> str {
+    "https://wiby.me/json/?q=${q}"
+}
+
+/// StackExchange's Unix & Linux site: fast answers for curl, Linux, bubblewrap and CLI queries.
+pub fn unix_se_url(q: str, n: u64) -> str {
+    "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&pagesize=${n}&site=unix&q=${q}"
+}
+
+/// ArchWiki MediaWiki search API: Linux and Arch reference pages.
+pub fn archwiki_url(q: str, n: u64) -> str {
+    "https://wiki.archlinux.org/api.php?action=query&list=search&srsearch=${q}&format=json&srlimit=${n}"
 }
 
 fn marginalia_url(q: str, n: u64) -> str {
@@ -139,14 +200,6 @@ fn up(engine: str, url: str, accept: str, budget_ms: u64) -> blood_search.fetch.
     }
 }
 
-fn json_up(engine: str, url: str) -> blood_search.fetch.Upstream {
-    up(engine, url, "application/json", blood_search.fetch.SEARCH_MAX_MS)
-}
-
-fn atom_up(engine: str, url: str) -> blood_search.fetch.Upstream {
-    up(engine, url, "application/atom+xml", blood_search.fetch.SEARCH_MAX_MS)
-}
-
 /// One fast engine: 2.5 s end to end, the budget every `general`/`it` source is held to.
 fn fast_up(engine: str, url: str, accept: str) -> blood_search.fetch.Upstream {
     up(engine, url, accept.clone(), blood_search.fetch.FAST_SEARCH_MAX_MS)
@@ -157,16 +210,19 @@ fn fast_json_up(engine: str, url: str) -> blood_search.fetch.Upstream {
 }
 
 /// arXiv + OpenAlex + Crossref + EuropePMC: papers, preprints, journals and clinical trials.
+/// Every upstream is capped at <= 2 s (Crossref 1.4 s) so the science tail stays near 2.1 s.
 pub fn science_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+    let sci_budget = std.num.min(blood_search.fetch.SEARCH_MAX_MS, SCIENCE_BUDGET_MS)
     [
-        json_up("openalex", openalex_url(q.clone(), n)),
-        atom_up("arxiv", arxiv_url(q.clone(), n)),
-        json_up("crossref", crossref_url(q.clone(), n)),
-        json_up("europepmc", europepmc_url(q, n)),
+        up("openalex", openalex_url(q.clone(), n), "application/json", sci_budget),
+        up("arxiv", arxiv_url(q.clone(), n), "application/atom+xml", sci_budget),
+        up("crossref", crossref_url(q.clone(), n), "application/json", CROSSREF_BUDGET_MS),
+        up("europepmc", europepmc_url(q, n), "application/json", sci_budget),
     ]
 }
 
-/// GitHub repositories, GitHub issues/PRs, StackOverflow, MDN, crates.io and npm.
+/// GitHub repositories, GitHub issues/PRs, StackOverflow, MDN, crates.io, npm, Unix & Linux SE
+/// and ArchWiki.
 pub fn it_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
     [
         fast_up("github-repos", github_repos_url(q.clone(), n), "application/vnd.github+json"),
@@ -174,7 +230,9 @@ pub fn it_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         fast_json_up("stackoverflow", stackoverflow_url(q.clone(), n)),
         fast_json_up("mdn", mdn_url(q.clone(), n)),
         fast_json_up("crates", crates_url(q.clone(), n)),
-        fast_json_up("npm", npm_url(q, n)),
+        fast_json_up("npm", npm_url(q.clone(), n)),
+        fast_json_up("unix-se", unix_se_url(q.clone(), n)),
+        fast_json_up("archwiki", archwiki_url(q, n)),
     ]
 }
 
@@ -186,32 +244,36 @@ pub fn facts_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
     ]
 }
 
-/// Hacker News + Marginalia: the blog/discussion fan-out.
-pub fn blog_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+/// Hacker News + Lobsters + Marginalia: the blog/discussion fan-out. Lobsters is fast and rich, so
+/// blogs still answers well even when Marginalia times out at its 1.5 s cap.
+pub fn blogs_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+    let marg_budget = std.num.min(blood_search.fetch.MARGINALIA_MAX_MS, MARGINALIA_BUDGET_MS)
     [
         fast_json_up("hn", hackernews_url(q.clone(), n)),
-        up("marginalia", marginalia_url(q, n), "application/json", blood_search.fetch.MARGINALIA_MAX_MS),
+        fast_up("lobsters", lobsters_url(q.clone()), "text/html"),
+        up("marginalia", marginalia_url(q, n), "application/json", marg_budget),
     ]
 }
 
-/// Six fast engines in one parallel wave. Hacker News and Lobsters contribute *external* open-web
-/// articles (blogs, docs, papers, repos), the rest reference pages, repos and Q&A; no single host
-/// can then dominate the page.
+/// Eight fast engines in one parallel wave. Hacker News and Lobsters contribute *external*
+/// open-web articles (blogs, docs, repos), the rest reference pages, repos, Q&A and the small
+/// independent web; no single host can then dominate the page.
 ///
-/// Crossref is deliberately absent: it stalls past its budget on this host, and one slow engine
-/// would hold the whole fan-out at the 2.5 s ceiling. It stays in `science`, where its journals
-/// are the point and the 3.5 s ceiling applies. MDN is absent for the same reason in a different
-/// direction: it only knows web-platform pages, so on `sqlite fts5 bm25` or `bitemporal knowledge
-/// graph` it answers with whatever vaguely matches (`Django/Deployment`) and pollutes the page. It
-/// stays in `it`, where JavaScript/CSS/HTTP queries are exactly what it is for.
+/// arXiv is deliberately absent from `general` (it stays in `science`, where exact paper search
+/// belongs). Crossref is absent: it stalls past its budget, and one slow engine would hold the
+/// whole fan-out at the 2.5 s ceiling. MDN is absent because it only knows web-platform pages, so
+/// on `sqlite fts5 bm25` or `bitemporal knowledge graph` it answers with whatever vaguely matches
+/// (`Django/Deployment`) and pollutes the page; it stays in `it`.
 pub fn general_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
     [
         fast_json_up("hn", hackernews_url(q.clone(), n)),
         fast_up("lobsters", lobsters_url(q.clone()), "text/html"),
         fast_up("github-repos", github_repos_url(q.clone(), n), "application/vnd.github+json"),
+        fast_up("github-issues", github_issues_url(q.clone(), n), "application/vnd.github+json"),
         fast_json_up("stackoverflow", stackoverflow_url(q.clone(), n)),
-        fast_up("arxiv", arxiv_url(q.clone(), n), "application/atom+xml"),
-        fast_json_up("wikipedia", wikipedia_url(q, n)),
+        fast_json_up("wikipedia", wikipedia_url(q.clone(), n)),
+        fast_json_up("ddg-instant", ddg_instant_url(q.clone())),
+        fast_json_up("wiby", wiby_url(q)),
     ]
 }
 
@@ -220,7 +282,7 @@ pub fn upstreams_for(category: str, q: str, n: u64) -> Vec<blood_search.fetch.Up
     let cat = normalize_category(category)
     if cat == "science" { return science_upstreams(q, n) }
     if cat == "it" { return it_upstreams(q, n) }
-    if cat == "blogs" { return blog_upstreams(q, n) }
+    if cat == "blogs" { return blogs_upstreams(q, n) }
     if cat == "facts" { return facts_upstreams(q, n) }
     general_upstreams(q, n)
 }
@@ -236,9 +298,21 @@ pub fn timeout_s_for(category: str) -> u64 {
 
 // ---------------------------------------------------------------- HTML-free text
 
-/// Strip tags, collapse whitespace, then cut to `cap` bytes on a character boundary.
+/// Drop ASCII control bytes so no title or snippet carries invisible junk onto the wire.
+fn strip_control(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 32u8 && b != 127u8 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Strip tags and control bytes, collapse whitespace, then cut to `cap` bytes on a character
+/// boundary.
 pub fn wire_text(raw: str, cap: u64) -> str {
-    let flat = blood_search.fetch.collapse_ws(blood_search.fetch.strip_tags(raw))
+    let flat = strip_control(blood_search.fetch.collapse_ws(blood_search.fetch.strip_tags(raw)))
     if flat.len() <= cap { return flat }
     blood_search.util.truncate_utf8(flat, cap)
 }
@@ -556,16 +630,228 @@ pub fn parse_wikidata(json: str, max: u64, mut out: Vec<blood_search.fetch.Searc
     }
 }
 
+/// OpenAlex works with the trimmed `select` payload: prefers `display_name`, falls back to `title`.
+pub fn parse_openalex(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let first: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_openalex(json.clone(), max, mut first)
+    if !first.is_empty() {
+        for i in 0..first.len() { out.push(first[i].clone()) }
+        return
+    }
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(results) = v.get_view("results") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < results.len() && out.len() < stop_at {
+        let Some(w) = results.at_view(i) else { break }
+        i = i + 1u64
+        let display = blood_search.util.json_str_at(w, "display_name")
+        let title = if display.trim().is_empty() {
+            blood_search.util.json_str_at(w, "title")
+        } else {
+            display
+        }
+        if title.trim().is_empty() { continue }
+        let year = blood_search.fetch.u64_field(w, "publication_year")
+        let cites = blood_search.fetch.u64_field(w, "cited_by_count")
+        let authors = openalex_authors(w)
+        let (venue, landing, pdf) = openalex_location(w)
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        blood_search.fetch.add_url(mut urls, mut seen, blood_search.util.json_str_at(w, "doi"))
+        blood_search.fetch.add_url(mut urls, mut seen, landing.clone())
+        blood_search.fetch.add_url(mut urls, mut seen, pdf.clone())
+        blood_search.fetch.add_url(mut urls, mut seen, blood_search.util.json_str_at(w, "id"))
+        let cite_meta = if cites > 0u64 { "${cites} citations" } else { "".clone() }
+        let snippet = if !venue.is_empty() { venue.clone() } else { blood_search.util.json_str_at(w, "type") }
+        out.push(blood_search.fetch.SearchHit {
+            source: "openalex",
+            title: blood_search.fetch.collapse_ws(title),
+            meta: blood_search.fetch.meta_line(["${year}", cite_meta, authors]),
+            snippet: blood_search.fetch.clip(snippet, blood_search.fetch.SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+fn openalex_authors(w: std.json.Value) -> str {
+    let names: Vec<str> = Vec.new()
+    let .Some(ships) = w.get_view("authorships") else { return "".clone() }
+    let i: u64 = 0u64
+    while i < ships.len() && names.len() < 3u64 {
+        let Some(ship) = ships.at_view(i) else { break }
+        i = i + 1u64
+        let .Some(author) = ship.get_view("author") else { continue }
+        let n = blood_search.util.json_str_at(author, "display_name")
+        if !n.trim().is_empty() { names.push(n) }
+    }
+    blood_search.fetch.join_authors(names, 3u64)
+}
+
+fn openalex_location(w: std.json.Value) -> (str, str, str) {
+    let .Some(loc) = w.get_view("primary_location") else { return ("".clone(), "".clone(), "".clone()) }
+    let venue = match loc.get_view("source") {
+        .Some(src) => blood_search.util.json_str_at(src, "display_name"),
+        .None => "".clone(),
+    }
+    (venue, blood_search.util.json_str_at(loc, "landing_page_url"), blood_search.util.json_str_at(loc, "pdf_url"))
+}
+
+/// DuckDuckGo Instant Answer: AbstractURL/AbstractText plus every RelatedTopics entry (including
+/// nested `Topics` groups).
+pub fn parse_ddg_instant(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let stop_at = out.len() + max
+    let abstract_url = blood_search.util.json_str_at(v, "AbstractURL")
+    let abstract_text = blood_search.util.json_str_at(v, "AbstractText")
+    if out.len() < stop_at && !abstract_url.trim().is_empty() {
+        let heading = blood_search.util.json_str_at(v, "Heading")
+        let title = if heading.trim().is_empty() {
+            blood_search.fetch.collapse_ws(abstract_text.clone())
+        } else {
+            blood_search.fetch.collapse_ws(heading)
+        }
+        let label = if title.is_empty() { abstract_url.trim().clone() } else { title }
+        let urls: Vec<str> = [abstract_url.trim().clone()]
+        out.push(blood_search.fetch.SearchHit {
+            source: "ddg-instant",
+            title: label,
+            meta: blood_search.fetch.meta_line([blood_search.util.json_str_at(v, "AbstractSource")]),
+            snippet: blood_search.fetch.clip(blood_search.fetch.strip_tags(abstract_text), blood_search.fetch.SNIPPET_MAX),
+            urls,
+        })
+    }
+    let .Some(related) = v.get_view("RelatedTopics") else { return }
+    let i: u64 = 0u64
+    while i < related.len() && out.len() < stop_at {
+        let Some(item) = related.at_view(i) else { break }
+        i = i + 1u64
+        ddg_related(item, stop_at, mut out)
+    }
+}
+
+fn ddg_related(item: std.json.Value, stop_at: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    if out.len() >= stop_at { return }
+    match item.get_view("Topics") {
+        .Some(topics) => {
+            let j: u64 = 0u64
+            while j < topics.len() && out.len() < stop_at {
+                let Some(inner) = topics.at_view(j) else { break }
+                j = j + 1u64
+                ddg_related(inner, stop_at, mut out)
+            }
+            return
+        },
+        .None => (),
+    }
+    let url = blood_search.util.json_str_at(item, "FirstURL")
+    if url.trim().is_empty() { return }
+    let text = blood_search.fetch.collapse_ws(blood_search.fetch.strip_tags(blood_search.util.json_str_at(item, "Text")))
+    let title = if text.is_empty() { url.trim().clone() } else { text }
+    let urls: Vec<str> = [url.trim().clone()]
+    out.push(blood_search.fetch.SearchHit {
+        source: "ddg-instant",
+        title,
+        meta: "".clone(),
+        snippet: "".clone(),
+        urls,
+    })
+}
+
+/// Wiby JSON array of `{URL, Title, Snippet}` rows.
+pub fn parse_wiby(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < v.len() && out.len() < stop_at {
+        let Some(item) = v.at_view(i) else { break }
+        i = i + 1u64
+        let url = blood_search.util.json_str_at(item, "URL")
+        if url.trim().is_empty() { continue }
+        let raw_title = blood_search.util.json_str_at(item, "Title")
+        let title = if raw_title.trim().is_empty() {
+            url.trim().clone()
+        } else {
+            blood_search.fetch.collapse_ws(raw_title)
+        }
+        let urls: Vec<str> = [url.trim().clone()]
+        out.push(blood_search.fetch.SearchHit {
+            source: "wiby",
+            title,
+            meta: "wiby".clone(),
+            snippet: blood_search.fetch.clip(blood_search.fetch.strip_tags(blood_search.util.json_str_at(item, "Snippet")), blood_search.fetch.SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+/// StackExchange's Unix & Linux site reuses the StackOverflow envelope, tagged `unix-se`.
+pub fn parse_unix_se(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let tmp: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_stackoverflow(json, max, mut tmp)
+    for i in 0..tmp.len() {
+        let h = tmp[i].clone()
+        out.push(blood_search.fetch.SearchHit {
+            source: "unix-se",
+            title: h.title.clone(),
+            meta: h.meta.clone(),
+            snippet: h.snippet.clone(),
+            urls: h.urls.clone(),
+        })
+    }
+}
+
+/// ArchWiki MediaWiki search: title, stripped snippet and the wiki article URL.
+pub fn parse_archwiki(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let tmp: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_wikipedia(json, max, mut tmp)
+    for i in 0..tmp.len() {
+        let h = tmp[i].clone()
+        let slug = h.title.replace(" ", "_")
+        out.push(blood_search.fetch.SearchHit {
+            source: "archwiki",
+            title: h.title.clone(),
+            meta: h.meta.clone(),
+            snippet: h.snippet.clone(),
+            urls: ["https://wiki.archlinux.org/title/${slug}"],
+        })
+    }
+}
+
+/// Dependency-bot PR noise (`chore(deps`, `bump `, Dependabot, Renovate) never belongs in code results.
+pub fn is_dep_noise(title: str) -> bool {
+    let low = blood_search.util.ascii_lower(title)
+    if low.contains("chore(deps") || low.contains("bump ") { return true }
+    low.contains("dependabot") || low.contains("renovate")
+}
+
+/// GitHub issues/PRs with dependency-bot noise filtered out.
+pub fn parse_github_issues(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let tmp: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_github_issues(json, max + 4u64, mut tmp)
+    let stop_at = out.len() + max
+    for i in 0..tmp.len() {
+        if out.len() >= stop_at { break }
+        let h = tmp[i].clone()
+        if is_dep_noise(h.title.clone()) { continue }
+        out.push(h)
+    }
+}
+
 /// One engine name to its parser; an unknown name (a future upstream) is skipped, not a failure.
 fn parse_body(engine: str, body: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
-    if engine == "openalex" { blood_search.fetch.parse_openalex(body, max, mut out) }
+    if engine == "openalex" { parse_openalex(body, max, mut out) }
     else if engine == "arxiv" { blood_search.fetch.parse_arxiv(body, max, mut out) }
     else if engine == "crossref" { parse_crossref(body, max, mut out) }
     else if engine == "europepmc" { parse_europepmc(body, max, mut out) }
     else if engine == "github" { blood_search.fetch.parse_github_repos(body, max, mut out) }
     else if engine == "github-repos" { blood_search.fetch.parse_github_repos(body, max, mut out) }
-    else if engine == "github-issues" { blood_search.fetch.parse_github_issues(body, max, mut out) }
+    else if engine == "github-issues" { parse_github_issues(body, max, mut out) }
     else if engine == "stackoverflow" { blood_search.fetch.parse_stackoverflow(body, max, mut out) }
+    else if engine == "unix-se" { parse_unix_se(body, max, mut out) }
+    else if engine == "archwiki" { parse_archwiki(body, max, mut out) }
+    else if engine == "ddg-instant" { parse_ddg_instant(body, max, mut out) }
+    else if engine == "wiby" { parse_wiby(body, max, mut out) }
     else if engine == "hn" { blood_search.fetch.parse_hn(body, max, mut out) }
     else if engine == "lobsters" { blood_search.fetch.parse_lobsters(body, max, mut out) }
     else if engine == "wikipedia" { blood_search.fetch.parse_wikipedia(body, max, mut out) }
@@ -576,22 +862,34 @@ fn parse_body(engine: str, body: str, max: u64, mut out: Vec<blood_search.fetch.
     else if engine == "wikidata" { parse_wikidata(body, max, mut out) }
 }
 
-/// Every source of one category, asked at once; a dead upstream is simply absent.
-pub fn collect_for(category: str, query: str, limit: u64, ua: str) -> Vec<blood_search.fetch.SearchHit>
+/// Parse a fan-out's bodies in request order. Only a missing/errored body (`.None`) marks an engine
+/// unresponsive; a healthy HTTP 200 that legitimately returned zero hits is not a failure.
+pub fn collect_tracked_bodies(
+    ups: Vec<blood_search.fetch.Upstream>,
+    bodies: Vec<Option<str>>,
+    n: u64,
+) -> (Vec<blood_search.fetch.SearchHit>, Vec<str>) {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    let unresponsive: Vec<str> = Vec.new()
+    for i in 0..ups.len() {
+        let engine = ups[i].engine.clone()
+        match bodies.get(i) ?? .None {
+            .Some(body) => parse_body(engine, body, n, mut hits),
+            .None => unresponsive.push(engine),
+        }
+    }
+    (hits, unresponsive)
+}
+
+/// Every source of one category asked at once, plus the engines that were unreachable.
+fn collect_tracked(category: str, query: str, limit: u64, ua: str)
+    -> (Vec<blood_search.fetch.SearchHit>, Vec<str>)
     needs { std.sys.Process, std.tasks.Tasks } {
     let n = per_engine(limit)
     let q = blood_search.fetch.url_encode(query.trim().clone())
     let ups = upstreams_for(category, q, n)
     let bodies = blood_search.fetch.fan_out(ups.clone(), ua)
-    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
-    for i in 0..ups.len() {
-        let engine = ups[i].engine.clone()
-        match bodies.get(i) ?? .None {
-            .Some(body) => parse_body(engine, body, n, mut hits),
-            .None => (),
-        }
-    }
-    hits
+    collect_tracked_bodies(ups, bodies, n)
 }
 
 // ---------------------------------------------------------------- ranking
@@ -603,16 +901,19 @@ pub fn engine_weight(engine: str) -> u64 {
     if engine == "arxiv" { return 28u64 }
     if engine == "crossref" { return 27u64 }
     if engine == "europepmc" { return 26u64 }
-    if engine == "stackoverflow" { return 25u64 }
+    if engine == "stackoverflow" || engine == "unix-se" { return 25u64 }
     if engine == "mdn" { return 24u64 }
     if engine == "crates" { return 23u64 }
+    if engine == "archwiki" { return 23u64 }
     if engine == "npm" { return 22u64 }
-    if engine == "github" { return 21u64 }
+    if engine == "github" || engine == "github-repos" { return 21u64 }
     if engine == "wikidata" { return 20u64 }
     if engine == "hn" || engine == "hackernews" { return 19u64 }
     if engine == "lobsters" { return 18u64 }
     if engine == "github-issues" { return 17u64 }
+    if engine == "ddg-instant" { return 16u64 }
     if engine == "marginalia" { return 15u64 }
+    if engine == "wiby" { return 14u64 }
     10u64
 }
 
@@ -628,10 +929,18 @@ fn word_byte(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
+/// Word boundary for matching: letters, digits and underscore belong to a token, so `io_uring`
+/// is one identifier and `net` never matches inside `internet`.
+fn bound_byte(b: u8) -> bool {
+    word_byte(b) || b == 95u8
+}
+
 fn stop_word(tok: str) -> bool {
     if tok == "a" || tok == "an" || tok == "the" || tok == "of" || tok == "in" { return true }
     if tok == "to" || tok == "for" || tok == "and" || tok == "or" || tok == "is" { return true }
-    tok == "on" || tok == "with"
+    if tok == "on" || tok == "with" || tok == "how" || tok == "what" || tok == "why" { return true }
+    if tok == "best" || tok == "vs" || tok == "all" || tok == "are" || tok == "from" { return true }
+    tok == "by" || tok == "at"
 }
 
 fn push_token(mut out: Vec<str>, move tok: str) {
@@ -641,47 +950,166 @@ fn push_token(mut out: Vec<str>, move tok: str) {
     out.push(tok)
 }
 
+fn push_symbol(mut out: Vec<str>, move tok: str) {
+    if tok.len() < TOKEN_MIN_LEN { return }
+    if out.contains(tok.clone()) { return }
+    out.push(tok)
+}
+
+fn has_upper(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 { return true }
+    }
+    false
+}
+
+fn has_lower(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 97u8 && b <= 122u8 { return true }
+    }
+    false
+}
+
+fn ident_byte(b: u8) -> bool {
+    word_byte(b) || b == 95u8 || b == 58u8
+}
+
 /// The distinct topical words of a query: lowercased, two characters or more, stop words dropped and
-/// no duplicates. Deterministic and cheap — no tokenizer worth its dependencies is needed here.
+/// no duplicates. Technical flags, scoped identifiers, snake_case names and camelCase identifiers
+/// stay intact as single high-weight tokens (`--proto`, `std::expected`, `io_uring`,
+/// `waitForResponse`).
 pub fn query_tokens(query: str) -> Vec<str> {
-    let low = blood_search.util.ascii_lower(query.trim().clone())
+    let raw = query.trim().clone()
     let out: Vec<str> = Vec.new()
-    let start: u64 = 0u64
-    let in_word = false
-    for i in 0..low.len() {
-        if word_byte(low.byte(i)) {
-            if !in_word { start = i; in_word = true }
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        // A CLI flag such as `--proto` or `--max-time`.
+        if b == 45u8 && i + 2u64 < n && raw.byte(i + 1u64) == 45u8 && word_byte(raw.byte(i + 2u64)) {
+            let start = i
+            i = i + 2u64
+            while i < n && (word_byte(raw.byte(i)) || raw.byte(i) == 45u8 || raw.byte(i) == 95u8) {
+                i = i + 1u64
+            }
+            push_symbol(mut out, blood_search.util.ascii_lower(raw[start..i].clone()))
             continue
         }
-        if in_word {
-            in_word = false
-            push_token(mut out, low[start..i].clone())
+        if ident_byte(b) {
+            let start = i
+            while i < n && ident_byte(raw.byte(i)) { i = i + 1u64 }
+            let run = raw[start..i].clone()
+            let low = blood_search.util.ascii_lower(run.clone())
+            let symbol = low.contains("::") || low.contains("_")
+                || (has_upper(run.clone()) && has_lower(run) && low.len() >= 3u64)
+            if symbol {
+                push_symbol(mut out, low)
+            } else {
+                push_token(mut out, low)
+            }
+            continue
         }
+        i = i + 1u64
     }
-    // A query ending in a word has no separator to flush it.
-    if in_word { push_token(mut out, low[start..low.len()].clone()) }
     out
 }
 
-/// How many of `tokens` appear anywhere in `hay` (lowercased substring test: "fts5" matches
-/// "sqlite-fts5-bm25", which is exactly the URL shape that should count as on-topic).
-fn tokens_in(tokens: Vec<str>, hay: str) -> u64 {
-    if hay.is_empty() { return 0u64 }
-    let low = blood_search.util.ascii_lower(hay)
+/// Whole-word/token matching against a lowercased haystack. `net` does not match `internet`,
+/// `curl` does not match `curls`, `order` does not match `border`; `fts5` still matches
+/// `sqlite-fts5-bm25` because punctuation is a boundary.
+fn token_matches_low(low_hay: str, tok: str) -> bool {
+    if tok.is_empty() || low_hay.is_empty() { return false }
+    let hay_len = low_hay.len()
+    let tok_len = tok.len()
+    if tok_len > hay_len { return false }
+    let last = hay_len - tok_len
+    let at: u64 = 0u64
+    while at <= last {
+        let found = match try low_hay[at..].find(tok.clone()) {
+            .Ok(off) => at + off,
+            .Err(_) => break,
+        }
+        let left_ok = found == 0u64 || !bound_byte(low_hay.byte(found - 1u64))
+        let end = found + tok_len
+        let right_ok = end >= hay_len || !bound_byte(low_hay.byte(end))
+        if left_ok && right_ok { return true }
+        at = found + tok_len
+    }
+    false
+}
+
+/// Public whole-word matcher used by the ranking and any caller needing the same rule.
+pub fn token_matches(hay: str, tok: str) -> bool {
+    token_matches_low(blood_search.util.ascii_lower(hay), blood_search.util.ascii_lower(tok))
+}
+
+fn is_symbol_token(tok: str) -> bool {
+    tok.starts_with("--") || tok.contains("::") || tok.contains("_")
+}
+
+fn token_weight(tok: str) -> u64 {
+    let base = if tok.len() < 2u64 { 2u64 } else { tok.len() }
+    if is_symbol_token(tok.clone()) { base + SYMBOL_BONUS } else { base }
+}
+
+/// How many query tokens match any field of a hit, using whole-word/token boundaries.
+pub fn matched_token_count(tokens: Vec<str>, title: str, url: str, content: str) -> u64 {
+    if tokens.is_empty() { return 0u64 }
     let n: u64 = 0u64
     for i in 0..tokens.len() {
-        if low.contains(tokens[i].clone()) { n = n + 1u64 }
+        let tok = tokens[i].clone()
+        if token_matches(title.clone(), tok.clone())
+            || token_matches(url.clone(), tok.clone())
+            || token_matches(content.clone(), tok) {
+            n = n + 1u64
+        }
     }
     n
 }
 
-/// Weighted query-token overlap of one hit: title matches count 18, URL 10, content 5. Zero means
-/// the hit shares no word at all with the query — the noise signal `base_score` demotes.
-pub fn relevance_boost(tokens: Vec<str>, title: str, url: str, content: str) -> u64 {
+fn relevance_score(tokens: Vec<str>, phrase: str, title: str, url: str, content: str) -> u64 {
     if tokens.is_empty() { return 0u64 }
-    let in_title = tokens_in(tokens.clone(), title) * RELEVANCE_TITLE
-    let in_url = tokens_in(tokens.clone(), url) * RELEVANCE_URL
-    in_title + in_url + tokens_in(tokens, content) * RELEVANCE_CONTENT
+    let t = blood_search.util.ascii_lower(title)
+    let u = blood_search.util.ascii_lower(url)
+    let c = blood_search.util.ascii_lower(content)
+    let total_w: u64 = 0u64
+    let matched_w: u64 = 0u64
+    let field_sum: u64 = 0u64
+    for i in 0..tokens.len() {
+        let tok = tokens[i].clone()
+        let w = token_weight(tok.clone())
+        total_w = total_w + w
+        let in_t = token_matches_low(t.clone(), tok.clone())
+        let in_u = token_matches_low(u.clone(), tok.clone())
+        let in_c = token_matches_low(c.clone(), tok.clone())
+        if in_t || in_u || in_c { matched_w = matched_w + w }
+        if in_t { field_sum = field_sum + RELEVANCE_TITLE * w }
+        if in_u { field_sum = field_sum + RELEVANCE_URL * w }
+        if in_c { field_sum = field_sum + RELEVANCE_CONTENT * w }
+    }
+    if matched_w == 0u64 { return 0u64 }
+    let boost = if total_w > 0u64 { field_sum * matched_w / total_w } else { field_sum }
+    let low_phrase = blood_search.util.ascii_lower(blood_search.fetch.collapse_ws(phrase))
+    if low_phrase.len() >= 3u64 && low_phrase.contains(" ") {
+        if t.contains(low_phrase.clone()) {
+            boost = boost + PHRASE_TITLE
+        } else if c.contains(low_phrase.clone()) {
+            boost = boost + PHRASE_CONTENT
+        }
+    }
+    boost
+}
+
+/// Weighted query-token overlap of one hit: title matches count 18, URL 10, content 5, scaled by
+/// the weighted coverage fraction of the query terms matched. Zero means the hit shares no word
+/// at all with the query — the noise signal `base_score` demotes.
+pub fn relevance_boost(tokens: Vec<str>, title: str, url: str, content: str) -> u64 {
+    let phrase = std.text.join(tokens.clone(), " ")
+    relevance_score(tokens, phrase, title, url, content)
 }
 
 /// The snippet a row shows, falling back to its metadata line when the source had none.
@@ -690,29 +1118,173 @@ fn content_of(move snippet: str, move meta: str) -> str {
 }
 
 /// Engine weight and rank bonus, plus the query-token boost — or, for a hit that shares not one
-/// word with the query, the noise penalty. An empty query (no topical tokens) leaves the static
-/// engine ranking untouched rather than flattening every row to zero.
+/// word with the query, the noise penalty. A multi-term hit matching under 40% of the query terms
+/// is penalised as a single-word coincidence. An empty query leaves the static engine ranking
+/// untouched rather than flattening every row to zero.
 fn base_score(tokens: Vec<str>, hit: blood_search.fetch.SearchHit, canon: str, pos: u64) -> u64 {
     let base = engine_weight(hit.source.clone()) + rank_bonus(pos)
     if tokens.is_empty() { return base }
     let content = content_of(hit.snippet.clone(), hit.meta.clone())
-    let boost = relevance_boost(tokens, hit.title.clone(), canon, content)
-    if boost > 0u64 { return base + boost }
-    if base >= IRRELEVANT_PENALTY { return base - IRRELEVANT_PENALTY }
-    0u64
+    let boost = relevance_boost(tokens.clone(), hit.title.clone(), canon.clone(), content.clone())
+    let matched = matched_token_count(tokens.clone(), hit.title.clone(), canon, content)
+    if matched == 0u64 {
+        if base >= IRRELEVANT_PENALTY { return base - IRRELEVANT_PENALTY }
+        return 0u64
+    }
+    let score = base + boost
+    if tokens.len() >= 2u64 && matched * 100u64 < tokens.len() * COVERAGE_MIN_PCT {
+        if score >= IRRELEVANT_PENALTY {
+            score = score - IRRELEVANT_PENALTY
+        } else {
+            score = 0u64
+        }
+    }
+    score
 }
 
-/// Merge every engine's rows into one row per canonical URL, boosting pages several engines agree
-/// on: convergence is the strongest relevance signal a free multi-engine search has. On top of that
-/// each row carries a deterministic query-token score, so an off-topic top hit from a strong engine
-/// cannot sit above an on-topic one.
+// ---------------------------------------------------------------- paper identity & merging
+
+fn strip_trailing_version(raw: str) -> str {
+    let s = raw.trim().clone()
+    let n = s.len()
+    if n < 2u64 { return s }
+    let i = n
+    while i > 0u64 && s.byte(i - 1u64) >= 48u8 && s.byte(i - 1u64) <= 57u8 { i = i - 1u64 }
+    if i < n && i > 0u64 && (s.byte(i - 1u64) == 118u8 || s.byte(i - 1u64) == 86u8) {
+        let end = i - 1u64
+        if end == 0u64 { return s }
+        return s[0u64..end].clone()
+    }
+    s
+}
+
+fn clean_arxiv_id(raw: str) -> str {
+    let s = raw.trim().clone()
+    match try s.find("?") {
+        .Ok(i) => s = s[0u64..i].clone(),
+        .Err(_) => (),
+    }
+    match try s.find("#") {
+        .Ok(i) => s = s[0u64..i].clone(),
+        .Err(_) => (),
+    }
+    while s.len() > 0u64 && s.byte(s.len() - 1u64) == 47u8 {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    let low = blood_search.util.ascii_lower(s.clone())
+    if low.ends_with(".pdf") && s.len() > 4u64 {
+        s = s[0u64..(s.len() - 4u64)].clone()
+    }
+    blood_search.util.ascii_lower(strip_trailing_version(s))
+}
+
+/// arXiv identifier behind `arxiv.org/abs/ID`, `arxiv.org/pdf/ID` and
+/// `doi.org/10.48550/arxiv.ID` (versions stripped, case folded), or "" for other URLs.
+fn arxiv_id_of_url(raw: str) -> str {
+    let canon = canon_url(raw)
+    if canon.is_empty() { return "".clone() }
+    let host = host_of(canon.clone())
+    let Some(rest) = blood_search.fetch.strip_scheme(canon.clone()) else { return "".clone() }
+    let path = match try rest.find("/") {
+        .Ok(i) => rest[i..].clone(),
+        .Err(_) => "".clone(),
+    }
+    if path.is_empty() { return "".clone() }
+    let low_path = blood_search.util.ascii_lower(path.clone())
+    if host == "arxiv.org" || host.ends_with(".arxiv.org") {
+        let marker = if low_path.contains("/abs/") {
+            "/abs/"
+        } else if low_path.contains("/pdf/") {
+            "/pdf/"
+        } else {
+            ""
+        }
+        if marker.is_empty() { return "".clone() }
+        let at = match try low_path.find(marker) {
+            .Ok(i) => i,
+            .Err(_) => return "".clone(),
+        }
+        return clean_arxiv_id(path[(at + marker.len())..].clone())
+    }
+    if host == "doi.org" || host == "dx.doi.org" {
+        let prefix = "/10.48550/arxiv."
+        if low_path.starts_with(prefix) {
+            return clean_arxiv_id(path[prefix.len()..].clone())
+        }
+    }
+    "".clone()
+}
+
+/// Lowercase alphanumeric title of at least 20 chars, the cross-host paper title key.
+fn norm_title_key(title: str) -> str {
+    let low = blood_search.util.ascii_lower(title.trim().clone())
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    let bytes = std.bytes.of_str(low)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8) { out.push_byte(b) }
+    }
+    let s = out.to_str() ?? ""
+    if s.len() < 20u64 { "".clone() } else { s }
+}
+
+fn paper_keys(url: str, title: str) -> Vec<str> {
+    let keys: Vec<str> = Vec.new()
+    let aid = arxiv_id_of_url(url.clone())
+    if !aid.is_empty() { keys.push("p:arxiv:${aid}") }
+    let tk = norm_title_key(title)
+    if !tk.is_empty() { keys.push("p:title:${tk}") }
+    keys.push("u:${blood_search.util.norm_url(canon_url(url))}")
+    keys
+}
+
+fn is_arxiv_abs(url: str) -> bool {
+    let low = blood_search.util.ascii_lower(canon_url(url))
+    low.contains("arxiv.org/abs/")
+}
+
+fn preferred_url(current: str, candidate: str) -> str {
+    if current.is_empty() { return candidate.clone() }
+    if candidate.is_empty() { return current.clone() }
+    let cur_abs = is_arxiv_abs(current.clone())
+    let cand_abs = is_arxiv_abs(candidate.clone())
+    if cand_abs && !cur_abs { return candidate.clone() }
+    current.clone()
+}
+
+/// Merge every engine's rows into one row per canonical URL and per paper identity (arXiv abs/pdf,
+/// the `10.48550/arxiv.*` DOI and normalized long title), boosting pages several engines agree on.
+/// The merged row prefers an `arxiv.org/abs` URL, keeps the richest snippet/meta and combines
+/// every engine that cited the paper.
+struct MergeAcc {
+    alias: std.Map<str, str>,
+    engines_of: std.Map<str, Vec<str>>,
+    score_of: std.Map<str, u64>,
+    url_of: std.Map<str, str>,
+    title_of: std.Map<str, str>,
+    content_map: std.Map<str, str>,
+    engine_of: std.Map<str, str>,
+    ranks: std.Map<str, u64>,
+    order: Vec<str>,
+}
+
+fn new_merge_acc() -> MergeAcc {
+    MergeAcc {
+        alias: std.Map.new(),
+        engines_of: std.Map.new(),
+        score_of: std.Map.new(),
+        url_of: std.Map.new(),
+        title_of: std.Map.new(),
+        content_map: std.Map.new(),
+        engine_of: std.Map.new(),
+        ranks: std.Map.new(),
+        order: Vec.new(),
+    }
+}
+
 pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category: str) -> Vec<Merged> {
-    let tokens = query_tokens(query)
-    let first_at: std.Map<str, u64> = std.Map.new()
-    let engines_of: std.Map<str, Vec<str>> = std.Map.new()
-    let score_of: std.Map<str, u64> = std.Map.new()
-    let ranks: std.Map<str, u64> = std.Map.new()
-    let order: Vec<str> = Vec.new()
+    let tokens = query_tokens(query.clone())
+    let acc = new_merge_acc()
     for i in 0..hits.len() {
         let h = hits[i].clone()
         if h.urls.is_empty() { continue }
@@ -720,67 +1292,91 @@ pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category:
         // The output filter: a relative or schemeless URL is not a citation, so it is dropped here —
         // the one funnel both the wire format and the Markdown renderer go through.
         if !is_http_url(canon.clone()) { continue }
-        let key = blood_search.util.norm_url(canon.clone())
         let engine = h.source.clone()
-        let pos = ranks.lookup(engine.clone()) ?? 0u64
-        ranks.insert(engine.clone(), pos + 1u64)
-        let base = base_score(tokens.clone(), h, canon, pos)
-        absorb(mut first_at, mut engines_of, mut score_of, mut order, key, i, engine, base)
+        let pos = acc.ranks.lookup(engine.clone()) ?? 0u64
+        acc.ranks.insert(engine.clone(), pos + 1u64)
+        let base = base_score(tokens.clone(), h.clone(), canon.clone(), pos)
+        let keys = paper_keys(canon.clone(), h.title.clone())
+        absorb_merged(
+            mut acc, keys, canon, h.title.clone(),
+            content_of(h.snippet.clone(), h.meta.clone()), engine, base,
+        )
     }
-    materialize(hits, first_at, engines_of, score_of, order, category)
+    materialize(acc, category)
 }
 
-/// Fold one hit into the accumulator maps, merging rows that share a canonical URL.
-fn absorb(
-    mut first_at: std.Map<str, u64>,
-    mut engines_of: std.Map<str, Vec<str>>,
-    mut score_of: std.Map<str, u64>,
-    mut order: Vec<str>,
-    key: str,
-    at: u64,
+fn resolve_alias(keys: Vec<str>, alias: std.Map<str, str>) -> str {
+    for j in 0..keys.len() {
+        match alias.lookup(keys[j].clone()) {
+            .Some(k) => return k,
+            .None => (),
+        }
+    }
+    keys[0u64].clone()
+}
+
+fn absorb_merged(
+    mut acc: MergeAcc,
+    keys: Vec<str>,
+    canon: str,
+    title: str,
+    new_content: str,
     engine: str,
     base: u64,
 ) {
-    match first_at.lookup(key.clone()) {
-        .Some(_) => {
-            let many: Vec<str> = engines_of.lookup(key.clone()) ?? Vec.new()
-            if many.contains(engine.clone()) { return }
-            let more = many
-            more.push(engine.clone())
-            engines_of.insert(key.clone(), move more)
-            let score = score_of.lookup(key.clone()) ?? 0u64
-            score_of.insert(key.clone(), score + CONVERGE_BOOST)
-        },
+    let key = resolve_alias(keys.clone(), acc.alias)
+    for j in 0..keys.len() { acc.alias.insert(keys[j].clone(), key.clone()) }
+    match acc.engines_of.lookup(key.clone()) {
         .None => {
-            first_at.insert(key.clone(), at)
-            let one: Vec<str> = [engine.clone()]
-            engines_of.insert(key.clone(), move one)
-            score_of.insert(key.clone(), base)
-            order.push(key.clone())
+            acc.order.push(key.clone())
+            acc.engines_of.insert(key.clone(), [engine.clone()])
+            acc.score_of.insert(key.clone(), base)
+            acc.url_of.insert(key.clone(), canon.clone())
+            acc.title_of.insert(key.clone(), title.clone())
+            acc.content_map.insert(key.clone(), new_content.clone())
+            acc.engine_of.insert(key.clone(), engine.clone())
         },
+        .Some(_) => merge_into(mut acc, key, canon, title, new_content, engine, base),
     }
 }
 
-fn materialize(
-    hits: Vec<blood_search.fetch.SearchHit>,
-    first_at: std.Map<str, u64>,
-    engines_of: std.Map<str, Vec<str>>,
-    score_of: std.Map<str, u64>,
-    order: Vec<str>,
-    category: str,
-) -> Vec<Merged> {
+fn merge_into(
+    mut acc: MergeAcc,
+    key: str,
+    canon: str,
+    title: str,
+    new_content: str,
+    engine: str,
+    base: u64,
+) {
+    let many: Vec<str> = acc.engines_of.lookup(key.clone()) ?? Vec.new()
+    if !many.contains(engine.clone()) {
+        many.push(engine.clone())
+        acc.engines_of.insert(key.clone(), move many)
+        let current = acc.score_of.lookup(key.clone()) ?? 0u64
+        let best = if base > current { base } else { current }
+        acc.score_of.insert(key.clone(), best + CONVERGE_BOOST)
+    }
+    let cur_url = acc.url_of.lookup(key.clone()) ?? "".clone()
+    let chosen = preferred_url(cur_url.clone(), canon.clone())
+    if chosen != cur_url { acc.url_of.insert(key.clone(), chosen) }
+    let cur_content = acc.content_map.lookup(key.clone()) ?? "".clone()
+    if new_content.len() > cur_content.len() { acc.content_map.insert(key.clone(), new_content.clone()) }
+    let cur_title = acc.title_of.lookup(key.clone()) ?? "".clone()
+    if cur_title.is_empty() && !title.is_empty() { acc.title_of.insert(key.clone(), title.clone()) }
+}
+
+fn materialize(acc: MergeAcc, category: str) -> Vec<Merged> {
     let out: Vec<Merged> = Vec.new()
-    for k in 0..order.len() {
-        let key = order[k].clone()
-        let Some(at) = first_at.lookup(key.clone()) else { continue }
-        let h = hits.get_cloned(at) ?? continue
+    for k in 0..acc.order.len() {
+        let key = acc.order[k].clone()
         out.push(Merged {
-            title: h.title.clone(),
-            url: canon_url(h.urls[0u64].clone()),
-            content: content_of(h.snippet.clone(), h.meta.clone()),
-            engine: h.source.clone(),
-            engines: engines_of.lookup(key.clone()) ?? Vec.new(),
-            score: score_of.lookup(key) ?? 0u64,
+            title: acc.title_of.lookup(key.clone()) ?? "".clone(),
+            url: acc.url_of.lookup(key.clone()) ?? "".clone(),
+            content: acc.content_map.lookup(key.clone()) ?? "".clone(),
+            engine: acc.engine_of.lookup(key.clone()) ?? "".clone(),
+            engines: acc.engines_of.lookup(key.clone()) ?? Vec.new(),
+            score: acc.score_of.lookup(key) ?? 0u64,
             category: category.clone(),
             order: k,
         })
@@ -797,44 +1393,34 @@ fn rank_order(a: Merged, b: Merged) -> std.Ordering {
     .Equal
 }
 
-/// Sort by rank, then walk the list admitting at most `per_host` rows per host; overflow rows are
-/// appended behind the unique-domain ones, so a page of 20 spans 20 different sites where possible.
+fn host_family(host: str) -> str {
+    if host == "arxiv.org" || host.ends_with(".arxiv.org") || host == "doi.org" || host == "dx.doi.org" {
+        return "arxiv-doi"
+    }
+    host.clone()
+}
+
+/// Sort by rank, then admit at most `per_host` rows per host as a hard cap (overflow is dropped,
+/// never flooded into the tail), with the arXiv/DOI family sharing a cap of 4 once at least 6 hits
+/// exist.
 pub fn diversify(mut rows: Vec<Merged>, per_host: u64, cap: u64) -> Vec<Merged> {
     rows.sort_unstable_by(|a: Merged, b: Merged| -> std.Ordering { rank_order(a, b) })
     let out: Vec<Merged> = Vec.new()
-    let overflow: Vec<Merged> = Vec.new()
     let hosts: std.Map<str, u64> = std.Map.new()
+    let families: std.Map<str, u64> = std.Map.new()
+    let enforce_family = rows.len() >= FAMILY_MIN_TOTAL
     for i in 0..rows.len() {
         if cap > 0u64 && out.len() >= cap { break }
         let row = rows[i].clone()
         let host = host_of(row.url.clone())
         let seen = hosts.lookup(host.clone()) ?? 0u64
-        if seen >= per_host {
-            overflow.push(move row)
-            continue
-        }
+        if seen >= per_host { continue }
+        let fam = host_family(host.clone())
+        let fseen = families.lookup(fam.clone()) ?? 0u64
+        if enforce_family && fseen >= FAMILY_CAP { continue }
         hosts.insert(host, seen + 1u64)
+        families.insert(fam, fseen + 1u64)
         out.push(move row)
-    }
-    // Overflow spreads evenly: one more row per host per round, so no site hogs the tail either.
-    let claimed: Set<u64> = Set.new()
-    let extra: u64 = 1u64
-    let growing = true
-    while growing && (cap == 0u64 || out.len() < cap) {
-        let before = out.len()
-        for j in 0..overflow.len() {
-            if cap > 0u64 && out.len() >= cap { break }
-            let row = overflow[j].clone()
-            if claimed.contains(row.order) { continue }
-            let host = host_of(row.url.clone())
-            let seen = hosts.lookup(host.clone()) ?? 0u64
-            if seen >= per_host + extra { continue }
-            claimed.insert(row.order)
-            hosts.insert(host, seen + 1u64)
-            out.push(move row)
-        }
-        growing = out.len() > before
-        extra = extra + 1u64
     }
     out
 }
@@ -844,14 +1430,30 @@ pub fn diversify(mut rows: Vec<Merged>, per_host: u64, cap: u64) -> Vec<Merged> 
 fn wire_entry(row: Merged, compact: bool) -> str {
     let cap = if compact { WIRE_CONTENT_COMPACT } else { WIRE_CONTENT_MAX }
     let content = wire_text(row.content.clone(), cap)
-    let joined = std.text.join(row.engines.clone(), "\",\"")
-    let list = "[\"${joined}\"]"
-    "{\"title\":${blood_search.util.json_str(row.title)},\"url\":${blood_search.util.json_str(row.url)},\"content\":${blood_search.util.json_str(content)},\"engine\":${blood_search.util.json_str(row.engine)},\"engines\":${list},\"score\":${row.score},\"category\":${blood_search.util.json_str(row.category)}}"
+    let title = wire_text(row.title.clone(), WIRE_TITLE_MAX)
+    let s = "{\"title\":${blood_search.util.json_str(title)},\"url\":${blood_search.util.json_str(row.url)},\"content\":${blood_search.util.json_str(content)},\"engine\":${blood_search.util.json_str(row.engine)}"
+    if !compact || row.engines.len() > 1u64 {
+        let joined = std.text.join(row.engines.clone(), "\",\"")
+        s = "${s},\"engines\":[\"${joined}\"]"
+    }
+    s = "${s},\"score\":${row.score}"
+    if !compact {
+        s = "${s},\"category\":${blood_search.util.json_str(row.category)}"
+    }
+    "${s}}"
 }
 
-/// Lean SearXNG-compatible JSON: only the seven fields a client uses, no `parsed_url` bloat, no
-/// empty `img_src`/`thumbnail`, content capped and HTML-free. 20 diverse sites in a few KB.
-pub fn render_wire_json(query: str, hits: Vec<blood_search.fetch.SearchHit>, category: str, limit: u64, compact: bool) -> str {
+/// Lean SearXNG-compatible JSON with an explicit unresponsive-engine list (used by the tracked
+/// collector and the wire renderer). In compact mode constant `category` and redundant
+/// single-engine `engines` arrays are omitted.
+pub fn render_wire_json_with(
+    query: str,
+    hits: Vec<blood_search.fetch.SearchHit>,
+    category: str,
+    limit: u64,
+    compact: bool,
+    unresponsive: Vec<str>,
+) -> str {
     let cat = normalize_category(category)
     let n = clamp_wire_limit(limit)
     let rows = merge_hits(hits, query.clone(), cat.clone())
@@ -860,7 +1462,37 @@ pub fn render_wire_json(query: str, hits: Vec<blood_search.fetch.SearchHit>, cat
     for i in 0..picked.len() {
         parts.push(wire_entry(picked[i].clone(), compact))
     }
-    "{\"query\":${blood_search.util.json_str(query)},\"results\":[${std.text.join(parts, ",")}],\"unresponsive_engines\":[]}"
+    let un_parts: Vec<str> = Vec.new()
+    for i in 0..unresponsive.len() {
+        un_parts.push(blood_search.util.json_str(unresponsive[i].clone()))
+    }
+    "{\"query\":${blood_search.util.json_str(query)},\"results\":[${std.text.join(parts, ",")}],\"unresponsive_engines\":[${std.text.join(un_parts, ",")}]}"
+}
+
+/// The wire body plus the failure metadata a caller needs to avoid negative-caching outages.
+pub struct WireResult {
+    pub json: str,
+    pub failed_all: bool,
+    pub unresponsive: Vec<str>,
+}
+
+/// Fan out, merge, diversify and render the wire JSON while tracking which upstreams returned
+/// empty or errored. `failed_all` is true when every upstream returned nothing.
+pub fn collect_wire_result(query: str, limit: u64, category: str, compact: bool, ua: str) -> WireResult
+    needs { std.sys.Process, std.tasks.Tasks } {
+    let cat = normalize_category(category)
+    let n = clamp_wire_limit(limit)
+    let (hits, unresponsive) = collect_tracked(cat.clone(), query.clone(), n, ua)
+    let failed_all = hits.is_empty()
+    let json = render_wire_json_with(query, hits, cat, n, compact, unresponsive.clone())
+    WireResult { json, failed_all, unresponsive }
+}
+
+/// Convenience wrapper returning only the rendered wire JSON from the tracked collector.
+pub fn wire_json(query: str, limit: u64, category: str, compact: bool, ua: str) -> str
+    needs { std.sys.Process, std.tasks.Tasks } {
+    let result = collect_wire_result(query, limit, category, compact, ua)
+    result.json
 }
 
 /// Render merged rows as the shared two-line Markdown (one numbered block per hit).
@@ -880,16 +1512,33 @@ pub fn to_search_hits(rows: Vec<Merged>) -> Vec<blood_search.fetch.SearchHit> {
     out
 }
 
-/// One MCP tool: category fan-out, merge, diversify, render, then cache the rendered text.
+/// One MCP tool: category fan-out, merge, diversify, render, then cache the rendered text under a
+/// variant key that covers category and limit, skipping the cache when every upstream failed.
 pub fn search_tool(name: str, query: str, limit: u64, category: str) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if name == "wire_json" {
+        return wire_json(query, limit, category, false, blood_search.fetch.user_agent())
+    }
     let key = query.trim().clone()
-    if blood_search.cache.get(name, key.clone()) is .Some(hit) { return hit }
     let n = blood_search.fetch.clamp_limit(limit)
     let cat = normalize_category(category)
-    let merged = merge_hits(collect_for(cat.clone(), key.clone(), n, blood_search.fetch.user_agent()), key.clone(), cat.clone())
+    let cache_key = blood_search.cache.variant_key(name, key.clone(), cat.clone(), n, false)
+    let cache_dir = blood_search.cache.dir_path() ?? ""
+    if !cache_dir.is_empty() {
+        match blood_search.cache.lookup_in(cache_dir.clone(), cache_key.clone(), blood_search.util.now_epoch_s()) {
+            .Some(hit) => return hit,
+            .None => (),
+        }
+        // Read-only compatibility with entries written under the old single-key scheme.
+        if blood_search.cache.get(name, key.clone()) is .Some(hit) { return hit }
+    }
+    let (hits, _unresponsive) = collect_tracked(cat.clone(), key.clone(), n, blood_search.fetch.user_agent())
+    let failed_all = hits.is_empty()
+    let merged = merge_hits(hits, key.clone(), cat.clone())
     let rows = diversify(mut merged, HOST_CAP, n)
     let out = blood_search.fetch.render_hits(name, query, to_search_hits(rows), Vec.new())
-    blood_search.cache.put(name, key, out.clone())
+    if !failed_all {
+        blood_search.cache.put(name, "${key}\n${cat}\n${n}\nfalse", out.clone())
+    }
     out
 }

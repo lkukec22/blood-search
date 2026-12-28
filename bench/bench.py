@@ -4,9 +4,9 @@
 Starts `blood-search serve` on a loopback port, then measures five cases over the same query
 set and prints one Markdown table:
 
-  * blood-search, general, cold          (no cache at all, one network fan-out per query)
-  * blood-search, general, RAM cached    (same queries again, answered from the hot tier)
-  * blood-search, compact=1, category it (80-char snippets, the payload-reduced form)
+  * blood-search, general, cold          (category general, no cache, one fan-out per query)
+  * blood-search, general, RAM cached    (category general, same queries from the hot tier)
+  * blood-search, it, compact=1, cold    (category it, 80-char snippets, no cache)
   * SearXNG, cold                        (--searxng only)
   * SearXNG, repeat                      (--searxng only)
 
@@ -224,9 +224,10 @@ def render(rows):
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in rows:
+        rss_text = "-" if row["rss_mb"] is None else "{0:.1f} MB RAM".format(row["rss_mb"])
         lines.append(
             "| {name} | {p50:.0f} ms | {kb:.1f} KB/q | {hits:.0f} hits | {hosts:.1f} unique hosts "
-            "| {bph:.0f} B/hit | {valid:.0f}% valid | {rss:.1f} MB RAM |".format(
+            "| {bph:.0f} B/hit | {valid:.0f}% valid | {rss} |".format(
                 name=row["name"],
                 p50=row["p50_ms"],
                 kb=row["kb"],
@@ -234,7 +235,7 @@ def render(rows):
                 hosts=row["hosts"],
                 bph=row["bytes_per_hit"],
                 valid=row["valid_pct"],
-                rss=row["rss_mb"],
+                rss=rss_text,
             )
         )
     return "\n".join(lines)
@@ -271,7 +272,7 @@ def main():
         rows.append(measure("Blood search (general, RAM cached)", warm, hot.rss_mb))
 
         compact = [blood_url(cold.url, query, "it", args.limit, True) for query in queries]
-        rows.append(measure("Blood search (compact=1)", compact, cold.rss_mb))
+        rows.append(measure("Blood search (it, compact=1, cold)", compact, cold.rss_mb))
 
         if args.searxng:
             cold_urls = [searxng_url(args.searxng, query, SEARXNG_LIMIT) for query in queries]
@@ -290,34 +291,56 @@ def main():
     print(render(rows))
 
 
+def searxng_port(base):
+    """The published host port of a SearXNG base URL, defaulting by scheme."""
+    parsed = urllib.parse.urlsplit(base if "://" in base else "http://" + base)
+    if parsed.port is not None:
+        return parsed.port
+    return 443 if parsed.scheme == "https" else 80
+
+
 def searxng_rss(base):
-    """RSS of the SearXNG container answering `base`, when Docker can tell us; else 0."""
+    """RSS of the SearXNG container publishing `base`'s port, or None when Docker cannot tell."""
     if shutil.which("docker") is None:
-        return 0.0
+        return None
+    port = searxng_port(base)
     try:
         out = subprocess.run(
-            ["docker", "ps", "--format", "{{.Names}} {{.Ports}}"],
+            ["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"],
             capture_output=True, text=True, timeout=10, check=False,
         ).stdout
     except (OSError, subprocess.SubprocessError):
-        return 0.0
+        return None
+    needle = ":{0}->".format(port)
+    name = None
     for line in out.splitlines():
-        name = line.split(" ", 1)[0]
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        candidate, ports = parts[0].strip(), parts[1]
+        if needle in ports:
+            name = candidate
+            break
+    if name is None:
+        return None
+    try:
         stats = subprocess.run(
             ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", name],
             capture_output=True, text=True, timeout=20, check=False,
         ).stdout.strip()
-        if stats:
-            size = stats.split("/")[0].strip()
-            number = "".join(ch for ch in size if ch.isdigit() or ch == ".")
-            try:
-                value = float(number)
-            except ValueError:
-                continue
-            if size.upper().endswith("GIB"):
-                value *= 1024.0
-            return value
-    return 0.0
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not stats:
+        return None
+    size = stats.split("/")[0].strip()
+    number = "".join(ch for ch in size if ch.isdigit() or ch == ".")
+    try:
+        value = float(number)
+    except ValueError:
+        return None
+    if size.upper().endswith("GIB"):
+        value *= 1024.0
+    return value
 
 
 if __name__ == "__main__":

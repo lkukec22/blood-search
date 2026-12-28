@@ -6,26 +6,34 @@ namespace blood_search.serve
 // plus the pure-Blood search fan-out, a mutex-guarded 128-entry RAM cache and worker threads.
 
 pub const DEFAULT_BIND: str = "127.0.0.1:8888"
-pub const DEFAULT_WORKERS: u64 = 4u64
-const MAX_WORKERS: u64 = 16u64
+pub const DEFAULT_WORKERS: u64 = 8u64
+const MAX_WORKERS: u64 = 32u64
 const READ_BYTES: u64 = 16384u64
 const DEFAULT_LIMIT: u64 = blood_search.sources.WIRE_DEFAULT_LIMIT
+/// Maximum decoded `q` parameter length accepted over HTTP.
+pub const MAX_Q_BYTES: u64 = 512u64
+const DEFAULT_IO_TIMEOUT_S: u64 = 5u64
+const INFLIGHT_POLL_MS: i64 = 5i64
+const INFLIGHT_TIMEOUT_NS: u64 = 60_000_000_000u64
 
 // The process-wide hot cache: one shared, mutex-guarded in-memory tier every worker reads.
 // Its type is spelled out at each use: `std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>`.
 
-/// One parsed request line.
+/// One parsed request line (plus the Host header, when present).
 pub struct Request {
     pub method: str,
     pub path: str,
     pub query: str,
+    pub host: str = "",
 }
 
-/// One response, rendered by `render`.
+/// One response, rendered by `render`. `content_length` < 0 means `body.len()`.
 pub struct Response {
     pub status: u16,
     pub content_type: str,
     pub body: str,
+    pub allow: str = "",
+    pub content_length: i64 = -1i64,
 }
 
 /// Everything a connection handler needs. `canned_json` is a test seam: when it is set, /search
@@ -37,6 +45,7 @@ pub struct ServeCfg {
     pub user_agent: str,
     pub canned_json: str,
     pub limit: u64,
+    pub io_timeout_s: u64 = 5u64,
 }
 
 // ---------------------------------------------------------------- bind addresses
@@ -110,6 +119,71 @@ pub fn parse_addr(spec: str) -> Option<(std.sys.Ipv4Addr, u16)> {
     .Some((ip, port.to_u16()))
 }
 
+// ---------------------------------------------------------------- host header validation
+
+fn host_without_port(raw: str) -> Option<str> {
+    let s = raw.trim().clone()
+    if s.is_empty() { return .None }
+    if s.starts_with("[") {
+        let close = match try s.find("]") {
+            .Ok(i) => i,
+            .Err(_) => return .None,
+        }
+        let host = s[0u64..(close + 1u64)].clone()
+        let rest = s[(close + 1u64)..].clone()
+        if rest.is_empty() { return .Some(host) }
+        if !rest.starts_with(":") { return .None }
+        let port = rest[1u64..].trim().clone()
+        if !blood_search.util.is_digits(port.clone()) { return .None }
+        let p = std.num.parse_u64(port) ?? 0u64
+        if p < 1u64 || p > 65535u64 { return .None }
+        return .Some(host)
+    }
+    let colon = match try s.find(":") {
+        .Ok(i) => i,
+        .Err(_) => return .Some(s.clone()),
+    }
+    let host = s[0u64..colon].trim().clone()
+    let port = s[(colon + 1u64)..].trim().clone()
+    if host.contains(":") { return .None }
+    if !blood_search.util.is_digits(port.clone()) { return .None }
+    let p = std.num.parse_u64(port) ?? 0u64
+    if p < 1u64 || p > 65535u64 { return .None }
+    .Some(host)
+}
+
+fn parse_ipv4_host(host: str) -> Option<(u64, u64, u64, u64)> {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return .None }
+    let vals: Vec<u64> = Vec.new()
+    for i in 0..4u64 {
+        let p = parts[i].clone()
+        if !blood_search.util.is_digits(p.clone()) { return .None }
+        if p.len() > 3u64 { return .None }
+        let v = std.num.parse_u64(p) ?? 999u64
+        if v > 255u64 { return .None }
+        vals.push(v)
+    }
+    .Some((vals[0u64], vals[1u64], vals[2u64], vals[3u64]))
+}
+
+/// DNS-rebinding guard: absent Host is fine (direct router tests); a present Host must be
+/// localhost, 127.0.0.1, [::1] or an RFC1918 IPv4 literal, with an optional valid port.
+pub fn host_allowed(host_header: str) -> bool {
+    let raw = host_header.trim().clone()
+    if raw.is_empty() { return true }
+    let Some(host) = host_without_port(raw) else { return false }
+    let h = blood_search.util.ascii_lower(host.trim().clone())
+    if h == "localhost" { return true }
+    if h == "[::1]" { return true }
+    let Some((a, b, c, d)) = parse_ipv4_host(h) else { return false }
+    if a == 127u64 && b == 0u64 && c == 0u64 && d == 1u64 { return true }
+    if a == 10u64 { return true }
+    if a == 172u64 && b >= 16u64 && b <= 31u64 { return true }
+    if a == 192u64 && b == 168u64 { return true }
+    false
+}
+
 // ---------------------------------------------------------------- request parsing
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -171,6 +245,25 @@ pub fn query_param(query: str, key: str) -> Option<str> {
     .None
 }
 
+/// First value of a named request header (case-insensitive); empty when absent.
+pub fn header_value(raw: str, want: str) -> str {
+    let lines = raw.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.trim().is_empty() { continue }
+        match try line.find(":") {
+            .Ok(c) => {
+                let name = blood_search.util.ascii_lower(line[0u64..c].trim().clone())
+                if name == want {
+                    return line[(c + 1u64)..].trim().clone()
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    "".clone()
+}
+
 /// First request line of an HTTP/1.1 exchange, or `None` when it is not one.
 pub fn parse_request(raw: str) -> Option<Request> {
     let head = if raw.contains("\r\n") {
@@ -203,7 +296,8 @@ pub fn parse_request(raw: str) -> Option<Request> {
         },
         .Err(_) => (),
     }
-    .Some(Request { method, path, query })
+    let host = header_value(raw, "host")
+    .Some(Request { method, path, query, host })
 }
 
 // ---------------------------------------------------------------- responses
@@ -211,14 +305,19 @@ pub fn parse_request(raw: str) -> Option<Request> {
 fn status_text(status: u16) -> str {
     if status == 200u16 { return "OK" }
     if status == 400u16 { return "Bad Request" }
+    if status == 403u16 { return "Forbidden" }
     if status == 404u16 { return "Not Found" }
+    if status == 405u16 { return "Method Not Allowed" }
+    if status == 414u16 { return "URI Too Long" }
     "OK"
 }
 
 /// A complete HTTP/1.1 response. `Connection: close` keeps every exchange to one read and one
 /// write: no keep-alive state, no idle sockets, nothing to time out.
 pub fn render(res: Response) -> str {
-    "HTTP/1.1 ${res.status} ${status_text(res.status)}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n${res.body}"
+    let cl = if res.content_length >= 0i64 { res.content_length.to_u64() } else { res.body.len() }
+    let allow_line = if res.allow.is_empty() { "" } else { "Allow: ${res.allow}\r\n" }
+    "HTTP/1.1 ${res.status} ${status_text(res.status)}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${cl}\r\n${allow_line}X-Content-Type-Options: nosniff\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n${res.body}"
 }
 
 fn json_response(status: u16, move body: str) -> Response {
@@ -240,6 +339,12 @@ pub fn is_on(v: Option<str>) -> bool {
     }
 }
 
+/// Empty failed answers must never be cached in RAM (or disk): a total upstream outage should
+/// not stick for ten minutes.
+pub fn cacheable_body(body: str) -> bool {
+    !body.contains("\"results\":[]")
+}
+
 /// One `/search` answer: the in-memory tier first, then the disk cache, then the network.
 pub fn answer(
     mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
@@ -251,16 +356,84 @@ pub fn answer(
     ua: str,
 ) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    answer_with_canned(mem, query, category, limit, compact, cache_dir, ua, "")
+}
+
+/// `answer` with an optional canned test body; still applies the cache tiers and single-flight.
+pub fn answer_with_canned(
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+    query: str,
+    category: str,
+    limit: u64,
+    compact: bool,
+    cache_dir: str,
+    ua: str,
+    canned: str,
+) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let cat = blood_search.sources.normalize_category(category)
     let n = blood_search.sources.clamp_wire_limit(limit)
     let key = blood_search.cache.variant_key("search_all", query.trim().clone(), cat.clone(), n, compact)
     let now_s = blood_search.util.now_epoch_s()
-    match mem_hit(mem, key.clone(), now_s) {
-        .Some(hit) => return hit,
-        .None => (),
+    let cache_on = !cache_dir.is_empty()
+    if cache_on {
+        match mem_hit(mem, key.clone(), now_s) {
+            .Some(hit) => return hit,
+            .None => (),
+        }
     }
-    let body = blood_search.rpc.search_wire_json_ua(query, n, cat, compact, cache_dir, ua)
-    mem_store(mem, key, body.clone(), now_s)
+    let ticket = std.sync.Shared.with_mutex(mem, |mut cache| {
+        blood_search.cache.inflight_enter(mut cache.inflight, key.clone())
+    })
+    if ticket.role == 2u8 { return ticket.body }
+    if ticket.role == 1u8 {
+        let deadline = std.sys.Clock.now() + INFLIGHT_TIMEOUT_NS
+        let waiting = true
+        while waiting {
+            let polled = std.sync.Shared.with_mutex(mem, |mut cache| {
+                blood_search.cache.inflight_poll(cache.inflight, key.clone())
+            })
+            match polled {
+                .Some(body) => {
+                    std.sync.Shared.with_mutex(mem, |mut cache| {
+                        blood_search.cache.inflight_leave(mut cache.inflight, key.clone())
+                    })
+                    return body
+                },
+                .None => {
+                    if std.sys.Clock.now() >= deadline {
+                        std.sync.Shared.with_mutex(mem, |mut cache| {
+                            blood_search.cache.inflight_leave(mut cache.inflight, key.clone())
+                        })
+                        waiting = false
+                    } else {
+                        std.sys.Clock.sleep(std.time.millis(INFLIGHT_POLL_MS))
+                    }
+                },
+            }
+        }
+        let body = if !canned.is_empty() {
+            canned.clone()
+        } else {
+            blood_search.rpc.search_wire_json_ua(query, n, cat, compact, cache_dir.clone(), ua.clone())
+        }
+        if cache_on && cacheable_body(body.clone()) {
+            mem_store(mem, key, body.clone(), blood_search.util.now_epoch_s())
+        }
+        return body
+    }
+    // Leader: one upstream fan-out serves every waiter.
+    let body = if !canned.is_empty() {
+        canned.clone()
+    } else {
+        blood_search.rpc.search_wire_json_ua(query, n, cat, compact, cache_dir.clone(), ua.clone())
+    }
+    if cache_on && cacheable_body(body.clone()) {
+        mem_store(mem, key.clone(), body.clone(), blood_search.util.now_epoch_s())
+    }
+    std.sync.Shared.with_mutex(mem, |mut cache| {
+        blood_search.cache.inflight_finish(mut cache.inflight, key.clone(), body.clone())
+    })
     body
 }
 
@@ -292,6 +465,18 @@ pub fn new_mem() -> std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>
     std.sync.Shared.new_mutex(blood_search.cache.mem_new())
 }
 
+fn finish_head(res: Response, method: str) -> Response {
+    if method != "HEAD" { return res.clone() }
+    let len = res.body.len().to_i64()
+    Response {
+        status: res.status,
+        content_type: res.content_type.clone(),
+        body: "".clone(),
+        allow: res.allow.clone(),
+        content_length: len,
+    }
+}
+
 /// Route one request. `/healthz` is a liveness ping, `/search` is the SearXNG-compatible JSON.
 pub fn route(
     req: Request,
@@ -299,44 +484,123 @@ pub fn route(
     mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
 ) -> Response
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    if req.method != "GET" && req.method != "HEAD" { return not_found() }
-    if req.path == "/healthz" {
-        return Response { status: 200u16, content_type: "text/plain; charset=utf-8", body: "ok\n" }
+    if !host_allowed(req.host.clone()) {
+        return finish_head(json_response(403u16, "{\"error\":\"forbidden host\"}"), req.method)
     }
-    if req.path != "/search" { return not_found() }
+    if req.method != "GET" && req.method != "HEAD" {
+        let res = json_response(405u16, "{\"error\":\"method not allowed\"}")
+        res.allow = "GET, HEAD".clone()
+        return finish_head(res, req.method)
+    }
+    if req.path == "/healthz" {
+        return finish_head(Response { status: 200u16, content_type: "text/plain; charset=utf-8", body: "ok\n" }, req.method)
+    }
+    if req.path != "/search" { return finish_head(not_found(), req.method) }
     let q = query_param(req.query.clone(), "q") ?? ""
     if q.trim().is_empty() {
-        return json_response(400u16, "{\"error\":\"q is required\"}")
+        return finish_head(json_response(400u16, "{\"error\":\"q is required\"}"), req.method)
     }
-    if !cfg.canned_json.is_empty() {
-        return json_response(200u16, cfg.canned_json.clone())
+    if q.len() > MAX_Q_BYTES {
+        return finish_head(json_response(400u16, "{\"error\":\"q is too long\"}"), req.method)
     }
     let cats = query_param(req.query.clone(), "categories") ?? (query_param(req.query.clone(), "category") ?? "general")
     let limit = query_param(req.query.clone(), "limit") ?? ""
     let n = std.num.parse_u64(limit) ?? cfg.limit
     let compact = is_on(query_param(req.query.clone(), "compact"))
-    let body = answer(mem, q, cats, n, compact, cfg.cache_dir.clone(), cfg.user_agent.clone())
-    json_response(200u16, body)
+    let body = if cfg.canned_json.is_empty() {
+        answer(mem, q, cats, n, compact, cfg.cache_dir.clone(), cfg.user_agent.clone())
+    } else {
+        answer_with_canned(
+            mem, q, cats, n, compact, cfg.cache_dir.clone(), cfg.user_agent.clone(), cfg.canned_json.clone()
+        )
+    }
+    finish_head(json_response(200u16, body), req.method)
 }
 
 // ---------------------------------------------------------------- connections
 
-/// Read one request, answer it, and let the caller close the socket.
+fn write_all_deadline(client: std.os.Fd, text: str, deadline_ns: u64)
+    needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.with_capacity(text.len())
+    tx.push_str(text)
+    let total = tx.len()
+    if total == 0u64 { return }
+    let sent: u64 = 0u64
+    while sent < total {
+        if std.sys.Clock.now() >= deadline_ns { return }
+        let n = try {
+            std.sys.Net.send_from(client, tx, sent)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                    continue
+                }
+                return
+            },
+        }
+        if n == 0u64 {
+            std.sys.Clock.sleep(std.time.millis(1i64))
+            continue
+        }
+        sent = sent + n
+    }
+}
+
+fn head_complete(raw: str) -> bool {
+    raw.contains("\r\n\r\n") || raw.contains("\n\n")
+}
+
+/// Read one request (bounded by a 5s deadline and READ_BYTES), answer it, and let the caller close.
 pub fn serve_conn(
     client: std.os.Fd,
     cfg: ServeCfg,
     mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
 )
     needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let timeout_s = if cfg.io_timeout_s == 0u64 { DEFAULT_IO_TIMEOUT_S } else { cfg.io_timeout_s }
+    let timeout_ns = timeout_s * 1_000_000_000u64
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let nb = try {
+        std.sys.Net.set_nonblocking(client, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb { return }
     let rx = std.bytes.Bytes.with_capacity(2048u64)
-    let got = try { std.sys.Net.recv_upto(client, mut rx, READ_BYTES)? } catch { std.sys.IoError { .. } => 0u64 }
+    let got: u64 = 0u64
+    let complete = false
+    while got < READ_BYTES && !complete {
+        if std.sys.Clock.now() >= deadline { break }
+        let n = try {
+            std.sys.Net.recv_upto(client, mut rx, READ_BYTES - got)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                    continue
+                }
+                0u64
+            },
+        }
+        if n == 0u64 { break }
+        got = got + n
+        let s = rx.to_str() ?? ""
+        if head_complete(s) { complete = true }
+    }
     let raw = if got == 0u64 { "".clone() } else { rx.to_str() ?? "" }
-    let res = match parse_request(raw) {
-        .Some(req) => route(req, cfg, mem),
-        .None => json_response(400u16, "{\"error\":\"bad request\"}"),
+    let res = if !complete && got >= READ_BYTES {
+        json_response(414u16, "{\"error\":\"uri too long\"}")
+    } else {
+        match parse_request(raw) {
+            .Some(req) => route(req, cfg, mem),
+            .None => json_response(400u16, "{\"error\":\"bad request\"}"),
+        }
     }
     let text = render(res)
-    let _ = try { std.sys.Net.send(client, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => () }
+    let write_deadline = std.sys.Clock.now() + timeout_ns
+    write_all_deadline(client, text, write_deadline)
 }
 
 /// The accept loop over an existing hot cache, so every worker of `serve` reads the same entries.
@@ -386,7 +650,7 @@ pub fn listen_options() -> std.sys.ListenOptions {
     std.sys.ListenOptions { reuse_addr: true, reuse_port: true, backlog: 128i32, v6_only: .None }
 }
 
-/// `BLOOD_SEARCH_SERVE_WORKERS` (default 4) bounds concurrent connections.
+/// `BLOOD_SEARCH_SERVE_WORKERS` (default 8) bounds concurrent connections.
 fn worker_count() -> u64 needs { std.sys.Env } {
     let raw = blood_search.util.env_or("BLOOD_SEARCH_SERVE_WORKERS", "${DEFAULT_WORKERS}")
     let n = std.num.parse_u64(raw) ?? DEFAULT_WORKERS
@@ -426,6 +690,7 @@ pub fn run(bind_spec: str) -> u8
         user_agent: blood_search.fetch.user_agent(),
         canned_json: "",
         limit: DEFAULT_LIMIT,
+        io_timeout_s: 5u64,
     }
     std.sys.Stdio.eprintln("[blood-search] serve on http://${std.text.join(usable, ", ")} (${cfg.workers} workers, ${blood_search.sources.timeout_s_for("general")}-${blood_search.sources.timeout_s_for("science")}s upstream budget, cache ${cfg.cache_dir})")
     serve(usable, cfg)

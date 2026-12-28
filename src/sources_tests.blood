@@ -189,6 +189,25 @@ test "source URLs hit the documented zero-key endpoints" {
     assert blood_search.sources.npm_url("raft", 4u64) == "https://registry.npmjs.org/-/v1/search?text=raft&size=4"
     assert blood_search.sources.wikidata_url("raft", 4u64)
         == "https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&language=en&limit=4&search=raft"
+    assert blood_search.sources.ddg_instant_url("raft")
+        == "https://api.duckduckgo.com/?q=raft&format=json&no_html=1&skip_disambig=1"
+    assert blood_search.sources.wiby_url("raft") == "https://wiby.me/json/?q=raft"
+    assert blood_search.sources.unix_se_url("curl", 4u64)
+        == "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&pagesize=4&site=unix&q=curl"
+    assert blood_search.sources.archwiki_url("curl", 4u64)
+        == "https://wiki.archlinux.org/api.php?action=query&list=search&srsearch=curl&format=json&srlimit=4"
+    assert blood_search.sources.openalex_url("raft", 4u64)
+        == "https://api.openalex.org/works?search=raft&per-page=4&select=id,doi,title,publication_year,cited_by_count,primary_location,authorships"
+    // Multi-word arXiv queries AND every significant term instead of OR-matching random papers.
+    assert blood_search.sources.arxiv_url("deepseek r1 grpo", 5u64)
+        == "https://export.arxiv.org/api/query?search_query=all:deepseek+AND+all:r1+AND+all:grpo&start=0&max_results=5"
+    assert blood_search.sources.arxiv_url("one two three four five six", 5u64)
+        == "https://export.arxiv.org/api/query?search_query=all:one+AND+all:two+AND+all:three+AND+all:four+AND+all:five&start=0&max_results=5"
+    // Generic words like `paper` are dropped so the canonical work still matches the AND query.
+    assert blood_search.sources.arxiv_url("DeepSeek R1 GRPO reinforcement learning paper", 5u64)
+        == "https://export.arxiv.org/api/query?search_query=all:deepseek+AND+all:r1+AND+all:grpo+AND+all:reinforcement+AND+all:learning&start=0&max_results=5"
+    assert blood_search.sources.arxiv_url("raft consensus tutorial guide example examples", 5u64)
+        == "https://export.arxiv.org/api/query?search_query=all:raft+AND+all:consensus&start=0&max_results=5"
 }
 
 test "categories route to their own engine sets" {
@@ -199,46 +218,62 @@ test "categories route to their own engine sets" {
     // Crossref stays where its journals are the point: `science`, never the general wave.
     assert science[2u64].engine == "crossref"
     assert science[3u64].engine == "europepmc"
-    assert science[2u64].budget_ms == blood_search.fetch.SEARCH_MAX_MS
+    // Crossref keeps a tight 1.4 s budget and every science upstream is capped at <= 2 s.
+    assert science[2u64].budget_ms == 1400u64
+    for i in 0..science.len() {
+        assert science[i].budget_ms <= 2000u64
+    }
+    assert science[0u64].budget_ms == 2000u64
+    assert science[1u64].budget_ms == 2000u64
+    assert science[3u64].budget_ms == 2000u64
     assert blood_search.sources.timeout_s_for("science") == 4u64
 
     let it = blood_search.sources.upstreams_for("it", "raft", 8u64)
-    assert it.len() == 6u64
+    assert it.len() == 8u64
     assert it[0u64].engine == "github-repos"
     assert it[1u64].engine == "github-issues"
     assert it[2u64].engine == "stackoverflow"
     assert it[3u64].engine == "mdn"
     assert it[4u64].engine == "crates"
     assert it[5u64].engine == "npm"
+    assert it[6u64].engine == "unix-se"
+    assert it[7u64].engine == "archwiki"
     assert it[0u64].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
     assert blood_search.sources.timeout_s_for("it") == 3u64
 
-    // Six fast engines, all in one wave: HN and Lobsters bring external open-web articles,
-    // Crossref is gone (it stalled at its ceiling and doubled the cold latency) and MDN is gone
-    // from `general` (it only knows web-platform pages, so it answered off-topic queries with
-    // `Django/Deployment`-style noise).
+    // Eight fast engines, all in one wave: HN and Lobsters bring external open-web articles,
+    // GitHub repos/issues and StackOverflow add developer hits, arXiv belongs to `science` only,
+    // Crossref is gone (it stalled at its ceiling) and MDN is gone from `general` (it only knows
+    // web-platform pages, so it answered off-topic queries with `Django/Deployment`-style noise).
+    // DuckDuckGo Instant Answer and Wiby add keyless breadth.
     let general = blood_search.sources.upstreams_for("", "raft", 8u64)
-    assert general.len() == 6u64
+    assert general.len() == 8u64
     assert general[0u64].engine == "hn"
     assert general[1u64].engine == "lobsters"
     assert general[2u64].engine == "github-repos"
-    assert general[3u64].engine == "stackoverflow"
-    assert general[4u64].engine == "arxiv"
+    assert general[3u64].engine == "github-issues"
+    assert general[4u64].engine == "stackoverflow"
     assert general[5u64].engine == "wikipedia"
+    assert general[6u64].engine == "ddg-instant"
+    assert general[7u64].engine == "wiby"
     for i in 0..general.len() {
         assert general[i].engine != "crossref"
         assert general[i].engine != "mdn"
+        assert general[i].engine != "arxiv"
         assert general[i].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
     }
     assert general[1u64].accept == "text/html"
     assert blood_search.sources.timeout_s_for("general") == 3u64
 
     let blogs = blood_search.sources.upstreams_for("blogs", "raft", 8u64)
-    assert blogs.len() == 2u64
+    assert blogs.len() == 3u64
     assert blogs[0u64].engine == "hn"
-    assert blogs[1u64].engine == "marginalia"
-    // Marginalia keeps its tighter budget: it rate-limits harder than everyone else.
-    assert blogs[1u64].budget_ms == blood_search.fetch.MARGINALIA_MAX_MS
+    assert blogs[1u64].engine == "lobsters"
+    assert blogs[2u64].engine == "marginalia"
+    // Lobsters is a fast HTML search, and Marginalia keeps its tight 1.5 s budget so `blogs` still
+    // returns rich engineering posts quickly even if Marginalia times out.
+    assert blogs[1u64].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
+    assert blogs[2u64].budget_ms == 1500u64
 }
 
 test "the lobsters source URL is the documented relevance-ordered story search" {
@@ -276,6 +311,10 @@ test "wire limits, categories and per-engine counts are clamped" {
     assert blood_search.sources.normalize_category(" it ") == "it"
     assert blood_search.sources.normalize_category("blogs") == "blogs"
     assert blood_search.sources.normalize_category("nonsense") == "general"
+    // Comma-separated categories pick the first recognized one instead of falling back.
+    assert blood_search.sources.normalize_category("it,science") == "it"
+    assert blood_search.sources.normalize_category("unknown, science") == "science"
+    assert blood_search.sources.normalize_category("blogs,it") == "blogs"
     assert blood_search.sources.per_engine(1u64) == 4u64
     assert blood_search.sources.per_engine(8u64) == 8u64
     assert blood_search.sources.per_engine(40u64) == 12u64
@@ -346,35 +385,31 @@ fn crowded() -> Vec<blood_search.fetch.SearchHit> {
     hits
 }
 
-test "the host cap demotes overflow hits behind unique domains" {
+test "the host cap is hard and drops overflow instead of flooding the tail" {
     let hits = crowded()
     // An empty query keeps this test on the diversity pass alone, with no relevance in play.
     let merged = blood_search.sources.merge_hits(hits, "", "general")
     assert merged.len() == 14u64
     let rows = blood_search.sources.diversify(mut merged, 2u64, 8u64)
-    assert rows.len() == 8u64
     let githubs: u64 = 0u64
-    let first_six_githubs: u64 = 0u64
     for i in 0..rows.len() {
         if blood_search.sources.host_of(rows[i].url.clone()) == "github.com" {
             githubs = githubs + 1u64
-            if i < 6u64 { first_six_githubs = first_six_githubs + 1u64 }
         }
     }
-    // Two GitHub links up front, the other four sites next, and only then the overflow.
-    assert first_six_githubs == 2u64
-    assert githubs == 4u64
+    // Hard cap of 2 GitHub links: the other four sites fit, and the remaining eight are dropped.
+    assert githubs == 2u64
+    assert rows.len() == 6u64
     let hosts: Vec<str> = Vec.new()
-    for i in 0..6u64 {
+    for i in 0..rows.len() {
         let host = blood_search.sources.host_of(rows[i].url.clone())
         if !hosts.contains(host.clone()) { hosts.push(host) }
     }
-    // Six rows over five distinct hosts: GitHub twice, then four other sites.
     assert hosts.len() == 5u64
-    // A zero cap means "no cap", and a cap smaller than the overflow still trims.
+    // A zero cap means "no cap"; the per-host cap is still enforced.
     let hits2 = crowded()
     let merged2 = blood_search.sources.merge_hits(hits2, "", "general")
-    assert blood_search.sources.diversify(mut merged2, 2u64, 0u64).len() == 14u64
+    assert blood_search.sources.diversify(mut merged2, 2u64, 0u64).len() == 6u64
     let hits3 = crowded()
     let merged3 = blood_search.sources.merge_hits(hits3, "", "general")
     assert blood_search.sources.diversify(mut merged3, 2u64, 3u64).len() == 3u64
@@ -391,7 +426,7 @@ fn twenty() -> Vec<blood_search.fetch.SearchHit> {
 }
 
 test "the wire format is lean, capped and dense" {
-    let json = blood_search.sources.render_wire_json("raft", twenty(), "general", 20u64, false)
+    let json = blood_search.sources.render_wire_json_with("raft", twenty(), "general", 20u64, false, Vec.new())
     assert json.starts_with("{\"query\":\"raft\",\"results\":[")
     assert json.ends_with("],\"unresponsive_engines\":[]}")
     // Exactly the fields a client uses: nothing else, no SearXNG bloat.
@@ -421,9 +456,9 @@ test "content is capped at 140 chars, or 80 with compact" {
     assert wide.len() == 140u64
     let narrow = blood_search.sources.wire_text(long.clone(), 80u64)
     assert narrow.len() == 80u64
-    let json = blood_search.sources.render_wire_json("q", hits.clone(), "general", 20u64, false)
+    let json = blood_search.sources.render_wire_json_with("q", hits.clone(), "general", 20u64, false, Vec.new())
     assert json.contains("\"content\":\"${wide}\"")
-    let compact = blood_search.sources.render_wire_json("q", hits, "general", 20u64, true)
+    let compact = blood_search.sources.render_wire_json_with("q", hits, "general", 20u64, true, Vec.new())
     assert compact.contains("\"content\":\"${narrow}\"")
     assert compact.len() < 600u64
     // Markup and newlines never reach the wire.
@@ -431,13 +466,13 @@ test "content is capped at 140 chars, or 80 with compact" {
 }
 
 test "the result count and quoting survive the wire format" {
-    let json = blood_search.sources.render_wire_json("raft", twenty(), "general", 3u64, false)
+    let json = blood_search.sources.render_wire_json_with("raft", twenty(), "general", 3u64, false, Vec.new())
     assert count_of(json.clone(), "\"url\":") == 3u64
     let quoted: Vec<blood_search.fetch.SearchHit> = Vec.new()
     quoted.push(hit("hn", "Why \"Raft\" is hard", "https://example.org/q", ""))
-    let one = blood_search.sources.render_wire_json("raft", quoted, "general", 20u64, false)
+    let one = blood_search.sources.render_wire_json_with("raft", quoted, "general", 20u64, false, Vec.new())
     assert one.contains("Why \\\"Raft\\\" is hard")
-    assert blood_search.sources.render_wire_json("raft", Vec.new(), "general", 20u64, false)
+    assert blood_search.sources.render_wire_json_with("raft", Vec.new(), "general", 20u64, false, Vec.new())
         .contains("\"results\":[]")
 }
 
@@ -514,4 +549,334 @@ test "mdn is in the it category only" {
     }
     assert it_mdn == 1u64
     assert general_mdn == 0u64
+}
+
+// ---------------------------------------------------------------- new source parsers
+
+const DDG: str = r#"
+{"AbstractText":"Raft is a <b>consensus</b> algorithm.","AbstractURL":"https://raft.github.io/","Heading":"Raft (algorithm)","AbstractSource":"Wikipedia",
+ "RelatedTopics":[
+  {"FirstURL":"https://example.org/raft-paper","Text":"Raft paper - a consensus protocol"},
+  {"Topics":[
+    {"FirstURL":"https://example.org/nested","Text":"Nested topic"}
+  ]}
+ ]}
+"#
+
+const WIBY: str = r#"
+[
+ {"URL":"https://example.org/a","Title":"Example A","Snippet":"An <b>independent</b> page."},
+ {"URL":"https://example.org/b","Title":"","Snippet":"Untitled"}
+]
+"#
+
+const UNIX_SE: str = r#"
+{"items":[
+ {"title":"curl: --proto =https","link":"https://unix.stackexchange.com/questions/1/curl-proto","score":42,"answer_count":3,"is_answered":true,"tags":["curl","https"]}
+]}
+"#
+
+const ARCHWIKI: str = r#"
+{"query":{"search":[
+ {"title":"Curl","snippet":"<span class=\"searchmatch\">curl</span> is a command-line tool","wordcount":123},
+ {"title":"Bubblewrap","snippet":"sandbox","wordcount":45}
+]}}
+"#
+
+const GITHUB_ISSUES_NOISE: str = r#"
+{"items":[
+ {"title":"Fix crash in parser","html_url":"https://github.com/x/y/issues/1","state":"open","created_at":"2024-01-01T00:00:00Z","body":"details"},
+ {"title":"chore(deps): bump serde from 1.0 to 1.1","html_url":"https://github.com/x/y/pull/2","pull_request":{},"state":"open","created_at":"2024-01-01T00:00:00Z"},
+ {"title":"Bump foo to 2.0","html_url":"https://github.com/x/y/pull/3","pull_request":{},"state":"open","created_at":"2024-01-01T00:00:00Z"},
+ {"title":"Dependabot alerts cleanup","html_url":"https://github.com/x/y/pull/4","pull_request":{},"state":"open","created_at":"2024-01-01T00:00:00Z"},
+ {"title":"Renovate config update","html_url":"https://github.com/x/y/pull/5","pull_request":{},"state":"open","created_at":"2024-01-01T00:00:00Z"}
+]}
+"#
+
+const OPENALEX_TRIM: str = r#"
+{"results":[{"id":"https://openalex.org/W1","doi":"https://doi.org/10.48550/arXiv.2501.12948","title":"DeepSeek R1 GRPO reinforcement learning","publication_year":2025,"cited_by_count":10,"primary_location":{"source":{"display_name":"arXiv"},"landing_page_url":"https://arxiv.org/abs/2501.12948"},"authorships":[{"author":{"display_name":"Ada Lovelace"}}]}]}
+"#
+
+test "ddg-instant parses abstract and nested related topics" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_ddg_instant(DDG, 8u64, mut hits)
+    assert hits.len() == 3u64
+    assert hits[0u64].source == "ddg-instant"
+    assert hits[0u64].title == "Raft (algorithm)"
+    assert hits[0u64].urls[0u64] == "https://raft.github.io/"
+    assert !hits[0u64].snippet.contains("<b>")
+    assert hits[1u64].urls[0u64] == "https://example.org/raft-paper"
+    assert hits[2u64].urls[0u64] == "https://example.org/nested"
+    let capped: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_ddg_instant(DDG, 1u64, mut capped)
+    assert capped.len() == 1u64
+    let junk: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_ddg_instant("not json", 8u64, mut junk)
+    assert junk.is_empty()
+}
+
+test "wiby parses its JSON array of URL, Title and Snippet" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_wiby(WIBY, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "wiby"
+    assert hits[0u64].title == "Example A"
+    assert hits[0u64].urls[0u64] == "https://example.org/a"
+    assert !hits[0u64].snippet.contains("<b>")
+    assert hits[1u64].title == "https://example.org/b"
+}
+
+test "unix-se parses StackExchange rows with the unix-se source" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_unix_se(UNIX_SE, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].source == "unix-se"
+    assert hits[0u64].title == "curl: --proto =https"
+    assert hits[0u64].urls[0u64] == "https://unix.stackexchange.com/questions/1/curl-proto"
+    assert hits[0u64].meta.contains("42 votes")
+    assert hits[0u64].meta.contains("accepted")
+}
+
+test "archwiki parses MediaWiki search rows" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_archwiki(ARCHWIKI, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "archwiki"
+    assert hits[0u64].title == "Curl"
+    assert hits[0u64].urls[0u64] == "https://wiki.archlinux.org/title/Curl"
+    assert !hits[0u64].snippet.contains("<span")
+    assert hits[1u64].urls[0u64] == "https://wiki.archlinux.org/title/Bubblewrap"
+}
+
+test "openalex trimmed select payload reads the title field" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_openalex(OPENALEX_TRIM, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].title == "DeepSeek R1 GRPO reinforcement learning"
+    assert hits[0u64].urls.contains("https://arxiv.org/abs/2501.12948")
+    assert hits[0u64].meta.contains("2025")
+    assert hits[0u64].meta.contains("10 citations")
+}
+
+test "github-repos has its own weight and dependency-bot PRs are filtered" {
+    assert blood_search.sources.engine_weight("github-repos") == 21u64
+    assert blood_search.sources.engine_weight("github") == 21u64
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_github_issues(GITHUB_ISSUES_NOISE, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].title == "Fix crash in parser"
+    assert blood_search.sources.is_dep_noise("chore(deps): update lockfile")
+    assert blood_search.sources.is_dep_noise("Bump tokio to 1.40")
+    assert blood_search.sources.is_dep_noise("[dependabot] bump x")
+    assert blood_search.sources.is_dep_noise("Renovate: pin action")
+    assert !blood_search.sources.is_dep_noise("Fix crash in parser")
+}
+
+// ---------------------------------------------------------------- ranking quality
+
+test "word-boundary matching rejects substring coincidences" {
+    assert !blood_search.sources.token_matches("internet", "net")
+    assert blood_search.sources.token_matches("net tools", "net")
+    assert !blood_search.sources.token_matches("curls", "curl")
+    assert blood_search.sources.token_matches("curl --proto", "curl")
+    assert !blood_search.sources.token_matches("border", "order")
+    assert blood_search.sources.token_matches("sqlite-fts5-bm25", "fts5")
+    // Relevance uses the same boundary rule: no overlap means zero boost.
+    let net_tokens = blood_search.sources.query_tokens("net")
+    assert blood_search.sources.relevance_boost(net_tokens.clone(), "Internet", "", "") == 0u64
+    assert blood_search.sources.relevance_boost(net_tokens, "Net tools", "", "") > 0u64
+    let curl_tokens = blood_search.sources.query_tokens("curl")
+    assert blood_search.sources.relevance_boost(curl_tokens.clone(), "Curls", "", "") == 0u64
+    assert blood_search.sources.relevance_boost(curl_tokens, "curl --proto", "", "") > 0u64
+}
+
+test "technical symbols stay intact as tokens and boost exact matches" {
+    let tokens = blood_search.sources.query_tokens("--proto std::expected io_uring waitForResponse")
+    assert tokens.len() == 4u64
+    assert tokens.contains("--proto")
+    assert tokens.contains("std::expected")
+    assert tokens.contains("io_uring")
+    assert tokens.contains("waitforresponse")
+    let flag = blood_search.sources.query_tokens("--proto")
+    let exact = blood_search.sources.relevance_boost(flag.clone(), "curl --proto =https", "", "")
+    let plain = blood_search.sources.relevance_boost(flag, "curl protocol", "", "")
+    assert exact > 0u64
+    assert plain == 0u64
+    // Exact phrase in the title outranks the same words scattered.
+    let phrase_tokens = blood_search.sources.query_tokens("sqlite fts5 bm25")
+    let ordered = blood_search.sources.relevance_boost(phrase_tokens.clone(), "SQLite FTS5 BM25 guide", "", "")
+    let scattered = blood_search.sources.relevance_boost(phrase_tokens, "BM25 guide to sqlite and fts5", "", "")
+    assert ordered > scattered
+}
+
+test "low coverage on a multi-term query is strongly penalised" {
+    let tokens = blood_search.sources.query_tokens("sqlite fts5 bm25")
+    assert blood_search.sources.matched_token_count(tokens, "SQLite", "https://example.org/sqlite", "") == 1u64
+    let single: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    single.push(hit("wikipedia", "SQLite", "https://example.org/sqlite", ""))
+    let one_term = blood_search.sources.merge_hits(single, "sqlite", "general")
+    let partial: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    partial.push(hit("wikipedia", "SQLite", "https://example.org/sqlite", ""))
+    let multi = blood_search.sources.merge_hits(partial, "sqlite fts5 bm25", "general")
+    assert multi[0u64].score < one_term[0u64].score
+    // A hit matching every term still outranks the one-word coincidence.
+    let both: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    both.push(hit("hn", "SQLite FTS5 BM25 guide", "https://example.org/sqlite-fts5-bm25", "ranking"))
+    both.push(hit("wikipedia", "SQLite", "https://example.org/sqlite", ""))
+    let merged = blood_search.sources.merge_hits(both, "sqlite fts5 bm25", "general")
+    let rows = blood_search.sources.diversify(mut merged, 3u64, 2u64)
+    assert rows[0u64].engine == "hn"
+    assert rows[0u64].score > rows[1u64].score
+}
+
+// ---------------------------------------------------------------- dedup & diversity
+
+test "arXiv abs/pdf, arXiv DOI and normalized titles merge into one paper hit" {
+    let title = "DeepSeek R1 GRPO reinforcement learning"
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("arxiv", title, "https://arxiv.org/abs/2501.12948v1", "short"))
+    hits.push(hit("openalex", title, "https://doi.org/10.48550/arXiv.2501.12948", "a much richer abstract snippet"))
+    hits.push(hit("europepmc", title, "https://arxiv.org/pdf/2501.12948.pdf", "pdf"))
+    hits.push(hit("openalex", title, "https://openalex.org/W123", "another snippet"))
+    let rows = blood_search.sources.merge_hits(hits, "deepseek r1", "science")
+    assert rows.len() == 1u64
+    assert rows[0u64].url == "https://arxiv.org/abs/2501.12948v1"
+    assert rows[0u64].engines.contains("arxiv")
+    assert rows[0u64].engines.contains("openalex")
+    assert rows[0u64].engines.contains("europepmc")
+    assert rows[0u64].content == "a much richer abstract snippet"
+    // A PDF-first pair still prefers the arxiv.org/abs URL when it arrives second.
+    let pair: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    pair.push(hit("arxiv", "Short paper title", "https://arxiv.org/pdf/2501.55555.pdf", "pdf first"))
+    pair.push(hit("hn", "Short paper title", "https://arxiv.org/abs/2501.55555", "abs second"))
+    let merged = blood_search.sources.merge_hits(pair, "paper", "science")
+    assert merged.len() == 1u64
+    assert merged[0u64].url == "https://arxiv.org/abs/2501.55555"
+}
+
+test "the hard host cap and arXiv/DOI family cap hold" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    for i in 0..10u64 {
+        hits.push(hit("github", "repo ${i}", "https://github.com/x/repo${i}", "a repo"))
+    }
+    hits.push(hit("wikipedia", "One", "https://example.org/one", ""))
+    hits.push(hit("stackoverflow", "Two", "https://example.net/two", ""))
+    hits.push(hit("mdn", "Three", "https://example.com/three", ""))
+    let merged = blood_search.sources.merge_hits(hits, "", "general")
+    let rows = blood_search.sources.diversify(mut merged, blood_search.sources.HOST_CAP, 20u64)
+    let githubs: u64 = 0u64
+    for i in 0..rows.len() {
+        if blood_search.sources.host_of(rows[i].url.clone()) == "github.com" {
+            githubs = githubs + 1u64
+        }
+    }
+    assert githubs == 3u64
+    assert rows.len() == 6u64
+
+    // arXiv + DOI share a family cap of 4 once there are at least 6 hits in total.
+    let family: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    for i in 0..3u64 {
+        family.push(hit("arxiv", "p${i}", "https://arxiv.org/abs/2401.1000${i}", ""))
+        family.push(hit("crossref", "d${i}", "https://doi.org/10.1000/x${i}", ""))
+    }
+    family.push(hit("wikipedia", "w1", "https://example.org/w1", ""))
+    family.push(hit("hn", "w2", "https://example.net/w2", ""))
+    let merged_family = blood_search.sources.merge_hits(family, "", "science")
+    let capped = blood_search.sources.diversify(mut merged_family, blood_search.sources.HOST_CAP, 20u64)
+    let paper_family: u64 = 0u64
+    for i in 0..capped.len() {
+        let host = blood_search.sources.host_of(capped[i].url.clone())
+        if host == "arxiv.org" || host == "doi.org" { paper_family = paper_family + 1u64 }
+    }
+    assert paper_family == 4u64
+    assert capped.len() == 6u64
+
+    // Fewer than 6 total hits: the shared family cap is skipped.
+    let small: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    for i in 0..3u64 {
+        small.push(hit("arxiv", "p${i}", "https://arxiv.org/abs/2401.2000${i}", ""))
+    }
+    for i in 0..2u64 {
+        small.push(hit("crossref", "d${i}", "https://doi.org/10.1000/y${i}", ""))
+    }
+    let merged_small = blood_search.sources.merge_hits(small, "", "science")
+    let kept = blood_search.sources.diversify(mut merged_small, blood_search.sources.HOST_CAP, 20u64)
+    assert kept.len() == 5u64
+}
+
+// ---------------------------------------------------------------- cache, wire & compact
+
+test "search_tool cache keys separate category and limit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-variant")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
+        } {
+            let now = blood_search.util.now_epoch_s()
+            let kg = blood_search.cache.variant_key("search_web", "raft", "general", 5u64, false)
+            let ki = blood_search.cache.variant_key("search_web", "raft", "it", 5u64, false)
+            let kl = blood_search.cache.variant_key("search_web", "raft", "general", 8u64, false)
+            blood_search.cache.store_in(dir.clone(), kg, "general-5".clone(), now)
+            blood_search.cache.store_in(dir.clone(), ki, "it-5".clone(), now)
+            blood_search.cache.store_in(dir.clone(), kl, "general-8".clone(), now)
+            assert blood_search.sources.search_tool("search_web", "raft", 5u64, "general") == "general-5"
+            assert blood_search.sources.search_tool("search_web", "raft", 5u64, "it") == "it-5"
+            assert blood_search.sources.search_tool("search_web", "raft", 8u64, "general") == "general-8"
+        }
+    }
+}
+
+test "wire JSON reports unresponsive engines and WireResult tracks failure" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("arxiv", "Raft", "https://arxiv.org/abs/2401.1", "consensus"))
+    let json = blood_search.sources.render_wire_json_with(
+        "raft", hits, "general", 20u64, false, ["wiby".clone(), "crossref".clone()])
+    assert json.ends_with("],\"unresponsive_engines\":[\"wiby\",\"crossref\"]}")
+    let wr = blood_search.sources.WireResult {
+        json: json.clone(),
+        failed_all: false,
+        unresponsive: ["wiby".clone()],
+    }
+    assert !wr.failed_all
+    assert wr.unresponsive.len() == 1u64
+    assert wr.json == json
+}
+
+test "compact wire output trims category and single-engine engines, and titles are clean" {
+    let one: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    one.push(hit("arxiv", "<b>Raft</b> title", "https://arxiv.org/abs/2401.9", "consensus"))
+    let full = blood_search.sources.render_wire_json_with("raft", one.clone(), "general", 20u64, false, Vec.new())
+    assert full.contains("\"category\":\"general\"")
+    assert full.contains("\"engines\":[\"arxiv\"]")
+    let compact = blood_search.sources.render_wire_json_with("raft", one, "general", 20u64, true, Vec.new())
+    assert !compact.contains("\"category\"")
+    assert !compact.contains("\"engines\"")
+    assert compact.contains("\"title\":\"Raft title\"")
+    // Two engines keep the engines list even in compact mode.
+    let two: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    two.push(hit("arxiv", "Raft paper", "https://arxiv.org/abs/2401.8", "consensus"))
+    two.push(hit("hn", "Raft paper", "https://arxiv.org/abs/2401.8?utm_source=hn", ""))
+    let both = blood_search.sources.render_wire_json_with("raft", two, "general", 20u64, true, Vec.new())
+    assert both.contains("\"engines\":[\"arxiv\",\"hn\"]")
+    assert !both.contains("\"category\"")
+}
+
+
+test "collect_tracked_bodies only flags .None as unresponsive, not 0-hit 200s" {
+    let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
+    ups.push(blood_search.fetch.Upstream { engine: "wiby", url: "https://wiby.me/json/?q=raft", accept: "application/json", budget_ms: 2500u64 })
+    ups.push(blood_search.fetch.Upstream { engine: "wikipedia", url: "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=4&srsearch=raft", accept: "application/json", budget_ms: 2500u64 })
+    ups.push(blood_search.fetch.Upstream { engine: "ddg-instant", url: "https://api.duckduckgo.com/?q=raft&format=json", accept: "application/json", budget_ms: 2500u64 })
+    let bodies: Vec<Option<str>> = Vec.new()
+    // Healthy HTTP 200 bodies that legitimately contain zero hits.
+    bodies.push(.Some("[]".clone()))
+    bodies.push(.Some("{\"query\":{\"search\":[]}}".clone()))
+    // Network error / timeout / non-200 is the only unresponsive signal.
+    bodies.push(.None)
+    let (hits, unresponsive) = blood_search.sources.collect_tracked_bodies(ups, bodies, 4u64)
+    assert hits.is_empty()
+    assert unresponsive.len() == 1u64
+    assert unresponsive[0u64] == "ddg-instant"
 }

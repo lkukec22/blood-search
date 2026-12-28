@@ -54,6 +54,8 @@ test "limits are clamped to the documented defaults and caps" {
     assert blood_search.fetch.clamp_limit(5u64) == 5u64
     assert blood_search.fetch.clamp_limit(99u64) == 15u64
     assert blood_search.fetch.clamp_max_chars(0u64) == 12000u64
+    assert blood_search.fetch.clamp_max_chars(1u64) == 500u64
+    assert blood_search.fetch.clamp_max_chars(499u64) == 500u64
     assert blood_search.fetch.clamp_max_chars(500u64) == 500u64
     assert blood_search.fetch.clamp_max_chars(99_999u64) == 24000u64
 }
@@ -240,6 +242,7 @@ test "search upstreams introduce themselves with a descriptive user agent" {
     // Wikipedia answers 429 to a generic agent and 200 in ~175 ms to this one.
     assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.1 (+https://github.com/lkukec22/blood-search)"
     assert blood_search.fetch.DEFAULT_USER_AGENT.starts_with("blood-search/")
+    assert blood_search.fetch.SERVER_VERSION == "0.1.0"
 }
 
 test "fast and scholarly search budgets are pinned" {
@@ -388,9 +391,11 @@ test "search server answers initialize, tools/list, ping and tool validation" {
         ) ?? ""
         assert ping.contains("\"result\":{}")
 
-        // Blank and non-JSON lines are ignored rather than answered with garbage.
+        // Blank lines are ignored; malformed JSON gets a JSON-RPC parse error, never garbage.
         assert blood_search.rpc.handle_rpc_line("   ").is_none()
-        assert blood_search.rpc.handle_rpc_line("not json").is_none()
+        let bad_json = blood_search.rpc.handle_rpc_line("not json") ?? ""
+        assert bad_json.contains("\"error\"")
+        assert bad_json.contains("-32700")
         // A notification (no id) needs no reply.
         assert blood_search.rpc.handle_rpc_line(
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
@@ -408,20 +413,20 @@ test "search tool calls validate arguments before any upstream request" {
         let missing_query = blood_search.rpc.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"search_papers","arguments":{}}}"#
         ) ?? ""
-        assert missing_query.contains("\"isError\":true")
+        assert missing_query.contains("\"error\"")
         assert missing_query.contains("query is required")
 
         // search_web validates its query too, before any upstream is asked.
         let web_missing = blood_search.rpc.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"search_web","arguments":{}}}"#
         ) ?? ""
-        assert web_missing.contains("\"isError\":true")
+        assert web_missing.contains("\"error\"")
         assert web_missing.contains("query is required")
 
         let missing_url = blood_search.rpc.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"fetch_smart","arguments":{}}}"#
         ) ?? ""
-        assert missing_url.contains("\"isError\":true")
+        assert missing_url.contains("\"error\"")
         assert missing_url.contains("url is required")
 
         // SSRF: a private target is refused inside the tool, before curl ever runs.
@@ -441,7 +446,7 @@ test "search tool calls validate arguments before any upstream request" {
             r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"rm_rf","arguments":{}}}"#
         ) ?? ""
         assert unknown.contains("Unknown tool: rm_rf")
-        assert unknown.contains("\"error\"")
+        assert unknown.contains("\"isError\":true")
     }
 }
 
@@ -521,5 +526,188 @@ test "search_wire_json_in serves a cached searxng body without any fan-out" {
         // A cache hit costs no network at all and returns the stored envelope unchanged.
         assert blood_search.rpc.search_wire_json_in("raft", 20u64, "general", false, dir.clone()) == body
         assert blood_search.cache.lookup_in(dir, key, blood_search.util.now_epoch_s()) == .Some(body)
+    }
+}
+
+test "ssrf guard refuses obfuscated hostnames and non-public IP forms" {
+    // Trailing dots are normalized, so localhost. and private IPv4. stay blocked.
+    assert blood_search.fetch.url_problem("http://localhost./").is_some()
+    assert blood_search.fetch.url_problem("http://localhost.:8080/").is_some()
+    assert blood_search.fetch.url_problem("http://api.localhost./x").is_some()
+    assert blood_search.fetch.url_problem("http://127.0.0.1./").is_some()
+    // Empty labels are rejected.
+    assert blood_search.fetch.url_problem("http://example..com/").is_some()
+    assert blood_search.fetch.url_problem("http://.example.com/").is_some()
+    // Hex, octal and short/decimal integer IPv4 encodings are refused.
+    assert blood_search.fetch.url_problem("http://0x7f.0.0.1/").is_some()
+    assert blood_search.fetch.url_problem("http://0x7f000001/").is_some()
+    assert blood_search.fetch.url_problem("http://0177.0.0.1/").is_some()
+    assert blood_search.fetch.url_problem("http://012.0.0.1/").is_some()
+    assert blood_search.fetch.url_problem("http://127.1/").is_some()
+    assert blood_search.fetch.url_problem("http://2130706433/").is_some()
+    // IPv6 literals, including mapped/loopback/unspecified/link-local/unique-local, are refused.
+    assert blood_search.fetch.url_problem("http://[::1]/").is_some()
+    assert blood_search.fetch.url_problem("http://[::]/").is_some()
+    assert blood_search.fetch.url_problem("http://[::ffff:127.0.0.1]/").is_some()
+    assert blood_search.fetch.url_problem("http://[fe80::1]/").is_some()
+    assert blood_search.fetch.url_problem("http://[fc00::1]/").is_some()
+    assert blood_search.fetch.url_problem("http://[fd12::1]/").is_some()
+    assert blood_search.fetch.url_problem("http://[ff02::1]/").is_some()
+    // Every non-public IPv4 range stays blocked.
+    assert blood_search.fetch.url_problem("http://0.1.2.3/").is_some()
+    assert blood_search.fetch.url_problem("http://100.64.0.1/").is_some()
+    assert blood_search.fetch.url_problem("http://100.127.255.255/").is_some()
+    assert blood_search.fetch.url_problem("http://224.0.0.1/").is_some()
+    assert blood_search.fetch.url_problem("http://240.0.0.1/").is_some()
+    assert blood_search.fetch.url_problem("http://255.255.255.255/").is_some()
+    // A trailing dot on a genuinely public host is harmless after normalization.
+    assert blood_search.fetch.url_problem("https://example.com./doc").is_none()
+    assert blood_search.fetch.url_problem("http://8.8.8.8/").is_none()
+}
+
+test "ip_problem classifies resolved public and non-public addresses" {
+    assert blood_search.fetch.ip_problem("127.0.0.1").is_some()
+    assert blood_search.fetch.ip_problem("10.0.0.1").is_some()
+    assert blood_search.fetch.ip_problem("172.16.0.1").is_some()
+    assert blood_search.fetch.ip_problem("172.31.255.255").is_some()
+    assert blood_search.fetch.ip_problem("192.168.1.1").is_some()
+    assert blood_search.fetch.ip_problem("169.254.169.254").is_some()
+    assert blood_search.fetch.ip_problem("100.64.0.1").is_some()
+    assert blood_search.fetch.ip_problem("0.0.0.0").is_some()
+    assert blood_search.fetch.ip_problem("::1").is_some()
+    assert blood_search.fetch.ip_problem("::").is_some()
+    assert blood_search.fetch.ip_problem("::ffff:127.0.0.1").is_some()
+    assert blood_search.fetch.ip_problem("::ffff:7f00:1").is_some()
+    assert blood_search.fetch.ip_problem("fe80::1%lo").is_some()
+    assert blood_search.fetch.ip_problem("fc00::1").is_some()
+    assert blood_search.fetch.ip_problem("fd12::1").is_some()
+    assert blood_search.fetch.ip_problem("ff02::1").is_some()
+    assert blood_search.fetch.ip_problem("0177.0.0.1").is_some()
+    assert blood_search.fetch.ip_problem("8.8.8.8").is_none()
+    assert blood_search.fetch.ip_problem("172.32.0.1").is_none()
+    assert blood_search.fetch.ip_problem("2606:2800:220:1:248:1893:25c8:1946").is_none()
+}
+
+test "sanitize_text strips ANSI escapes and control bytes" {
+    let dirty = "\x1b[31mred\x1b[0m\x07 text\n\tmore\x1b]0;title\x07"
+    let clean = blood_search.fetch.sanitize_text(dirty)
+    assert clean == "red text more"
+    assert !clean.contains("\x1b")
+    assert !clean.contains("\x07")
+    assert blood_search.fetch.sanitize_text("  a\t\tb  ") == "a b"
+    assert blood_search.fetch.sanitize_text("\x00\x01\x7fok") == "ok"
+    assert blood_search.fetch.sanitize_text("") == ""
+}
+
+test "html_to_text strips chrome, preserves structure and decodes entities" {
+    let html = r#"<!doctype html><html><head><style>.x{color:red}</style><script>alert('xss')</script></head><body><header>Site header</header><nav><a href="/">Home</a></nav><main><h1>Main &amp; Title</h1><p>Hello&nbsp;<b>world</b> &lt;tag&gt;.</p><h2>Section</h2><ul><li>First</li><li>Second &#x27;quoted&#x27;</li></ul><footer>Footer junk</footer><svg><path d="M0 0"/></svg><noscript>No JS</noscript></main></body></html>"#
+    let text = blood_search.fetch.html_to_text(html)
+    assert text.contains("# Main & Title")
+    assert text.contains("## Section")
+    assert text.contains("Hello world")
+    assert text.contains("- First")
+    assert text.contains("- Second 'quoted'")
+    assert !text.contains("alert")
+    assert !text.contains("color:red")
+    assert !text.contains("Site header")
+    assert !text.contains("Home")
+    assert !text.contains("Footer junk")
+    assert !text.contains("No JS")
+    assert !text.contains("<script")
+    assert !text.contains("<html")
+    assert text.contains("\n\n## Section")
+    // Encoded markup is decoded and stripped again: it can never become a live tag.
+    let encoded = blood_search.fetch.html_to_text("<p>safe &lt;script&gt;alert(1)&lt;/script&gt;</p>")
+    assert !encoded.contains("<script")
+    assert encoded.contains("safe")
+    // A stray unclosed tag cannot dump the rest of the document raw.
+    let unclosed = blood_search.fetch.html_to_text("before <script never closed")
+    assert !unclosed.contains("<script")
+}
+
+test "clean_html_snippet decodes entities and strips tags in both orders" {
+    assert blood_search.fetch.clean_html_snippet("<p>Hello <b>world</b></p>") == "Hello world"
+    assert blood_search.fetch.clean_html_snippet("It&#x27;s &lt;script&gt;alert(1)&lt;/script&gt; &amp; more") == "It's alert(1) & more"
+    assert blood_search.fetch.decode_entities("&#39; &#x27; &amp;lt; &lt;b&gt;") == "' ' &lt; <b>"
+    let json = r#"{"hits":[{"objectID":"1","title":"It&#x27;s <b>news</b>","url":"https://example.com/a","story_text":"<p>Don&#x27;t panic &amp; enjoy</p>"}]}"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_hn(json, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].title == "It's news"
+    assert hits[0u64].snippet == "Don't panic & enjoy"
+    let lob = r#"<a class="u-url" href="https://example.com/post" rel="ugc"><p>Raft &#x27;fast&#x27; &amp; &lt;b&gt;bold&lt;/b&gt;</p></a>"#
+    let lhits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_lobsters(lob, 8u64, mut lhits)
+    assert lhits.len() == 1u64
+    assert lhits[0u64].title == "Raft 'fast' & bold"
+    assert lhits[0u64].snippet == ""
+    assert lhits[0u64].snippet != "lobsters"
+}
+
+test "render_hits sanitizes titles, meta and snippets" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    let urls: Vec<str> = ["https://example.com/a"]
+    hits.push(blood_search.fetch.SearchHit {
+        source: "hn",
+        title: "\x1b[31mBad\x1b[0m\x07 title",
+        meta: "2019\x00 · 3 points",
+        snippet: "snip\x1b[1m pet\nline",
+        urls,
+    })
+    let text = blood_search.fetch.render_hits("search_blogs", "q", hits, Vec.new())
+    assert !text.contains("\x1b")
+    assert !text.contains("\x07")
+    assert text.contains("**Bad title**")
+    assert text.contains("snip pet line")
+}
+
+test "redirect locations resolve relative to the current URL" {
+    assert blood_search.fetch.resolve_url("https://example.com/a/b?x=1", "/c") == "https://example.com/c"
+    assert blood_search.fetch.resolve_url("https://example.com/a/b", "c") == "https://example.com/a/c"
+    assert blood_search.fetch.resolve_url("https://example.com/a/b", "../c") == "https://example.com/c"
+    assert blood_search.fetch.resolve_url("https://example.com/a", "//cdn.example.com/x") == "https://cdn.example.com/x"
+    assert blood_search.fetch.resolve_url("https://example.com/a?x=1", "?y=2") == "https://example.com/a?y=2"
+    assert blood_search.fetch.resolve_url("https://example.com/a", "http://other.test/z") == "http://other.test/z"
+}
+
+test "firecrawl is opt-in and rejects non-http base URLs" {
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("UNRELATED_VAR", "1")])?),
+        } {
+            assert blood_search.fetch.firecrawl_scrape("https://example.com").is_none()
+        }
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_FIRECRAWL_URL", "file:///etc/passwd")])?),
+        } {
+            assert blood_search.fetch.firecrawl_scrape("https://example.com").is_none()
+        }
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_FIRECRAWL_URL", "ftp://127.0.0.1:3002")])?),
+        } {
+            assert blood_search.fetch.firecrawl_scrape("https://example.com").is_none()
+        }
+    }
+}
+
+test "fetch_smart_at slices cached text from offset and clamps max_chars" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-fetchcache")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
+        } {
+            let url = "https://example.org/long"
+            let body = "0123456789abcdefghij"
+            blood_search.cache.put("fetch_smart", url, body.clone())
+            let out = blood_search.fetch.fetch_smart_at(url, 500u64, 4u64)
+            assert out.contains("final_url: ${url}")
+            assert out.contains("456789")
+            assert !out.contains("0123")
+            // The minimum max_chars is 500, so a 600-char page is never cut to 1 char.
+            let out0 = blood_search.fetch.fetch_smart_at(url, 1u64, 0u64)
+            assert out0.contains("0123456789")
+        }
     }
 }
