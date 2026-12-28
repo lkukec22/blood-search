@@ -590,11 +590,12 @@ pub fn curl_post_json(url: str, payload: str) -> Option<str> needs { std.sys.Pro
 }
 
 /// Bounded JSON POST for a search upstream (Exa MCP): same isolation as `curl_get_args` plus
-/// `Content-Type` and a caller-chosen `Accept` (SSE or JSON).
+/// `Content-Type` and a caller-chosen `Accept` (SSE or JSON). A non-empty `config_path` is passed
+/// as `-K <path>` so an API key never appears in curl's argv.
 pub fn curl_post_json_budget_args(
-    url: str, payload: str, accept: str, ua: str, connect_ms: u64, max_ms: u64
+    url: str, payload: str, accept: str, ua: str, connect_ms: u64, max_ms: u64, config_path: str
 ) -> Vec<str> {
-    [
+    let args: Vec<str> = [
         "-q",
         "-fsSL",
         "--compressed",
@@ -608,16 +609,60 @@ pub fn curl_post_json_budget_args(
         "-H", "Content-Type: application/json",
         "-H", "Accept: ${accept}",
         "-d", payload.clone(),
-        "--",
-        url.clone(),
     ]
+    if !config_path.is_empty() {
+        args.push("-K")
+        args.push(config_path.clone())
+    }
+    args.push("--")
+    args.push(url.clone())
+    args
+}
+
+fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn cleanup_curl_config(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    remove_file_quiet(path)
+}
+
+/// Write the key-bearing curl config as a fresh 0600 file; the caller removes it via `defer`.
+fn curl_key_config_write(key: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let path = "/tmp/blood-search-curl-${std.sys.Process.pid()}-${blood_search.util.rand_hex(8u64)}"
+    let fd = match try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path.clone()),
+        std.sys.OpenHow.ReadWriteCreateTrunc,
+        384u32,
+    ) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let config = exa_header_config(key)
+    let wrote = try { std.sys.Fs.write_all(fd, std.bytes.of_str(config))?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !wrote {
+        remove_file_quiet(path.clone())
+        return .None
+    }
+    .Some(path)
 }
 
 pub fn curl_post_json_budget(
-    url: str, payload: str, accept: str, ua: str, connect_ms: u64, max_ms: u64
-) -> Option<str> needs { std.sys.Process } {
+    url: str, payload: str, accept: str, ua: str, connect_ms: u64, max_ms: u64, api_key: str
+) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let config_path = if api_key.trim().is_empty() {
+        "".clone()
+    } else {
+        match curl_key_config_write(api_key.clone()) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+    };
+    defer cleanup_curl_config(config_path.clone())
     let body = curl_capture(
-        curl_post_json_budget_args(url, payload, accept, ua, connect_ms, max_ms),
+        curl_post_json_budget_args(url, payload, accept, ua, connect_ms, max_ms, config_path),
         guard_ns(max_ms),
     ) ?? ""
     if body.trim().is_empty() { return .None }
@@ -1734,6 +1779,31 @@ fn man_arch_descs(html: str) -> std.Map<str, str> {
     descs
 }
 
+fn man_arch_lang_suffix(ext: str) -> bool {
+    let e = blood_search.util.ascii_lower(ext)
+    if e == "ar" || e == "de" || e == "fr" || e == "es" || e == "ja" || e == "ko" { return true }
+    if e == "pl" || e == "pt" || e == "ru" || e == "zh" || e == "it" || e == "nl" { return true }
+    if e == "sv" || e == "tr" || e == "uk" || e == "ro" || e == "cs" || e == "da" { return true }
+    if e == "fi" || e == "hu" || e == "id" || e == "nb" || e == "sr" || e == "vi" { return true }
+    e == "zh_cn" || e == "zh_tw"
+}
+
+/// True for an English (or language-neutral) man.archlinux.org URL: `.en`, or a filename with no
+/// 2-letter translation suffix after the section number (`.1`, `.1p`); localized pages like
+/// `systemd.1.ar` or `systemd.1.de` are rejected.
+pub fn man_arch_english(url: str) -> bool {
+    let base = match try url.find("?") { .Ok(i) => url[0u64..i].clone(), .Err(_) => url.clone() }
+    let path = match try base.find("#") { .Ok(i) => base[0u64..i].clone(), .Err(_) => base.clone() }
+    let Some(slash) = last_slash(path.clone()) else { return false }
+    let file = path[(slash + 1u64)..].clone()
+    if file.is_empty() { return false }
+    if blood_search.util.ascii_lower(file.clone()).ends_with(".en") { return true }
+    let Some(dot) = last_index_of(file.clone(), ".".clone()) else { return true }
+    let ext = file[(dot + 1u64)..].clone()
+    if blood_search.util.ascii_lower(ext.clone()) == "en" { return true }
+    !man_arch_lang_suffix(ext)
+}
+
 /// Arch manual pages search HTML: one page-order pass over every `<a href="/man/...">` entry, with
 /// its `<dd>` description looked up from anywhere in the page. Exact matches like `curl(1)` sit in
 /// a top list without `<dd>`, so a description-first pass would skip them and fill the cap with
@@ -1746,6 +1816,7 @@ pub fn parse_man_archlinux(html: str, max: u64, mut out: Vec<SearchHit>) {
         let Some(e) = man_arch_next(rest.clone()) else { break }
         rest = e.next.clone()
         if e.url.is_empty() || e.title.is_empty() { continue }
+        if !man_arch_english(e.url.clone()) { continue }
         if out_has_url(out.clone(), e.url.clone()) { continue }
         let desc = match descs.lookup(e.url.clone()) {
             .Some(d) => d,
@@ -1960,59 +2031,28 @@ pub fn exa_api_key() -> str needs { std.sys.Env } {
     blood_search.util.env_or("EXA_API_KEY", "")
 }
 
-/// Never log or echo the key: it only ever becomes the `exaApiKey` query parameter.
-pub fn exa_url_with_key(key: str) -> str {
-    let k = key.trim().clone()
-    if k.is_empty() { return EXA_MCP_BASE.clone() }
-    "${EXA_MCP_BASE}?exaApiKey=${url_encode(k)}"
+/// The public MCP endpoint. The optional API key is never put in the URL or argv: it travels only
+/// in a private 0600 curl config file (`-K`), so `ps` and `/proc/<pid>/cmdline` never expose it.
+pub fn exa_url() -> str {
+    EXA_MCP_BASE.clone()
 }
 
-pub fn exa_url() -> str needs { std.sys.Env } {
-    exa_url_with_key(exa_api_key())
+/// The curl `-K` config body carrying the Exa API key as a header. CR, LF and `"` are stripped
+/// defensively so an env value can never break the quoted header or inject another curl option.
+pub fn exa_header_config(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 24u64)
+    let bytes = std.bytes.of_str(key.trim().clone())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 13u8 || b == 10u8 || b == 34u8 { continue }
+        out.push_byte(b)
+    }
+    let clean = out.to_str() ?? ""
+    "header = \"x-api-key: ${clean}\""
 }
 
 pub fn exa_payload(raw_q: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${json_str(raw_q)},\"numResults\":5,\"type\":\"fast\"}}}"
-}
-
-/// Read one `KEY=VALUE` entry from `/proc/self/environ`; used only by paths that cannot hold the
-/// `std.sys.Env` capability (the HTTP worker path, which receives its cache dir from `serve`).
-fn proc_env_value(key: str) -> str needs { std.sys.Fs } {
-    let bytes = match try std.sys.Fs.read("/proc/self/environ".clone()) {
-        .Ok(b) => b,
-        .Err(_) => return "",
-    }
-    let text = match try std.text.from_utf8(bytes) {
-        .Ok(t) => t,
-        .Err(_) => return "",
-    }
-    let needle = "${key}="
-    let at: u64 = 0u64
-    while at < text.len() {
-        let found = match try text.find_from(needle.clone(), at) {
-            .Ok(i) => i,
-            .Err(_) => break,
-        }
-        let entry_start = found == 0u64 || text.byte(found - 1u64) == 0u8
-        if entry_start {
-            let vstart = found + needle.len()
-            let end = vstart
-            while end < text.len() && text.byte(end) != 0u8 { end = end + 1u64 }
-            return text[vstart..end].clone()
-        }
-        at = found + needle.len()
-    }
-    "".clone()
-}
-
-pub fn exa_enabled_proc() -> bool needs { std.sys.Fs } {
-    exa_enabled_raw(proc_env_value("BLOOD_SEARCH_EXA"))
-}
-
-pub fn exa_url_proc() -> str needs { std.sys.Fs } {
-    let own = proc_env_value("BLOOD_SEARCH_EXA_KEY")
-    if !own.is_empty() { return exa_url_with_key(own) }
-    exa_url_with_key(proc_env_value("EXA_API_KEY"))
 }
 
 pub fn exa_cooldown_path(cache_dir: str) -> str {
@@ -2038,18 +2078,23 @@ pub fn mark_exa_cooldown(cache_dir: str, now_s: u64) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${now_s}"))? } catch { std.sys.IoError { .. } => () }
 }
 
-fn exa_body_rate_limited(low: str) -> bool {
-    if low.contains("\"iserror\":true") || low.contains("\"iserror\": true") { return true }
-    if low.contains("sign in to a free exa account") { return true }
-    if low.contains("too many requests") || low.contains("rate limit") { return true }
-    false
+fn exa_rate_limit_prose(text: str) -> bool {
+    let low = blood_search.util.ascii_lower(text)
+    low.contains("rate limit") || low.contains("too many requests")
+        || low.contains("sign in to a free exa account")
 }
 
 fn exa_value_is_error(v: std.json.Value) -> bool {
     if bool_field(v.clone(), "isError") { return true }
     if v.get_view("error").is_some() { return true }
     match v.get_view("result") {
-        .Some(r) => bool_field(r, "isError"),
+        .Some(r) => {
+            if bool_field(r.clone(), "isError") { return true }
+            match r.get_view("_meta") {
+                .Some(meta) => bool_field(meta, "ai.exa/rateLimited"),
+                .None => false,
+            }
+        },
         .None => false,
     }
 }
@@ -2210,11 +2255,11 @@ fn exa_sse_payloads(body: str, mut payloads: Vec<str>) -> i64 {
     status
 }
 
-/// Parse an Exa MCP `tools/call` reply (SSE `data:` frames or plain JSON). Returns `false` on a
-/// rate-limit/error reply and pushes zero hits, so rate-limit prose can never leak as a result.
+/// Parse an Exa MCP `tools/call` reply (SSE `data:` frames or plain JSON). Returns `false` only
+/// for a real JSON-RPC error, `result.isError`, `result._meta["ai.exa/rateLimited"]`, or
+/// rate-limit prose with zero `Title:`/`URL:` blocks — never for a valid hit whose snippet merely
+/// mentions "rate limit".
 pub fn parse_exa_mcp(body: str, max: u64, mut out: Vec<SearchHit>) -> bool {
-    let low = blood_search.util.ascii_lower(body.clone())
-    if exa_body_rate_limited(low) { return false }
     let payloads: Vec<str> = Vec.new()
     let parsed_ok = false
     let trimmed = body.trim().clone()
@@ -2231,10 +2276,13 @@ pub fn parse_exa_mcp(body: str, max: u64, mut out: Vec<SearchHit>) -> bool {
     }
     if payloads.is_empty() {
         if parsed_ok { return true }
-        if !body.contains("Title:") { return false }
+        if !body.contains("Title:") && !body.contains("URL:") { return false }
         payloads.push(body.clone())
     }
-    parse_exa_blocks(std.text.join(payloads, "\n"), max, mut out)
+    let joined = std.text.join(payloads, "\n")
+    let has_blocks = joined.contains("Title:") || joined.contains("URL:")
+    if !has_blocks && exa_rate_limit_prose(joined.clone()) { return false }
+    parse_exa_blocks(joined, max, mut out)
     true
 }
 
@@ -2278,18 +2326,22 @@ pub struct Upstream {
     pub budget_ms: u64,
     /// Empty means a bounded GET; non-empty is a JSON POST body (Exa MCP).
     pub post_body: str,
+    /// Optional API key for this upstream, passed to curl only via a private 0600 `-K` config.
+    pub api_key: str = "",
 }
 
 /// Run every upstream at once (`std.tasks.par_map`), so a query costs the slowest single call
 /// instead of their sum. Bodies keep request order; a dead source is simply `None` and never fails
 /// the call.
-pub fn fan_out(upstreams: Vec<Upstream>, ua: str) -> Vec<Option<str>> needs { std.sys.Process, std.tasks.Tasks } {
+pub fn fan_out(upstreams: Vec<Upstream>, ua: str) -> Vec<Option<str>>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     std.tasks.par_map(upstreams, |u| {
         if u.post_body.is_empty() {
             curl_get(u.url.clone(), u.accept.clone(), ua.clone(), SEARCH_CONNECT_MS, u.budget_ms)
         } else {
             curl_post_json_budget(
-                u.url.clone(), u.post_body.clone(), u.accept.clone(), ua.clone(), SEARCH_CONNECT_MS, u.budget_ms
+                u.url.clone(), u.post_body.clone(), u.accept.clone(), ua.clone(),
+                SEARCH_CONNECT_MS, u.budget_ms, u.api_key.clone()
             )
         }
     })

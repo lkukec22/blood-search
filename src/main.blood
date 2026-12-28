@@ -233,12 +233,13 @@ pub fn search_is_cached(p: SearchArgs) -> bool needs { std.sys.Env, std.sys.Fs, 
     let Some(dir) = blood_search.cache.dir_path() else { return false }
     let q = p.query.trim().clone()
     let cat = blood_search.sources.normalize_category(p.category.clone())
+    let key_cat = blood_search.sources.exa_variant_category(cat, blood_search.fetch.exa_enabled())
     let now = blood_search.util.now_epoch_s()
     if p.json {
         let key = blood_search.cache.variant_key(
             "search_all",
             q.clone(),
-            cat,
+            key_cat,
             clamp_limit(p.limit),
             p.compact,
         )
@@ -246,7 +247,7 @@ pub fn search_is_cached(p: SearchArgs) -> bool needs { std.sys.Env, std.sys.Fs, 
     }
     let cap = std.num.min(clamp_limit(p.limit), blood_search.fetch.MAX_LIMIT)
     let n = blood_search.fetch.clamp_limit(cap)
-    let key = blood_search.cache.variant_key("search_web", q, cat, n, false)
+    let key = blood_search.cache.variant_key("search_web", q, key_cat, n, false)
     blood_search.cache.lookup_in(dir, key, now).is_some()
 }
 

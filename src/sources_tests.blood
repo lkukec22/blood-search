@@ -858,9 +858,11 @@ test "wire JSON reports unresponsive engines and WireResult tracks failure" {
     let wr = blood_search.sources.WireResult {
         json: json.clone(),
         failed_all: false,
+        degraded: false,
         unresponsive: ["wiby".clone()],
     }
     assert !wr.failed_all
+    assert !wr.degraded
     assert wr.unresponsive.len() == 1u64
     assert wr.json == json
 }
@@ -1277,7 +1279,9 @@ test "Exa upstream is default-on, disableable, key-aware and skipped during cool
             for i in 0..ups.len() {
                 if ups[i].engine == "exa" {
                     found = true
-                    assert ups[i].url == "https://mcp.exa.ai/mcp?exaApiKey=right-key"
+                    assert ups[i].url == "https://mcp.exa.ai/mcp"
+                    assert !ups[i].url.contains("right-key")
+                    assert ups[i].api_key == "right-key"
                     assert ups[i].accept.contains("text/event-stream")
                     assert ups[i].post_body.contains("\"name\":\"web_search_exa\"")
                 }

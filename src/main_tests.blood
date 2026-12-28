@@ -261,6 +261,7 @@ test "rpc wire finishing propagates unresponsive_engines and skips caching failu
         let res = blood_search.sources.WireResult {
             json: json.clone(),
             failed_all: true,
+            degraded: true,
             unresponsive: ["wiby".clone()],
         }
         let key = blood_search.cache.variant_key("search_all", "raft", "general", 20u64, false)
@@ -271,12 +272,25 @@ test "rpc wire finishing propagates unresponsive_engines and skips caching failu
         let empty = blood_search.sources.WireResult {
             json: json.clone(),
             failed_all: false,
+            degraded: false,
             unresponsive: ["wiby".clone()],
         }
         let key2 = blood_search.cache.variant_key("search_all", "raft", "it", 20u64, false)
         let out2 = blood_search.rpc.finish_wire_json(dir.clone(), key2.clone(), now, empty)
         assert out2.contains("\"results\":[]")
         assert blood_search.cache.lookup_in(dir.clone(), key2, now).is_none()
+        // A heavily degraded partial outage is also not frozen in the cache.
+        let degraded_json = "{\"query\":\"raft\",\"results\":[{\"title\":\"Raft\",\"url\":\"https://example.org/raft\",\"content\":\"consensus\",\"engine\":\"arxiv\"}],\"unresponsive_engines\":[\"a\",\"b\",\"c\"]}"
+        let degraded = blood_search.sources.WireResult {
+            json: degraded_json.clone(),
+            failed_all: false,
+            degraded: true,
+            unresponsive: ["a".clone(), "b".clone(), "c".clone()],
+        }
+        let key_deg = blood_search.cache.variant_key("search_all", "raft", "general", 20u64, false)
+        let out_deg = blood_search.rpc.finish_wire_json(dir.clone(), key_deg.clone(), now, degraded)
+        assert out_deg == degraded_json
+        assert blood_search.cache.lookup_in(dir.clone(), key_deg, now).is_none()
         // A non-empty healthy result is cached and still carries its engine list.
         let one: Vec<blood_search.fetch.SearchHit> = Vec.new()
         one.push(blood_search.fetch.SearchHit {
@@ -293,6 +307,7 @@ test "rpc wire finishing propagates unresponsive_engines and skips caching failu
         let good = blood_search.sources.WireResult {
             json: good_json.clone(),
             failed_all: false,
+            degraded: false,
             unresponsive: ["wiby".clone()],
         }
         let key3 = blood_search.cache.variant_key("search_all", "raft", "blogs", 20u64, false)

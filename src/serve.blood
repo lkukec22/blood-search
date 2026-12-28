@@ -48,6 +48,9 @@ pub struct ServeCfg {
     pub canned_json: str,
     pub limit: u64,
     pub io_timeout_s: u64 = 5u64,
+    /// Resolved once at startup in `run`; worker threads never read the environment.
+    pub exa_enabled: bool = true,
+    pub exa_key: str = "",
 }
 
 // ---------------------------------------------------------------- bind addresses
@@ -389,9 +392,28 @@ pub fn answer(
     compact: bool,
     cache_dir: str,
     ua: str,
+    exa_enabled: bool,
+    exa_key: str,
 ) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    answer_with_canned(mem, query, category, limit, compact, cache_dir, ua, "")
+    answer_with_canned(mem, query, category, limit, compact, cache_dir, ua, "", exa_enabled, exa_key)
+}
+
+/// One answer body plus whether it may be stored in the RAM tier: canned test bodies are checked
+/// by shape, live fan-outs report failure/degradation from their tracked result.
+fn resolve_body(
+    query: str, n: u64, cat: str, compact: bool, cache_dir: str, ua: str,
+    canned: str, exa_enabled: bool, exa_key: str
+) -> (str, bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if !canned.is_empty() {
+        let body = canned.clone()
+        let cacheable = cacheable_body(body.clone())
+        return (body, cacheable)
+    }
+    blood_search.rpc.search_wire_json_ua_res(
+        query, n, cat, compact, cache_dir, ua, exa_enabled, exa_key
+    )
 }
 
 /// `answer` with an optional canned test body; still applies the cache tiers and single-flight.
@@ -404,11 +426,13 @@ pub fn answer_with_canned(
     cache_dir: str,
     ua: str,
     canned: str,
+    exa_enabled: bool,
+    exa_key: str,
 ) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let cat = blood_search.sources.normalize_category(category)
-    let n = blood_search.sources.clamp_wire_limit(limit)
-    let key = blood_search.cache.variant_key("search_all", query.trim().clone(), cat.clone(), n, compact)
+    let (cat, n, key) = blood_search.sources.wire_key_parts(
+        query.clone(), category, limit, compact, exa_enabled
+    )
     let now_s = blood_search.util.now_epoch_s()
     let cache_on = !cache_dir.is_empty()
     if cache_on {
@@ -447,12 +471,11 @@ pub fn answer_with_canned(
                 },
             }
         }
-        let body = if !canned.is_empty() {
-            canned.clone()
-        } else {
-            blood_search.rpc.search_wire_json_ua(query, n, cat, compact, cache_dir.clone(), ua.clone())
-        }
-        if cache_on && cacheable_body(body.clone()) {
+        let (body, cacheable) = resolve_body(
+            query.clone(), n, cat.clone(), compact, cache_dir.clone(), ua.clone(),
+            canned.clone(), exa_enabled, exa_key.clone()
+        )
+        if cache_on && cacheable {
             mem_store(mem, key, body.clone(), blood_search.util.now_epoch_s())
         }
         return body
@@ -461,12 +484,10 @@ pub fn answer_with_canned(
     // before `inflight_finish`, the defer aborts the flight row instead of leaving a zombie.
     let finished = false
     defer abort_unfinished(mut finished, mem, key.clone())
-    let body = if !canned.is_empty() {
-        canned.clone()
-    } else {
-        blood_search.rpc.search_wire_json_ua(query, n, cat, compact, cache_dir.clone(), ua.clone())
-    }
-    if cache_on && cacheable_body(body.clone()) {
+    let (body, cacheable) = resolve_body(
+        query, n, cat, compact, cache_dir, ua, canned, exa_enabled, exa_key
+    )
+    if cache_on && cacheable {
         mem_store(mem, key.clone(), body.clone(), blood_search.util.now_epoch_s())
     }
     std.sync.Shared.with_mutex(mem, |mut cache| {
@@ -551,10 +572,14 @@ pub fn route(
     let n = std.num.parse_u64(limit) ?? cfg.limit
     let compact = is_on(query_param(req.query.clone(), "compact"))
     let body = if cfg.canned_json.is_empty() {
-        answer(mem, q, cats, n, compact, cfg.cache_dir.clone(), cfg.user_agent.clone())
+        answer(
+            mem, q, cats, n, compact, cfg.cache_dir.clone(), cfg.user_agent.clone(),
+            cfg.exa_enabled, cfg.exa_key.clone()
+        )
     } else {
         answer_with_canned(
-            mem, q, cats, n, compact, cfg.cache_dir.clone(), cfg.user_agent.clone(), cfg.canned_json.clone()
+            mem, q, cats, n, compact, cfg.cache_dir.clone(), cfg.user_agent.clone(),
+            cfg.canned_json.clone(), cfg.exa_enabled, cfg.exa_key.clone()
         )
     }
     finish_head(json_response(200u16, body), req.method)
@@ -771,6 +796,8 @@ pub fn run(bind_spec: str) -> u8
         canned_json: "",
         limit: DEFAULT_LIMIT,
         io_timeout_s: 5u64,
+        exa_enabled: blood_search.fetch.exa_enabled(),
+        exa_key: blood_search.fetch.exa_api_key(),
     }
     std.sys.Stdio.eprintln("[blood-search] serve on http://${std.text.join(usable, ", ")} (${cfg.workers} workers, ${blood_search.sources.timeout_s_for("general")}-${blood_search.sources.timeout_s_for("science")}s upstream budget, cache ${cfg.cache_dir})")
     serve(usable, cfg)

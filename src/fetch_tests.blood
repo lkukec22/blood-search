@@ -1014,6 +1014,27 @@ test "man.archlinux keeps a top exact match with its later <dd> description at i
     assert hits[2u64].snippet == "git-worktree - manage multiple working trees"
 }
 
+test "man.archlinux skips localized translations and keeps English systemd(1)" {
+    let html = r#"
+<dl>
+  <dt><a href="/man/core/systemd/systemd.1.ar">systemd(1)</a> [ar]</dt>
+  <dt><a href="/man/core/systemd/systemd.1.de">systemd(1)</a> [de]</dt>
+  <dt><a href="/man/core/systemd/systemd.1.en">systemd(1)</a> [en]</dt>
+  <dd><b>systemd</b> - system and service manager</dd>
+</dl>
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_man_archlinux(html, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].urls[0u64] == "https://man.archlinux.org/man/core/systemd/systemd.1.en"
+    assert hits[0u64].snippet == "systemd - system and service manager"
+    assert blood_search.fetch.man_arch_english("https://man.archlinux.org/man/core/systemd/systemd.1.en")
+    assert blood_search.fetch.man_arch_english("https://man.archlinux.org/man/core/systemd/systemd.1")
+    assert !blood_search.fetch.man_arch_english("https://man.archlinux.org/man/core/systemd/systemd.1.ar")
+    assert !blood_search.fetch.man_arch_english("https://man.archlinux.org/man/core/systemd/systemd.1.de")
+    assert !blood_search.fetch.man_arch_english("https://man.archlinux.org/man/core/systemd/systemd.1.zh_CN")
+}
+
 test "Exa MCP parser handles SSE and plain JSON blocks with clean fields" {
     let plain = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Title: Raft\tConsensus\nAuthor: Ada Lovelace\nPublished Date: 2014-05-01T00:00:00Z\nURL: https://example.org/raft\nText: Raft is a consensus algorithm for replicated logs.\n\nTitle: Bad URL\nURL: javascript:alert(1)\nText: ignored"}]}}"#
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
@@ -1052,12 +1073,36 @@ test "Exa MCP parser rejects rate limits and errors without leaking text as a hi
     let garbage: Vec<blood_search.fetch.SearchHit> = Vec.new()
     assert !blood_search.fetch.parse_exa_mcp("not json at all", 8u64, mut garbage)
     assert garbage.is_empty()
+
+    let rpc_err = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rate limited"}}"#
+    let rpc_hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    assert !blood_search.fetch.parse_exa_mcp(rpc_err, 8u64, mut rpc_hits)
+    let meta_err = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":false,"_meta":{"ai.exa/rateLimited":true},"content":[{"type":"text","text":"Title: X\nURL: https://example.org/x\nText: y"}]}}"#
+    let meta_hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    assert !blood_search.fetch.parse_exa_mcp(meta_err, 8u64, mut meta_hits)
 }
 
-test "Exa URL, payload, enable switch and 60-second cooldown marker" {
-    assert blood_search.fetch.exa_url_with_key("") == "https://mcp.exa.ai/mcp"
-    assert blood_search.fetch.exa_url_with_key("sk-test") == "https://mcp.exa.ai/mcp?exaApiKey=sk-test"
-    assert blood_search.fetch.exa_url_with_key("a b&c") == "https://mcp.exa.ai/mcp?exaApiKey=a%20b%26c"
+test "Exa MCP keeps a valid hit whose snippet mentions rate limit" {
+    let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: API Rate Limiting Best Practices\\nURL: https://example.com/rate-limit\\nText: How to implement a rate limit with token buckets\"}]}}\n\n"
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    assert blood_search.fetch.parse_exa_mcp(sse, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].title == "API Rate Limiting Best Practices"
+    assert hits[0u64].urls[0u64] == "https://example.com/rate-limit"
+    assert hits[0u64].snippet.contains("rate limit")
+}
+
+test "Exa URL, key header config, payload, enable switch and 60-second cooldown marker" {
+    let url = blood_search.fetch.exa_url()
+    assert url == "https://mcp.exa.ai/mcp"
+    assert !url.contains("exaApiKey")
+    assert !url.contains("sk-")
+    assert blood_search.fetch.exa_header_config("sk-test") == "header = \"x-api-key: sk-test\""
+    let cfg = blood_search.fetch.exa_header_config("abc\r\ndef\"ghi")
+    assert cfg == "header = \"x-api-key: abcdefghi\""
+    assert !cfg.contains("\r")
+    assert !cfg.contains("\n")
+    assert !cfg.contains("\"x-api-key: abc\"")
     let payload = blood_search.fetch.exa_payload("raft \"consensus\"")
     assert payload.contains("\"name\":\"web_search_exa\"")
     assert payload.contains("\"numResults\":5")

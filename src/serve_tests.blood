@@ -484,7 +484,7 @@ test "a hot entry answers /search from RAM before any disk or network" {
         assert blood_search.serve.mem_hit(mem, key.clone(), now_s) == .Some("HOT")
         // The answer path rebuilds the same key from the request, so the hot body wins before any
         // disk read or upstream call (caching is enabled by a non-empty cache_dir).
-        assert blood_search.serve.answer(mem, "raft", "SCIENCE", 5u64, true, "/nonexistent-blood-search-cache".clone(), "ua".clone()) == "HOT"
+        assert blood_search.serve.answer(mem, "raft", "SCIENCE", 5u64, true, "/nonexistent-blood-search-cache".clone(), "ua".clone(), true, "".clone()) == "HOT"
         // The same question without --compact is a different key and a different answer.
         assert blood_search.serve.mem_hit(mem, key, now_s + 601u64).is_none()
     }

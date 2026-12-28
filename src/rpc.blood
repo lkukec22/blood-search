@@ -167,33 +167,57 @@ pub fn search_web(query: str, limit: u64, categories: str) -> str
 /// and the compact wire format, cached on disk under a key that covers every knob.
 pub fn search_wire_json_in(query: str, limit: u64, category: str, compact: bool, cache_dir: str) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    search_wire_json_ua(query, limit, category, compact, cache_dir, blood_search.fetch.user_agent())
+    search_wire_json_ua(
+        query, limit, category, compact, cache_dir, blood_search.fetch.user_agent(),
+        blood_search.fetch.exa_enabled(), blood_search.fetch.exa_api_key()
+    )
 }
 
-/// `search_wire_json_in` with the user agent already resolved, so a worker thread that may not
-/// read the environment can still answer a request.
-pub fn search_wire_json_ua(query: str, limit: u64, category: str, compact: bool, cache_dir: str, ua: str) -> str
+/// `search_wire_json_in` with the user agent and Exa settings already resolved, so a worker thread
+/// that may not read the environment can still answer a request.
+pub fn search_wire_json_ua(
+    query: str, limit: u64, category: str, compact: bool, cache_dir: str, ua: str,
+    exa_enabled: bool, exa_key: str
+) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let cat = blood_search.sources.normalize_category(category)
-    let n = blood_search.sources.clamp_wire_limit(limit)
-    let key = blood_search.cache.variant_key("search_all", query.trim().clone(), cat.clone(), n, compact)
+    search_wire_json_ua_res(query, limit, category, compact, cache_dir, ua, exa_enabled, exa_key).0
+}
+
+/// Like `search_wire_json_ua`, but also reports whether the answer is safe to cache in RAM: a
+/// failed, degraded (>=50% upstreams down) or empty result must never be frozen for ten minutes.
+pub fn search_wire_json_ua_res(
+    query: str, limit: u64, category: str, compact: bool, cache_dir: str, ua: str,
+    exa_enabled: bool, exa_key: str
+) -> (str, bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let (cat, n, key) = blood_search.sources.wire_key_parts(
+        query.clone(), category, limit, compact, exa_enabled
+    )
     let now_s = blood_search.util.now_epoch_s()
     if !cache_dir.is_empty() {
         match blood_search.cache.lookup_in(cache_dir.clone(), key.clone(), now_s) {
-            .Some(hit) => return hit,
+            .Some(hit) => return (hit, true),
             .None => (),
         }
     }
-    let res = blood_search.sources.collect_wire_result_in(query, n, cat, compact, ua, cache_dir.clone())
-    finish_wire_json(cache_dir, key, now_s, res)
+    let res = blood_search.sources.collect_wire_result_in(
+        query, n, cat, compact, ua, cache_dir.clone(), exa_enabled, exa_key
+    )
+    let cacheable = wire_result_cacheable(res.failed_all, res.degraded, res.json.clone())
+    let out = finish_wire_json(cache_dir, key, now_s, res)
+    (out, cacheable)
 }
 
-/// Store a tracked wire result unless every upstream failed or the result set is empty, then return
-/// its JSON unchanged so `unresponsive_engines` reaches the client.
+fn wire_result_cacheable(failed_all: bool, degraded: bool, json: str) -> bool {
+    !failed_all && !degraded && !json.contains("\"results\":[]")
+}
+
+/// Store a tracked wire result unless every upstream failed, at least half degraded or the result
+/// set is empty, then return its JSON unchanged so `unresponsive_engines` reaches the client.
 pub fn finish_wire_json(cache_dir: str, key: str, now_s: u64, res: blood_search.sources.WireResult) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
-    // Never cache an empty result set: a total upstream outage must not stick for ten minutes.
-    if !cache_dir.is_empty() && !res.failed_all && !res.json.contains("\"results\":[]") {
+    // Never cache an outage: a total or partial upstream failure must not stick for ten minutes.
+    if !cache_dir.is_empty() && wire_result_cacheable(res.failed_all, res.degraded, res.json.clone()) {
         blood_search.cache.store_in(cache_dir, key, res.json.clone(), now_s)
     }
     res.json.clone()

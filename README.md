@@ -24,8 +24,10 @@ blood-search mcp                              # MCP server on stdio
   Exa MCP (`https://mcp.exa.ai/mcp`) is enabled by default via Exa's public free MCP endpoint with
   an automatic 60 s rate-limit circuit breaker: when Exa is rate-limited or cooling down, the
   request skips it and falls back seamlessly to the 21 keyless sources. Optional `EXA_API_KEY` or
-  `BLOOD_SEARCH_EXA_KEY` raises limits (never logged); set `BLOOD_SEARCH_EXA=0` to disable Exa
-  completely.
+  `BLOOD_SEARCH_EXA_KEY` raises limits (never logged, never placed in the URL or curl argv: it is
+  sent via a private 0600 curl `-K` config file); set `BLOOD_SEARCH_EXA=0` to disable Exa
+  completely, and its cache key is separated from the Exa-enabled variant so stale Exa answers are
+  never reused.
 * **Exact result caps.** Markdown output returns at most 15 hits; JSON (`--json`, `--compact` or
   `/search?format=json`) accepts `limit` 1-40 (default 20).
 * **Real dedup, not a list of ten GitHub links.** URLs are canonicalized (scheme, `www.` normalized
@@ -56,8 +58,9 @@ blood-search mcp                              # MCP server on stdio
 * Firecrawl — **not a dependency and never required**; optional only when you set
   `BLOOD_SEARCH_FIRECRAWL_URL`.
 * Exa MCP — enabled by default over Exa's public free MCP (`https://mcp.exa.ai/mcp`); no key is
-  required. `EXA_API_KEY` / `BLOOD_SEARCH_EXA_KEY` are optional for higher limits, and
-  `BLOOD_SEARCH_EXA=0` disables the Exa upstream entirely.
+  required. `EXA_API_KEY` / `BLOOD_SEARCH_EXA_KEY` are optional for higher limits (sent only in a
+  0600 curl config file, never in the URL or argv), and `BLOOD_SEARCH_EXA=0` disables the Exa
+  upstream entirely.
 * Python 3 — only for `bench/bench.py`; the binary itself has no Python runtime dependency.
 
 ## Quickstart
@@ -191,8 +194,8 @@ the same Markdown table with every row labelled by its actual category.
 | `BLOOD_SEARCH_CACHE_DIR` | `~/.cache/blood-search` | Disk cache directory (10-minute TTL, 256 files max; also holds the Exa cooldown marker) |
 | `BLOOD_SEARCH_NO_CACHE` | unset | `1` disables the disk cache and disk cooldown suppression: network only |
 | `BLOOD_SEARCH_EXA` | `1` (enabled) | Exa MCP upstream; `0` or `false` disables it completely |
-| `BLOOD_SEARCH_EXA_KEY` | empty | Optional Exa API key (takes precedence over `EXA_API_KEY`; never logged) |
-| `EXA_API_KEY` | empty | Optional Exa API key for higher limits on `https://mcp.exa.ai/mcp` |
+| `BLOOD_SEARCH_EXA_KEY` | empty | Optional Exa API key (takes precedence over `EXA_API_KEY`; never logged, never in the URL/argv) |
+| `EXA_API_KEY` | empty | Optional Exa API key for higher limits on `https://mcp.exa.ai/mcp` (sent via a 0600 curl config) |
 | `BLOOD_SEARCH_FIRECRAWL_URL` | empty (disabled) | Optional Firecrawl base URL for `fetch_smart`; Firecrawl is not a dependency and is only contacted when you set this |
 | `BLOOD_SEARCH_USER_AGENT` | `blood-search/0.1 (+https://github.com/lkukec22/blood-search)` | User-Agent every upstream sees |
 | `BLOOD_SEARCH_SERVE_WORKERS` | `8` | Worker threads for `serve` (max 32) |
@@ -211,7 +214,15 @@ Defaults worth knowing:
 * Exa MCP is enabled by default (`https://mcp.exa.ai/mcp`) and runs in the same parallel fan-out
   with an automatic 60 s rate-limit circuit breaker; a rate-limit/error reply marks Exa
   unresponsive and is never leaked as a result, and the search falls back to the keyless sources.
-  With `BLOOD_SEARCH_NO_CACHE=1` the disk cooldown marker is ignored for deterministic cold runs.
+  A valid hit whose snippet merely mentions "rate limit" is still parsed normally. Exa settings are
+  resolved once at `serve` startup and passed down, so `BLOOD_SEARCH_EXA=0` works on every OS and
+  the cache key separates Exa-enabled and Exa-disabled answers. With `BLOOD_SEARCH_NO_CACHE=1` the
+  disk cooldown marker is ignored for deterministic cold runs.
+* Failed, empty or heavily degraded (at least half the upstreams down) results are never cached on
+  disk or in RAM, and Markdown output notes any unavailable engines (for example
+  `- note: unavailable: stackoverflow, exa`) instead of silently omitting them.
+* man.archlinux.org results keep English `.en` (or language-neutral) pages and skip localized
+  translations like `.ar` or `.de`.
 * No keys or accounts are required and there is no telemetry. Outbound traffic is the public search
   APIs above, Exa's public MCP endpoint unless `BLOOD_SEARCH_EXA=0`, plus your own Firecrawl
   instance only if you explicitly opt in with `BLOOD_SEARCH_FIRECRAWL_URL`.
