@@ -51,6 +51,8 @@ pub struct ServeCfg {
     /// Resolved once at startup in `run`; worker threads never read the environment.
     pub exa_enabled: bool = true,
     pub exa_key: str = "",
+    /// Resolved from `TMPDIR` once at startup; worker threads never read the environment.
+    pub tmp_dir: str = "",
 }
 
 // ---------------------------------------------------------------- bind addresses
@@ -173,13 +175,15 @@ fn parse_ipv4_host(host: str) -> Option<(u64, u64, u64, u64)> {
 }
 
 /// DNS-rebinding guard: absent Host is fine (direct router tests); a present Host must be
-/// localhost, 127.0.0.1, [::1] or an RFC1918 IPv4 literal, with an optional valid port.
+/// localhost, host.docker.internal, 127.0.0.1, [::1] or an RFC1918 IPv4 literal, with an optional
+/// valid port.
 pub fn host_allowed(host_header: str) -> bool {
     let raw = host_header.trim().clone()
     if raw.is_empty() { return true }
     let Some(host) = host_without_port(raw) else { return false }
     let h = blood_search.util.ascii_lower(host.trim().clone())
     if h == "localhost" { return true }
+    if h == "host.docker.internal" { return true }
     if h == "[::1]" { return true }
     let Some((a, b, c, d)) = parse_ipv4_host(h) else { return false }
     if a == 127u64 && b == 0u64 && c == 0u64 && d == 1u64 { return true }
@@ -394,16 +398,19 @@ pub fn answer(
     ua: str,
     exa_enabled: bool,
     exa_key: str,
+    tmp_dir: str,
 ) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    answer_with_canned(mem, query, category, limit, compact, cache_dir, ua, "", exa_enabled, exa_key)
+    answer_with_canned(
+        mem, query, category, limit, compact, cache_dir, ua, "", exa_enabled, exa_key, tmp_dir
+    )
 }
 
 /// One answer body plus whether it may be stored in the RAM tier: canned test bodies are checked
 /// by shape, live fan-outs report failure/degradation from their tracked result.
 fn resolve_body(
     query: str, n: u64, cat: str, compact: bool, cache_dir: str, ua: str,
-    canned: str, exa_enabled: bool, exa_key: str
+    canned: str, exa_enabled: bool, exa_key: str, tmp_dir: str
 ) -> (str, bool)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     if !canned.is_empty() {
@@ -412,7 +419,7 @@ fn resolve_body(
         return (body, cacheable)
     }
     blood_search.rpc.search_wire_json_ua_res(
-        query, n, cat, compact, cache_dir, ua, exa_enabled, exa_key
+        query, n, cat, compact, cache_dir, ua, exa_enabled, exa_key, tmp_dir
     )
 }
 
@@ -428,6 +435,7 @@ pub fn answer_with_canned(
     canned: str,
     exa_enabled: bool,
     exa_key: str,
+    tmp_dir: str,
 ) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let (cat, n, key) = blood_search.sources.wire_key_parts(
@@ -473,7 +481,7 @@ pub fn answer_with_canned(
         }
         let (body, cacheable) = resolve_body(
             query.clone(), n, cat.clone(), compact, cache_dir.clone(), ua.clone(),
-            canned.clone(), exa_enabled, exa_key.clone()
+            canned.clone(), exa_enabled, exa_key.clone(), tmp_dir.clone()
         )
         if cache_on && cacheable {
             mem_store(mem, key, body.clone(), blood_search.util.now_epoch_s())
@@ -485,7 +493,7 @@ pub fn answer_with_canned(
     let finished = false
     defer abort_unfinished(mut finished, mem, key.clone())
     let (body, cacheable) = resolve_body(
-        query, n, cat, compact, cache_dir, ua, canned, exa_enabled, exa_key
+        query, n, cat, compact, cache_dir, ua, canned, exa_enabled, exa_key, tmp_dir
     )
     if cache_on && cacheable {
         mem_store(mem, key.clone(), body.clone(), blood_search.util.now_epoch_s())
@@ -574,12 +582,12 @@ pub fn route(
     let body = if cfg.canned_json.is_empty() {
         answer(
             mem, q, cats, n, compact, cfg.cache_dir.clone(), cfg.user_agent.clone(),
-            cfg.exa_enabled, cfg.exa_key.clone()
+            cfg.exa_enabled, cfg.exa_key.clone(), cfg.tmp_dir.clone()
         )
     } else {
         answer_with_canned(
             mem, q, cats, n, compact, cfg.cache_dir.clone(), cfg.user_agent.clone(),
-            cfg.canned_json.clone(), cfg.exa_enabled, cfg.exa_key.clone()
+            cfg.canned_json.clone(), cfg.exa_enabled, cfg.exa_key.clone(), cfg.tmp_dir.clone()
         )
     }
     finish_head(json_response(200u16, body), req.method)
@@ -726,9 +734,10 @@ pub fn accept_loop_shared(
     }
 }
 
-/// Serve `binds` from a small pool of worker threads. Each worker binds its own socket with
-/// `SO_REUSEPORT`, so the kernel spreads connections across workers: `workers` connections are
-/// answered at once, and no thread is ever spawned per connection (RAM stays flat under load).
+/// Serve `binds` from a small pool of worker threads. Every worker binds its own socket on its
+/// assigned address with `SO_REUSEPORT`, so all workers sharing an address join the same kernel
+/// accept queue: up to `workers` connections are answered at once, and no thread is ever spawned
+/// per connection (RAM stays flat under load).
 pub fn serve(binds: Vec<str>, cfg: ServeCfg)
     needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     if binds.is_empty() { return }
@@ -750,7 +759,8 @@ pub fn serve(binds: Vec<str>, cfg: ServeCfg)
     })
 }
 
-/// `SO_REUSEPORT` so several workers can accept on the same address; one connection at a time each.
+/// `SO_REUSEPORT` lets the worker threads share each bind address cleanly: every socket joins the
+/// same kernel accept queue instead of one binding and the rest failing with EADDRINUSE.
 pub fn listen_options() -> std.sys.ListenOptions {
     std.sys.ListenOptions { reuse_addr: true, reuse_port: true, backlog: 128i32, v6_only: .None }
 }
@@ -798,6 +808,7 @@ pub fn run(bind_spec: str) -> u8
         io_timeout_s: 5u64,
         exa_enabled: blood_search.fetch.exa_enabled(),
         exa_key: blood_search.fetch.exa_api_key(),
+        tmp_dir: blood_search.util.env_or("TMPDIR", "/tmp"),
     }
     std.sys.Stdio.eprintln("[blood-search] serve on http://${std.text.join(usable, ", ")} (${cfg.workers} workers, ${blood_search.sources.timeout_s_for("general")}-${blood_search.sources.timeout_s_for("science")}s upstream budget, cache ${cfg.cache_dir})")
     serve(usable, cfg)

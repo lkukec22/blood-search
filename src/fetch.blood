@@ -626,6 +626,26 @@ fn ipv4_label(s: str) -> Option<u64> {
     .Some(n)
 }
 
+fn ipv4_private_problem(a: u64, b: u64) -> Option<str> {
+    if a == 0u64 || a == 10u64 || a == 127u64 { return .Some("private IPv4 address") }
+    if a == 192u64 && b == 168u64 { return .Some("private IPv4 address") }
+    if a == 172u64 && b >= 16u64 && b <= 31u64 { return .Some("private IPv4 address") }
+    if a == 169u64 && b == 254u64 { return .Some("link-local address") }
+    if a == 100u64 && b >= 64u64 && b <= 127u64 { return .Some("carrier-grade NAT address") }
+    .None
+}
+
+fn ipv4_reserved_problem(a: u64, b: u64, c: u64) -> Option<str> {
+    if a == 198u64 && (b == 18u64 || b == 19u64) { return .Some("benchmarking address") }
+    if a == 192u64 && b == 0u64 && c == 0u64 { return .Some("IETF protocol assignment address") }
+    if a == 192u64 && b == 0u64 && c == 2u64 { return .Some("documentation TEST-NET-1 address") }
+    if a == 198u64 && b == 51u64 && c == 100u64 { return .Some("documentation TEST-NET-2 address") }
+    if a == 203u64 && b == 0u64 && c == 113u64 { return .Some("documentation TEST-NET-3 address") }
+    if a >= 240u64 { return .Some("reserved or broadcast address") }
+    if a >= 224u64 { return .Some("multicast or reserved address") }
+    .None
+}
+
 fn ipv4_problem(labels: Vec<str>) -> Option<str> {
     if labels.len() != 4u64 { return .Some("only dotted-quad IPv4 addresses are allowed") }
     let Some(a) = ipv4_label(labels[0u64].clone()) else { return .Some("malformed IPv4 address") }
@@ -633,13 +653,8 @@ fn ipv4_problem(labels: Vec<str>) -> Option<str> {
     let Some(c) = ipv4_label(labels[2u64].clone()) else { return .Some("malformed IPv4 address") }
     let Some(d) = ipv4_label(labels[3u64].clone()) else { return .Some("malformed IPv4 address") }
     if c > 255u64 || d > 255u64 { return .Some("malformed IPv4 address") }
-    if a == 0u64 || a == 10u64 || a == 127u64 { return .Some("private IPv4 address") }
-    if a == 192u64 && b == 168u64 { return .Some("private IPv4 address") }
-    if a == 172u64 && b >= 16u64 && b <= 31u64 { return .Some("private IPv4 address") }
-    if a == 169u64 && b == 254u64 { return .Some("link-local address") }
-    if a == 100u64 && b >= 64u64 && b <= 127u64 { return .Some("carrier-grade NAT address") }
-    if a >= 224u64 { return .Some("multicast or reserved address") }
-    .None
+    if ipv4_private_problem(a, b) is .Some(why) { return .Some(why) }
+    ipv4_reserved_problem(a, b, c)
 }
 
 fn parse_hex(s: str) -> Option<u64> {
@@ -776,6 +791,7 @@ pub fn curl_get_args(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u6
     [
         "-q",
         "-fsSL",
+        "--globoff",
         "--compressed",
         "--proto", "=http,https",
         "--max-redirs", "2",
@@ -803,6 +819,7 @@ pub fn curl_post_json_args(url: str, payload: str, ua: str) -> Vec<str> {
     [
         "-q",
         "-fsSL",
+        "--globoff",
         "--compressed",
         "--proto", "=http,https",
         "--max-redirs", "0",
@@ -833,6 +850,7 @@ pub fn curl_post_json_budget_args(
     let args: Vec<str> = [
         "-q",
         "-fsSL",
+        "--globoff",
         "--compressed",
         "--proto", "=http,https",
         "--max-redirs", "0",
@@ -863,9 +881,12 @@ fn cleanup_curl_config(path: str) needs { std.sys.Fs } {
     remove_file_quiet(path)
 }
 
-/// Write the key-bearing curl config as a fresh 0600 file; the caller removes it via `defer`.
-fn curl_key_config_write(key: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
-    let path = "/tmp/blood-search-curl-${std.sys.Process.pid()}-${blood_search.util.rand_hex(8u64)}"
+/// Write the key-bearing curl config as a fresh 0600 file under `tmp_dir` (resolved from `TMPDIR`
+/// by the entry point); the caller removes it via `defer`.
+fn curl_key_config_write(key: str, tmp_dir: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let base = if tmp_dir.is_empty() { "/tmp".clone() } else { tmp_dir }
+    let path = "${base}/blood-search-curl-${std.sys.Process.pid()}-${blood_search.util.rand_hex(8u64)}"
     let fd = match try std.sys.Fs.open_mode_os(
         std.path.OsPath.from_str(path.clone()),
         std.sys.OpenHow.ReadWriteCreateTrunc,
@@ -885,12 +906,13 @@ fn curl_key_config_write(key: str) -> Option<str> needs { std.sys.Fs, std.sys.Pr
 }
 
 pub fn curl_post_json_budget(
-    url: str, payload: str, accept: str, ua: str, connect_ms: u64, max_ms: u64, api_key: str
+    url: str, payload: str, accept: str, ua: str, connect_ms: u64, max_ms: u64, api_key: str,
+    tmp_dir: str
 ) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
     let config_path = if api_key.trim().is_empty() {
         "".clone()
     } else {
-        match curl_key_config_write(api_key.clone()) {
+        match curl_key_config_write(api_key.clone(), tmp_dir) {
             .Some(p) => p,
             .None => return .None,
         }
@@ -961,6 +983,19 @@ fn normalize_host_for_dns(host: str) -> str {
     let h = blood_search.util.ascii_lower(host.trim().clone())
     while h.ends_with(".") { h = h[0u64..(h.len() - 1u64)].clone() }
     h
+}
+
+/// `(host, port, public_ip)` for an absolute http(s) URL, rejecting invalid hosts/ports and any
+/// DNS answer that includes a non-public address. Shared by the Firecrawl and direct fetch paths.
+fn resolve_url_target(url: str) -> Result<(str, u64, str), str> needs { std.sys.Process } {
+    let Some((host, port)) = host_port_of(url) else {
+        return .Err("the URL has an invalid host or port")
+    }
+    let dns_host = normalize_host_for_dns(host.clone())
+    match resolve_public_ip(dns_host) {
+        .Ok(ip) => .Ok((host, port, ip)),
+        .Err(why) => .Err(why),
+    }
 }
 
 /// `(host, port)` from an absolute http(s) URL, defaulting the port by scheme.
@@ -2303,22 +2338,18 @@ pub fn exa_header_config(key: str) -> str {
     "header = \"x-api-key: ${clean}\""
 }
 
-pub fn exa_payload(raw_q: str) -> str {
-    exa_payload_with(raw_q, Vec.new())
-}
-
-/// `exa_payload` plus Exa's documented `includeDomains` filter when a `site:` operator is present.
-pub fn exa_payload_with(raw_q: str, include_domains: Vec<str>) -> str {
-    let domain_json = if include_domains.is_empty() {
-        "".clone()
+/// The live `web_search_exa` MCP schema accepts only `query`, `numResults` and the required
+/// `objective`; a `site:` operator is passed inside the query text itself.
+pub fn exa_payload_with(raw_q: str, site: str) -> str {
+    let exa_q = if site.is_empty() {
+        raw_q.clone()
+    } else if raw_q.trim().is_empty() {
+        "site:${site}".clone()
     } else {
-        let quoted: Vec<str> = Vec.new()
-        for i in 0..include_domains.len() {
-            quoted.push(json_str(include_domains[i].clone()))
-        }
-        ",\"includeDomains\":[${std.text.join(quoted, ",")}]".clone()
+        "site:${site} ${raw_q}"
     }
-    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${json_str(raw_q)},\"numResults\":5,\"type\":\"fast\"${domain_json}}}}"
+    let q_json = json_str(exa_q)
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${q_json},\"numResults\":5,\"objective\":${q_json}}}}"
 }
 
 /// Legacy Exa cooldown helpers delegate to the generalized per-engine breaker for `"exa"`.
@@ -2630,7 +2661,7 @@ pub struct Upstream {
 /// Run every upstream at once (`std.tasks.par_map`), so a query costs the slowest single call
 /// instead of their sum. Bodies keep request order; a dead source is simply `None` and never fails
 /// the call.
-pub fn fan_out(upstreams: Vec<Upstream>, ua: str) -> Vec<Option<str>>
+pub fn fan_out(upstreams: Vec<Upstream>, ua: str, tmp_dir: str) -> Vec<Option<str>>
     needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     std.tasks.par_map(upstreams, |u| {
         if u.post_body.is_empty() {
@@ -2638,7 +2669,7 @@ pub fn fan_out(upstreams: Vec<Upstream>, ua: str) -> Vec<Option<str>>
         } else {
             curl_post_json_budget(
                 u.url.clone(), u.post_body.clone(), u.accept.clone(), ua.clone(),
-                SEARCH_CONNECT_MS, u.budget_ms, u.api_key.clone()
+                SEARCH_CONNECT_MS, u.budget_ms, u.api_key.clone(), tmp_dir.clone()
             )
         }
     })
@@ -2683,6 +2714,7 @@ pub fn fetch_smart_query(url: str, max_chars: u64, offset: u64, find: str) -> st
             text = cached
         },
         .None => {
+            if resolve_url_target(target.clone()) is .Err(why) { return "error: ${why}" }
             let fetched: Result<Fetched, str> = match firecrawl_scrape(target.clone()) {
                 .Some(f) => Result.Ok(f),
                 .None => direct_fetch(target.clone()),
@@ -2970,6 +3002,7 @@ pub fn curl_to_file_args(url: str, path: str, header_path: str, host: str, port:
     [
         "-q",
         "-sS",
+        "--globoff",
         "--noproxy", "*",
         "--compressed",
         "--proto", "=http,https",
@@ -3075,11 +3108,7 @@ fn direct_fetch(url: str) -> Result<Fetched, str> needs { std.sys.Fs, std.sys.En
     let redirects: u64 = 0u64
     while true {
         if url_problem(current.clone()) is .Some(why) { return .Err(why) }
-        let Some((host, port)) = host_port_of(current.clone()) else {
-            return .Err("the URL has an invalid host or port")
-        }
-        let dns_host = normalize_host_for_dns(host.clone())
-        let ip = match resolve_public_ip(dns_host) {
+        let (host, port, ip) = match resolve_url_target(current.clone()) {
             .Ok(v) => v,
             .Err(why) => return .Err(why),
         }

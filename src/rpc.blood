@@ -70,6 +70,9 @@ pub fn requested_protocol(msg: std.json.Value) -> str {
 pub const MAX_LINE_BYTES: u64 = 2_097_152u64
 /// Sentinel returned by `next_line` when one input line exceeds `MAX_LINE_BYTES`.
 pub const LINE_TOO_LONG_MARKER: str = "__blood_search_line_too_long__"
+/// Sentinel returned by `next_line` when one line is not valid UTF-8; the stdio loop turns it into
+/// a JSON-RPC parse error and keeps reading later lines.
+pub const LINE_INVALID_UTF8_MARKER: str = "__blood_search_line_invalid_utf8__"
 
 /// Index of the first `\n` byte in a raw chunk, independent of UTF-8 validity.
 pub fn newline_index(bytes: [u8]) -> Option<u64> {
@@ -95,21 +98,47 @@ fn drain_to_newline(mut pending: std.bytes.Bytes) needs { std.sys.Stdio } {
     }
 }
 
-/// Next newline-delimited line on stdin, draining whatever `pending` already holds; `None` at EOF.
-/// A line longer than `MAX_LINE_BYTES` is discarded through its newline and reported with
-/// `LINE_TOO_LONG_MARKER` instead of accumulating without bound.
+/// Cut one newline-terminated line out of `pending` and report it (or a marker for too-long /
+/// invalid-UTF-8 lines), leaving the remainder queued for the next call.
+fn pop_pending_line(mut pending: std.bytes.Bytes, nl: u64) -> str {
+    let line = if nl > MAX_LINE_BYTES {
+        LINE_TOO_LONG_MARKER.clone()
+    } else {
+        match try pending.to_str_range(0u64, nl) {
+            .Ok(s) => s,
+            .Err(_) => LINE_INVALID_UTF8_MARKER.clone(),
+        }
+    }
+    let total = pending.len()
+    let rest = total - nl - 1u64
+    if rest > 0u64 {
+        pending.copy_within(0u64, nl + 1u64, rest)
+    }
+    pending.truncate(rest)
+    line
+}
+
+/// The final line at EOF without a trailing newline, or `None` when nothing is buffered.
+fn finish_pending_line(mut pending: std.bytes.Bytes) -> Option<str> {
+    if pending.is_empty() { return .None }
+    let tail_len = pending.len()
+    let tail = match try pending.to_str_range(0u64, tail_len) {
+        .Ok(s) => s,
+        .Err(_) => LINE_INVALID_UTF8_MARKER.clone(),
+    }
+    pending.clear()
+    .Some(tail)
+}
+
+/// Next newline-delimited line on stdin, scanning raw bytes so invalid UTF-8 can never wedge the
+/// loop. A line longer than `MAX_LINE_BYTES` is discarded through its newline and reported with
+/// `LINE_TOO_LONG_MARKER`; a line that is not valid UTF-8 is reported with
+/// `LINE_INVALID_UTF8_MARKER` so the caller can emit a parse error and keep reading.
 pub fn next_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
     while true {
-        let s = pending.to_str() ?? ""
-        match try s.find("\n") {
-            .Ok(nl) => {
-                let rest = s[(nl + 1u64)..].clone()
-                pending.clear()
-                pending.push_str(rest)
-                if nl > MAX_LINE_BYTES { return .Some(LINE_TOO_LONG_MARKER) }
-                return .Some(s[0u64..nl].clone())
-            },
-            .Err(_) => {
+        match newline_index(pending.view_of()) {
+            .Some(nl) => return .Some(pop_pending_line(mut pending, nl)),
+            .None => {
                 if pending.len() > MAX_LINE_BYTES {
                     pending.clear()
                     drain_to_newline(mut pending)
@@ -117,12 +146,7 @@ pub fn next_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.St
                 }
                 let chunk = std.bytes.Bytes.with_capacity(4096u64)
                 let n = std.sys.Stdio.read_in(mut chunk) ?? 0u64
-                if n == 0u64 {
-                    if pending.is_empty() { return .None }
-                    let tail = pending.to_str() ?? ""
-                    pending.clear()
-                    return .Some(tail)
-                }
+                if n == 0u64 { return finish_pending_line(mut pending) }
                 pending.push_bytes(chunk.view_of())
             },
         }
@@ -179,15 +203,18 @@ pub fn search_wire_json_ua(
     query: str, limit: u64, category: str, compact: bool, cache_dir: str, ua: str,
     exa_enabled: bool, exa_key: str
 ) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    search_wire_json_ua_res(query, limit, category, compact, cache_dir, ua, exa_enabled, exa_key).0
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let tmp_dir = blood_search.util.env_or("TMPDIR", "/tmp")
+    search_wire_json_ua_res(
+        query, limit, category, compact, cache_dir, ua, exa_enabled, exa_key, tmp_dir
+    ).0
 }
 
 /// Like `search_wire_json_ua`, but also reports whether the answer is safe to cache in RAM: a
 /// failed, degraded (>=50% upstreams down) or empty result must never be frozen for ten minutes.
 pub fn search_wire_json_ua_res(
     query: str, limit: u64, category: str, compact: bool, cache_dir: str, ua: str,
-    exa_enabled: bool, exa_key: str
+    exa_enabled: bool, exa_key: str, tmp_dir: str
 ) -> (str, bool)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let (cat, n, key) = blood_search.sources.wire_key_parts(
@@ -201,7 +228,7 @@ pub fn search_wire_json_ua_res(
         }
     }
     let res = blood_search.sources.collect_wire_result_in(
-        query, n, cat, compact, ua, cache_dir.clone(), exa_enabled, exa_key
+        query, n, cat, compact, ua, cache_dir.clone(), exa_enabled, exa_key, tmp_dir
     )
     let cacheable = wire_result_cacheable(res.failed_all, res.degraded, res.json.clone())
     let out = finish_wire_json(cache_dir, key, now_s, res)
@@ -288,6 +315,9 @@ pub fn handle_rpc_line(line: str) -> Option<str>
     if trimmed.is_empty() { return .None }
     if line == LINE_TOO_LONG_MARKER {
         return .Some(rpc_error_code("null", -32700i64, "Parse error: line exceeds ${MAX_LINE_BYTES} bytes"))
+    }
+    if line == LINE_INVALID_UTF8_MARKER {
+        return .Some(rpc_error_code("null", -32700i64, "Parse error: invalid UTF-8 in input line"))
     }
     let parsed = try std.json.Value.parse(trimmed)
     if parsed is .Err(_) {

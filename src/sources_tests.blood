@@ -1139,6 +1139,9 @@ test "HN uses optionalWords and Wikipedia strips conversational filler" {
     let hn = blood_search.sources.hackernews_url("SQLite FTS5 bm25 negative", 5u64)
     assert hn.contains("query=sqlite%20fts5%20bm25%20negative")
     assert hn.contains("optionalWords=fts5,bm25,negative")
+    // optionalWords tokens are URL-encoded too, so `c#` cannot break the query string.
+    let sharp = blood_search.sources.hackernews_url("rust c# interop", 5u64)
+    assert sharp.contains("optionalWords=c%23,interop")
     let udp = blood_search.sources.wikipedia_url("difference between TCP and UDP", 5u64)
     assert udp.contains("srsearch=tcp%20udp")
     let sourdough = blood_search.sources.wikipedia_url("best sourdough hydration percentage", 5u64)
@@ -1393,7 +1396,7 @@ test "open per-engine breaker skips upstreams and reports them as suspended" {
     }
 }
 
-test "site: operator parses GitHub repo, Exa includeDomains, URL filtering and relaxation" {
+test "site: operator parses GitHub repo, Exa site query, URL filtering and relaxation" {
     let spec = blood_search.sources.parse_query_spec("site:github.com/searxng/searxng rate limit")
     assert spec.raw == "site:github.com/searxng/searxng rate limit"
     assert spec.clean_query == "rate limit"
@@ -1429,8 +1432,10 @@ test "site: operator parses GitHub repo, Exa includeDomains, URL filtering and r
             for i in 0..blogs.len() {
                 if blogs[i].engine == "exa" {
                     found_exa = true
-                    assert blogs[i].post_body.contains("\"includeDomains\":[\"docs.turso.tech\"]")
-                    assert !blogs[i].post_body.contains("site:")
+                    assert blogs[i].post_body.contains("\"query\":\"site:docs.turso.tech embedded replica\"")
+                    assert blogs[i].post_body.contains("\"objective\":\"site:docs.turso.tech embedded replica\"")
+                    assert !blogs[i].post_body.contains("includeDomains")
+                    assert !blogs[i].post_body.contains("\"type\"")
                 }
             }
             assert found_exa
@@ -1475,6 +1480,46 @@ test "site: operator parses GitHub repo, Exa includeDomains, URL filtering and r
     assert gh_kept.len() == 1u64
     assert gh_kept[0u64].url.contains("/searxng/searxng/issues/1")
     assert gh_note.is_empty()
+
+    // A site path matches the exact path, subpaths and query strings, never a hyphenated sibling.
+    let path_hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    path_hits.push(hit("github-issues", "Exact", "https://github.com/searxng/searxng", "rate limit"))
+    path_hits.push(hit("github-issues", "Subpath", "https://github.com/searxng/searxng/issues/1", "rate limit"))
+    path_hits.push(hit("github-issues", "Query", "https://github.com/searxng/searxng?tab=readme", "rate limit"))
+    path_hits.push(hit("github-issues", "Sibling", "https://github.com/searxng/searxng-docker", "rate limit"))
+    let path_rows = blood_search.sources.merge_hits(
+        path_hits, "site:github.com/searxng/searxng rate limit", "it"
+    )
+    let (path_kept, path_note) = blood_search.sources.filter_site_rows(path_rows, gh_spec)
+    assert path_kept.len() == 3u64
+    assert path_note.is_empty()
+    for i in 0..path_kept.len() {
+        assert !path_kept[i].url.contains("searxng-docker")
+    }
+}
+
+test "parse_query_spec never traps on multi-byte UTF-8 at token boundaries" {
+    let samples = [
+        "日本語".clone(),
+        "東京".clone(),
+        "čćžš".clone(),
+        "C++ “move semantics”".clone(),
+        "site:docs.turso.tech 日本語".clone(),
+        "\"東京 タワー\" 日本語".clone(),
+    ]
+    for i in 0..samples.len() {
+        let spec = blood_search.sources.parse_query_spec(samples[i].clone())
+        assert !spec.raw.is_empty()
+        assert !spec.clean_query.is_empty()
+    }
+    let plain = blood_search.sources.parse_query_spec("日本語".clone())
+    assert plain.clean_query == "日本語"
+    assert plain.site_host.is_empty()
+    let mixed = blood_search.sources.parse_query_spec("C++ “move semantics”".clone())
+    assert mixed.clean_query == "C++ “move semantics”"
+    let with_site = blood_search.sources.parse_query_spec("site:docs.turso.tech 東京".clone())
+    assert with_site.site_host == "docs.turso.tech"
+    assert with_site.clean_query == "東京"
 }
 
 test "quoted phrases strip outer quotes and get a strong exact-match boost" {

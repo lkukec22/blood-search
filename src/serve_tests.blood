@@ -149,6 +149,11 @@ test "the Host header validator blocks DNS rebinding but accepts local and priva
     assert blood_search.serve.host_allowed("")
     assert blood_search.serve.host_allowed("localhost")
     assert blood_search.serve.host_allowed("localhost:8888")
+    assert blood_search.serve.host_allowed("host.docker.internal")
+    assert blood_search.serve.host_allowed("host.docker.internal:8888")
+    assert blood_search.serve.host_allowed("HOST.DOCKER.INTERNAL:8888")
+    assert !blood_search.serve.host_allowed("host.docker.internal.evil.com")
+    assert !blood_search.serve.host_allowed("host.docker.internal.evil.com:8888")
     assert blood_search.serve.host_allowed("127.0.0.1")
     assert blood_search.serve.host_allowed("127.0.0.1:8888")
     assert blood_search.serve.host_allowed("[::1]")
@@ -306,6 +311,15 @@ test "the router answers healthz and search and rejects bad hosts, methods and l
             blood_search.serve.Request { method: "GET", path: "/healthz", query: "", host: "192.168.1.2:80" }, cfg, mem
         )
         assert private.status == 200u16
+        // Docker bridge traffic arrives with host.docker.internal as Host.
+        let docker = blood_search.serve.route(
+            blood_search.serve.Request { method: "GET", path: "/healthz", query: "", host: "host.docker.internal:8888" }, cfg, mem
+        )
+        assert docker.status == 200u16
+        let docker_evil = blood_search.serve.route(
+            blood_search.serve.Request { method: "GET", path: "/healthz", query: "", host: "host.docker.internal.evil.com" }, cfg, mem
+        )
+        assert docker_evil.status == 403u16
 
         // Overlong q is rejected with JSON 400.
         let long_q = "q=${repeat_byte(97u8, 513u64)}"
@@ -319,6 +333,22 @@ test "the router answers healthz and search and rejects bad hosts, methods and l
             blood_search.serve.Request { method: "GET", path: "/search", query: max_q }, cfg, mem
         )
         assert ok_len.status == 200u16
+
+        // Multi-byte UTF-8 queries must survive parse_query_spec and routing without trapping.
+        let utf8_queries = [
+            "日本語".clone(),
+            "東京".clone(),
+            "čćžš".clone(),
+            "C++ “move semantics”".clone(),
+        ]
+        for i in 0..utf8_queries.len() {
+            let query = "format=json&q=${utf8_queries[i]}"
+            let res = blood_search.serve.route(
+                blood_search.serve.Request { method: "GET", path: "/search", query: query }, cfg, mem
+            )
+            assert res.status == 200u16
+            assert res.body == CANNED
+        }
     }
 }
 
@@ -484,7 +514,7 @@ test "a hot entry answers /search from RAM before any disk or network" {
         assert blood_search.serve.mem_hit(mem, key.clone(), now_s) == .Some("HOT")
         // The answer path rebuilds the same key from the request, so the hot body wins before any
         // disk read or upstream call (caching is enabled by a non-empty cache_dir).
-        assert blood_search.serve.answer(mem, "raft", "SCIENCE", 5u64, true, "/nonexistent-blood-search-cache".clone(), "ua".clone(), true, "".clone()) == "HOT"
+        assert blood_search.serve.answer(mem, "raft", "SCIENCE", 5u64, true, "/nonexistent-blood-search-cache".clone(), "ua".clone(), true, "".clone(), "/tmp".clone()) == "HOT"
         // The same question without --compact is a different key and a different answer.
         assert blood_search.serve.mem_hit(mem, key, now_s + 601u64).is_none()
     }

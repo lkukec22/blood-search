@@ -54,17 +54,18 @@ blood-search mcp                              # MCP server on stdio
   sentences in original order joined with ` // `, clipped safely to 240 (or 120 compact) bytes.
   Both Markdown and wire JSON show the sentence that answers the query.
 * **Native `site:` and quoted-phrase operators.** `site:docs.turso.tech` filters hits to that host
-  (or its subdomains) and path prefix, passes Exa's documented `includeDomains`, strips `site:`
-  from keyless APIs, and relaxes gracefully with a `site:... relaxed (0 strict matches)` note when
-  nothing matches. `site:github.com/searxng/searxng` also sends GitHub's native
+  (or its subdomains) and path prefix, passes `site:<host>[/<path>]` inside Exa's search query,
+  strips `site:` from keyless APIs, and relaxes gracefully with a `site:... relaxed (0 strict
+  matches)` note when nothing matches. `site:github.com/searxng/searxng` also sends GitHub's native
   `repo:searxng/searxng` qualifier. `"quoted phrases"` have their outer quotes stripped for APIs
   and earn a strong +400 boost when they match a title or snippet verbatim.
 * **SSRF-safe `fetch_smart`, with keyword jump.** One public page as Markdown with `curl` plus
   optional `pdftotext`. `--find=TERM` (MCP `find`) searches the full page case-insensitively and
   returns up to three context windows, so a 260 KB man page answers `--proto` immediately. Firecrawl
   is **100% optional and not a dependency**: it is only tried when you set
-  `BLOOD_SEARCH_FIRECRAWL_URL`. Loopback, RFC1918, link-local, CGNAT and IPv6 literals are refused
-  before any socket is opened.
+  `BLOOD_SEARCH_FIRECRAWL_URL`. Loopback, RFC1918, link-local, CGNAT, benchmarking, documentation
+  TEST-NET and reserved IPv4 ranges plus IPv6 literals are refused before any socket is opened, and
+  DNS is resolved and checked before either Firecrawl or curl runs.
 
 ## Prerequisites
 
@@ -112,13 +113,22 @@ curl -s "localhost:8888/search?format=json&q=raft&categories=it&limit=5" | head 
 ```
 
 Optionally point Firecrawl at it — Firecrawl is **not a dependency**; `SEARXNG_ENDPOINT` only
-replaces a Python SearXNG container if you already run Firecrawl:
+replaces a Python SearXNG container if you already run Firecrawl. Firecrawl's full stack runs from
+its own compose/env setup (it needs more than a bare `docker run`); set its SearXNG endpoint to
+`http://host.docker.internal:8888` and bind the Docker bridge gateway alongside loopback so the
+container can reach the daemon:
 
 ```sh
-docker run --rm -p 3002:3002 \
-  -e SEARXNG_ENDPOINT=http://host.docker.internal:8888 \
-  ghcr.io/firecrawl/firecrawl
+# Bind loopback plus the Docker bridge gateway (use your bridge IP, e.g. 172.17.0.1 or 172.18.0.1).
+./blood-search serve --bind 127.0.0.1:8888,172.17.0.1:8888
+# In Firecrawl's compose/env:
+#   SEARXNG_ENDPOINT=http://host.docker.internal:8888
 ```
+
+On Linux, add `--add-host=host.docker.internal:host-gateway` to the Firecrawl container (or its
+compose `extra_hosts`) so `host.docker.internal` resolves to the host. `serve` accepts that Host
+header (case-insensitive, optional port) while still rejecting lookalikes such as
+`host.docker.internal.evil.com`.
 
 `--bind` accepts a comma-separated list of **loopback or private RFC1918** addresses. `0.0.0.0`,
 public IPs, host names and IPv6 literals are refused: this is a local service, not an
@@ -165,11 +175,13 @@ Read that honestly, in both directions:
 * **SearXNG wins the cold open-web request.** 286 ms against 2245 ms, and more domains per query
   (17.9 hosts against 10.8) because it queries far more general engines and does not cap per host.
   If you need the broadest cold crawl of the open web, a full SearXNG is still the better tool.
-* **`blood-search` wins everything after that.** 14x less RAM (6.9 MB against 97.8 MB), ~2.9x
-  smaller payloads (17.4 KB vs 6.0 KB; 3.3x with `--compact`, 17.4 KB vs 5.3 KB), and a repeat of
-  the same question is 1400x faster
-  (0.2 ms against 283 ms) because it is answered straight out of a 128-entry RAM tier — no engine
-  is contacted at all.
+* **After the cold request, `blood-search` wins on speed, RAM and payload size.** 14x less RAM
+  (6.9 MB against 97.8 MB), ~2.9x smaller payloads (17.4 KB vs 6.0 KB; 3.3x with `--compact`,
+  17.4 KB vs 5.3 KB), and a repeat of the same question is 1400x faster (0.2 ms against 283 ms)
+  because it is answered straight out of a 128-entry RAM tier — no engine is contacted at all.
+  SearXNG still returns more unique hosts per cold query (17.9 against 10.8) because it queries
+  more engines and does not cap per host, so it remains the broader crawl; `blood-search` trades
+  that breadth for a lean, cached, low-memory service.
 * **Against OpenCode, the win is speed, volume and cost; the loss is neural recall.** 2x faster cold
   (2245 ms against 4851 ms), 24,000x faster on a repeat (0.2 ms against 4851 ms), 4x more hits (20
   against 4.5), ~2.8x more distinct sites (10.8 against 3.8), $0 in API spend and 6.9 MB of RAM instead
@@ -225,8 +237,8 @@ Defaults worth knowing:
 * `serve` binds loopback or private RFC1918 addresses only and refuses `0.0.0.0`, public IPs, host
   names and IPv6 literals.
 * `fetch_smart` refuses non-`http(s)` schemes, `localhost`, `*.local`, `*.internal`, IPv6
-  literals, credentials in the URL, and every private, loopback, link-local, CGNAT, multicast and
-  reserved IPv4 range.
+  literals, credentials in the URL, and every private, loopback, link-local, CGNAT, benchmarking,
+  documentation TEST-NET, multicast and reserved IPv4 range.
 * Upstream requests are bounded: gzip accepted, 1.5 s connect, 2.5 s total for fast engines,
   science 2.0 s (Crossref 1.4 s), Marginalia 2.0 s, Exa 1.8 s. A dead source is simply absent from
   the answer.

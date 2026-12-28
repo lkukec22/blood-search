@@ -213,7 +213,13 @@ fn site_token_at(raw: str, i: u64) -> bool {
         if !(prev == 32u8 || prev == 9u8 || prev == 10u8 || prev == 13u8) { return false }
     }
     if i + 5u64 > raw.len() { return false }
-    blood_search.util.ascii_lower(raw[i..(i + 5u64)].clone()) == "site:"
+    let s = raw.byte(i)
+    let it = raw.byte(i + 1u64)
+    let t = raw.byte(i + 2u64)
+    let e = raw.byte(i + 3u64)
+    let colon = raw.byte(i + 4u64)
+    (s == 115u8 || s == 83u8) && (it == 105u8 || it == 73u8)
+        && (t == 116u8 || t == 84u8) && (e == 101u8 || e == 69u8) && colon == 58u8
 }
 
 /// Parse `site:<host>[/<path>]` (case-insensitive) and `"quoted phrases"` out of a raw query.
@@ -326,7 +332,9 @@ pub fn hackernews_url(q: str, n: u64) -> str {
     let encoded = blood_search.fetch.url_encode(query_text)
     let opt = if kept.len() >= 2u64 {
         let others: Vec<str> = Vec.new()
-        for i in 1..kept.len() { others.push(kept[i].clone()) }
+        for i in 1..kept.len() {
+            others.push(blood_search.fetch.url_encode(kept[i].clone()))
+        }
         std.text.join(others, ",")
     } else { "".clone() }
     "https://hn.algolia.com/api/v1/search?query=${encoded}&tags=story&hitsPerPage=${n}&optionalWords=${opt}"
@@ -554,14 +562,9 @@ fn fast_json_up(engine: str, url: str) -> blood_search.fetch.Upstream {
 }
 
 fn exa_up_with(spec: QuerySpec, exa_key: str) -> blood_search.fetch.Upstream {
-    let domains: Vec<str> = Vec.new()
-    if !spec.site_host.is_empty() { domains.push(site_target(spec.clone())) }
-    let clean = clean_query_for(spec)
-    let body = if domains.is_empty() {
-        blood_search.fetch.exa_payload(clean)
-    } else {
-        blood_search.fetch.exa_payload_with(clean, domains)
-    }
+    let site = site_target(spec.clone())
+    let clean = spec.clean_query.clone()
+    let body = blood_search.fetch.exa_payload_with(clean, site)
     blood_search.fetch.Upstream {
         engine: "exa".clone(),
         url: blood_search.fetch.exa_url(),
@@ -1386,13 +1389,13 @@ pub fn filter_suspended(
 }
 
 fn run_upstreams(
-    ups: Vec<blood_search.fetch.Upstream>, ua: str, n: u64, cache_dir: str
+    ups: Vec<blood_search.fetch.Upstream>, ua: str, n: u64, cache_dir: str, tmp_dir: str
 ) -> (Vec<blood_search.fetch.SearchHit>, Vec<str>, u64)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let total = ups.len()
     let now_s = blood_search.util.now_epoch_s()
     let (active, suspended) = filter_suspended(ups.clone(), cache_dir.clone(), now_s)
-    let bodies = blood_search.fetch.fan_out(active.clone(), ua)
+    let bodies = blood_search.fetch.fan_out(active.clone(), ua, tmp_dir)
     let (hits, failed) = collect_tracked_bodies(active.clone(), bodies.clone(), n)
     let unresponsive: Vec<str> = Vec.new()
     for i in 0..suspended.len() { unresponsive.push(suspended[i].clone()) }
@@ -1428,13 +1431,13 @@ fn report_suspended_exa(
 
 fn collect_tracked_with(
     category: str, query: str, limit: u64, ua: str, cache_dir: str,
-    exa_enabled: bool, exa_key: str
+    exa_enabled: bool, exa_key: str, tmp_dir: str
 ) -> (Vec<blood_search.fetch.SearchHit>, Vec<str>, u64)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let n = per_engine(limit)
     let now_s = blood_search.util.now_epoch_s()
     let ups = upstreams_for_with(category, query.trim().clone(), n, exa_enabled, exa_key, cache_dir.clone())
-    let (hits, unresponsive, total) = run_upstreams(ups, ua, n, cache_dir.clone())
+    let (hits, unresponsive, total) = run_upstreams(ups, ua, n, cache_dir.clone(), tmp_dir)
     let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir, now_s)
     (hits, unresponsive, total)
 }
@@ -1448,7 +1451,8 @@ fn collect_tracked(category: str, query: str, limit: u64, ua: str)
     let exa_enabled = blood_search.fetch.exa_enabled()
     let ups = upstreams_for(category, query.trim().clone(), n)
     let cache_dir = blood_search.cache.dir_path() ?? ""
-    let (hits, unresponsive, total) = run_upstreams(ups, ua, n, cache_dir.clone())
+    let tmp_dir = blood_search.util.env_or("TMPDIR", "/tmp")
+    let (hits, unresponsive, total) = run_upstreams(ups, ua, n, cache_dir.clone(), tmp_dir)
     let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir, now_s)
     (hits, unresponsive, total)
 }
@@ -2267,7 +2271,10 @@ fn url_matches_site(url: str, spec: QuerySpec) -> bool {
     if !host_ok { return false }
     if spec.site_path.is_empty() { return true }
     let want = "/${spec.site_path}"
-    url_path_only(url).starts_with(want)
+    let path = url_path_only(url)
+    if path == want { return true }
+    if !path.starts_with(want) { return false }
+    path.byte(want.len()) == 47u8
 }
 
 /// Keep only rows on the query's `site:` host/path; when nothing matches, return the unfiltered
@@ -2354,13 +2361,13 @@ pub struct WireResult {
 /// never read the environment (and never need the Linux-only `/proc/self/environ` hack).
 pub fn collect_wire_result_in(
     query: str, limit: u64, category: str, compact: bool, ua: str, cache_dir: str,
-    exa_enabled: bool, exa_key: str
+    exa_enabled: bool, exa_key: str, tmp_dir: str
 ) -> WireResult
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let cat = normalize_category(category)
     let n = clamp_wire_limit(limit)
     let (hits, unresponsive, total) =
-        collect_tracked_with(cat.clone(), query.clone(), n, ua, cache_dir, exa_enabled, exa_key)
+        collect_tracked_with(cat.clone(), query.clone(), n, ua, cache_dir, exa_enabled, exa_key, tmp_dir)
     let failed_all = hits.is_empty() && total > 0u64 && unresponsive.len() == total
     let degraded = total > 0u64 && unresponsive.len() * 2u64 >= total
     let json = render_wire_json_with(query, hits, cat, n, compact, unresponsive.clone())
@@ -2428,9 +2435,10 @@ pub fn search_tool(name: str, query: str, limit: u64, category: str) -> str
             .None => (),
         }
     }
+    let tmp_dir = blood_search.util.env_or("TMPDIR", "/tmp")
     let (hits, unresponsive, total) = collect_tracked_with(
         cat.clone(), key.clone(), n, blood_search.fetch.user_agent(),
-        cache_dir, exa_enabled, exa_key
+        cache_dir, exa_enabled, exa_key, tmp_dir
     )
     let failed_all = hits.is_empty() && total > 0u64 && unresponsive.len() == total
     let degraded = total > 0u64 && unresponsive.len() * 2u64 >= total

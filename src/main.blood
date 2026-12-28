@@ -31,7 +31,7 @@ pub fn usage_text() -> str {
         "",
         "Options:",
         "  --json                 Lean SearXNG-compatible JSON instead of Markdown.",
-        "  --compact              JSON with 80-char snippets (implies --json).",
+        "  --compact              JSON with 120-char snippets (implies --json).",
         "  --cat CATEGORY         general (default), it, science, blogs or facts.",
         "  --limit N              Distinct sites to return, 1-40 (default 20, Markdown caps at 15).",
         "  --max-chars N          Maximum characters for fetch, 500-24000 (default 12000).",
@@ -317,7 +317,8 @@ fn run_fetch(args: Vec<str>) -> u8
     } else {
         blood_search.fetch.fetch_smart_query(parsed.url, parsed.max_chars, 0u64, parsed.find)
     }
-    out(text)
+    out(text.clone())
+    if text.starts_with("error:") { return 1u8 }
     0u8
 }
 

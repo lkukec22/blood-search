@@ -6,7 +6,7 @@ set and prints one Markdown table:
 
   * blood-search, general, cold          (category general, no cache, one fan-out per query)
   * blood-search, general, RAM cached    (category general, same queries from the hot tier)
-  * blood-search, it, compact=1, cold    (category it, 80-char snippets, no cache)
+  * blood-search, it, compact=1, cold    (category it, 120-char snippets, no cache)
   * SearXNG, cold                        (--searxng only)
   * SearXNG, repeat                      (--searxng only)
 

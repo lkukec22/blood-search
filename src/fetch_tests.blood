@@ -563,6 +563,11 @@ test "ssrf guard refuses obfuscated hostnames and non-public IP forms" {
     assert blood_search.fetch.url_problem("http://224.0.0.1/").is_some()
     assert blood_search.fetch.url_problem("http://240.0.0.1/").is_some()
     assert blood_search.fetch.url_problem("http://255.255.255.255/").is_some()
+    assert blood_search.fetch.url_problem("http://198.18.0.1/").is_some()
+    assert blood_search.fetch.url_problem("http://192.0.0.1/").is_some()
+    assert blood_search.fetch.url_problem("http://192.0.2.1/").is_some()
+    assert blood_search.fetch.url_problem("http://198.51.100.1/").is_some()
+    assert blood_search.fetch.url_problem("http://203.0.113.1/").is_some()
     // A trailing dot on a genuinely public host is harmless after normalization.
     assert blood_search.fetch.url_problem("https://example.com./doc").is_none()
     assert blood_search.fetch.url_problem("http://8.8.8.8/").is_none()
@@ -577,6 +582,14 @@ test "ip_problem classifies resolved public and non-public addresses" {
     assert blood_search.fetch.ip_problem("169.254.169.254").is_some()
     assert blood_search.fetch.ip_problem("100.64.0.1").is_some()
     assert blood_search.fetch.ip_problem("0.0.0.0").is_some()
+    assert blood_search.fetch.ip_problem("198.18.0.1").is_some()
+    assert blood_search.fetch.ip_problem("198.19.255.254").is_some()
+    assert blood_search.fetch.ip_problem("192.0.0.1").is_some()
+    assert blood_search.fetch.ip_problem("192.0.2.1").is_some()
+    assert blood_search.fetch.ip_problem("198.51.100.1").is_some()
+    assert blood_search.fetch.ip_problem("203.0.113.1").is_some()
+    assert blood_search.fetch.ip_problem("240.0.0.1").is_some()
+    assert blood_search.fetch.ip_problem("255.255.255.255").is_some()
     assert blood_search.fetch.ip_problem("::1").is_some()
     assert blood_search.fetch.ip_problem("::").is_some()
     assert blood_search.fetch.ip_problem("::ffff:127.0.0.1").is_some()
@@ -815,16 +828,24 @@ test "curl argument vectors start with -q and isolate proxy and redirects" {
     )
     assert get_args.len() > 0u64
     assert get_args[0u64] == "-q"
+    assert get_args.contains("--globoff")
 
     let post_args = blood_search.fetch.curl_post_json_args(
         "https://example.com/v2/scrape", "{}", "ua"
     )
     assert post_args.len() > 0u64
     assert post_args[0u64] == "-q"
+    assert post_args.contains("--globoff")
     assert post_args.contains("--max-redirs")
     assert post_args.contains("0")
     assert post_args.contains("--max-filesize")
     assert post_args.contains("5242880")
+
+    let budget_args = blood_search.fetch.curl_post_json_budget_args(
+        "https://example.com", "{}", "application/json", "ua", 1500u64, 2500u64, "".clone()
+    )
+    assert budget_args[0u64] == "-q"
+    assert budget_args.contains("--globoff")
 
     let file_args = blood_search.fetch.curl_to_file_args(
         "https://example.com", "/tmp/body", "/tmp/headers", "example.com", 443u64,
@@ -832,6 +853,7 @@ test "curl argument vectors start with -q and isolate proxy and redirects" {
     )
     assert file_args.len() > 0u64
     assert file_args[0u64] == "-q"
+    assert file_args.contains("--globoff")
     assert file_args.contains("--noproxy")
     assert file_args.contains("*")
     assert file_args.contains("--max-redirs")
@@ -1103,11 +1125,20 @@ test "Exa URL, key header config, payload, enable switch and 60-second cooldown 
     assert !cfg.contains("\r")
     assert !cfg.contains("\n")
     assert !cfg.contains("\"x-api-key: abc\"")
-    let payload = blood_search.fetch.exa_payload("raft \"consensus\"")
+    let payload = blood_search.fetch.exa_payload_with("raft \"consensus\"", "".clone())
     assert payload.contains("\"name\":\"web_search_exa\"")
     assert payload.contains("\"numResults\":5")
-    assert payload.contains("\"type\":\"fast\"")
-    assert payload.contains("raft \\\"consensus\\\"")
+    assert payload.contains("\"query\":\"raft \\\"consensus\\\"\"")
+    assert payload.contains("\"objective\":\"raft \\\"consensus\\\"\"")
+    assert !payload.contains("includeDomains")
+    assert !payload.contains("\"type\"")
+    let site_payload = blood_search.fetch.exa_payload_with(
+        "embedded replica", "docs.turso.tech".clone()
+    )
+    assert site_payload.contains("\"query\":\"site:docs.turso.tech embedded replica\"")
+    assert site_payload.contains("\"objective\":\"site:docs.turso.tech embedded replica\"")
+    assert !site_payload.contains("includeDomains")
+    assert !site_payload.contains("\"type\"")
     assert blood_search.fetch.exa_enabled_raw("1")
     assert blood_search.fetch.exa_enabled_raw("")
     assert !blood_search.fetch.exa_enabled_raw("0")
