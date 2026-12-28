@@ -32,6 +32,14 @@ pub const DEFAULT_USER_AGENT: str = "blood-search/0.1 (+https://github.com/lkuke
 /// Firecrawl is strictly opt-in: empty means skip it and go straight to the direct fetch path.
 const DEFAULT_FIRECRAWL_URL: str = ""
 pub const SNIPPET_MAX: u64 = 240u64
+/// Exa's public MCP endpoint: free neural web search, no key required, optional key for limits.
+pub const EXA_MCP_BASE: str = "https://mcp.exa.ai/mcp"
+pub const EXA_ACCEPT: str = "application/json, text/event-stream"
+/// Exa's fast neural search answers in ~350-450 ms; 1.8 s leaves room for a busy host.
+pub const EXA_BUDGET_MS: u64 = 1800u64
+/// Rate-limited Exa is skipped for a minute so bursts fall back to the keyless sources.
+pub const EXA_COOLDOWN_S: u64 = 60u64
+pub const EXA_COOLDOWN_FILE: str = "bs-exa-cooldown"
 const HEADER_READ_CAP: u64 = 65536u64
 const PDF_TEXT_CAP: u64 = 524288u64
 const MAX_PDF_BYTES: u64 = 10485760u64
@@ -577,6 +585,41 @@ pub fn curl_post_json_args(url: str, payload: str, ua: str) -> Vec<str> {
 
 pub fn curl_post_json(url: str, payload: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
     let body = curl_capture(curl_post_json_args(url, payload, user_agent()), guard_ns(FETCH_MAX_MS)) ?? ""
+    if body.trim().is_empty() { return .None }
+    .Some(body)
+}
+
+/// Bounded JSON POST for a search upstream (Exa MCP): same isolation as `curl_get_args` plus
+/// `Content-Type` and a caller-chosen `Accept` (SSE or JSON).
+pub fn curl_post_json_budget_args(
+    url: str, payload: str, accept: str, ua: str, connect_ms: u64, max_ms: u64
+) -> Vec<str> {
+    [
+        "-q",
+        "-fsSL",
+        "--compressed",
+        "--proto", "=http,https",
+        "--max-redirs", "0",
+        "--max-filesize", "5242880",
+        "--connect-timeout", secs_text(connect_ms),
+        "--max-time", secs_text(max_ms),
+        "-X", "POST",
+        "-H", "User-Agent: ${ua}",
+        "-H", "Content-Type: application/json",
+        "-H", "Accept: ${accept}",
+        "-d", payload.clone(),
+        "--",
+        url.clone(),
+    ]
+}
+
+pub fn curl_post_json_budget(
+    url: str, payload: str, accept: str, ua: str, connect_ms: u64, max_ms: u64
+) -> Option<str> needs { std.sys.Process } {
+    let body = curl_capture(
+        curl_post_json_budget_args(url, payload, accept, ua, connect_ms, max_ms),
+        guard_ns(max_ms),
+    ) ?? ""
     if body.trim().is_empty() { return .None }
     .Some(body)
 }
@@ -1645,52 +1688,79 @@ fn out_has_url(out: Vec<SearchHit>, url: str) -> bool {
     false
 }
 
-fn man_arch_pass(html: str, stop_at: u64, require_desc: bool, mut out: Vec<SearchHit>) {
+struct ManEntry {
+    url: str,
+    title: str,
+    desc: str,
+    next: str,
+}
+
+const MAN_ANCHOR: str = "href=\"/man/"
+
+fn man_arch_next(rest: str) -> Option<ManEntry> {
+    let at = match try rest.find(MAN_ANCHOR.clone()) { .Ok(i) => i, .Err(_) => return .None }
+    let body = rest[(at + 6u64)..].clone()
+    let href_end = match try body.find("\"") { .Ok(i) => i, .Err(_) => return .None }
+    let href = body[0u64..href_end].clone()
+    let after_href = body[href_end..].clone()
+    let tag_end = match try after_href.find(">") { .Ok(i) => i, .Err(_) => return .None }
+    let tail = after_href[(tag_end + 1u64)..].clone()
+    let title_end = match try tail.find("</a>") { .Ok(i) => i, .Err(_) => return .None }
+    let title = clean_html_snippet(tail[0u64..title_end].clone())
+    let after_title = tail[(title_end + 4u64)..].clone()
+    let seg_end = match try after_title.find(MAN_ANCHOR.clone()) {
+        .Ok(i) => i,
+        .Err(_) => after_title.len(),
+    }
+    let seg = after_title[0u64..seg_end].clone()
+    let next = after_title[seg_end..].clone()
+    let url = man_arch_url_of(href)
+    let desc = match text_between(seg, "<dd>", "</dd>") {
+        .Some(d) => clean_html_snippet(d),
+        .None => "".clone(),
+    }
+    .Some(ManEntry { url, title, desc, next })
+}
+
+fn man_arch_descs(html: str) -> std.Map<str, str> {
+    let descs: std.Map<str, str> = std.Map.new()
     let rest = html.clone()
-    let marker = "href=\"/man/"
+    while true {
+        let Some(e) = man_arch_next(rest.clone()) else { break }
+        rest = e.next.clone()
+        if e.url.is_empty() || e.desc.is_empty() { continue }
+        if descs.lookup(e.url.clone()) is .None { descs.insert(e.url, e.desc) }
+    }
+    descs
+}
+
+/// Arch manual pages search HTML: one page-order pass over every `<a href="/man/...">` entry, with
+/// its `<dd>` description looked up from anywhere in the page. Exact matches like `curl(1)` sit in
+/// a top list without `<dd>`, so a description-first pass would skip them and fill the cap with
+/// bottom apropos rows.
+pub fn parse_man_archlinux(html: str, max: u64, mut out: Vec<SearchHit>) {
+    let stop_at = out.len() + max
+    let descs = man_arch_descs(html.clone())
+    let rest = html.clone()
     while out.len() < stop_at {
-        let at = match try rest.find(marker) { .Ok(i) => i, .Err(_) => break }
-        let body = rest[(at + 6u64)..].clone()
-        let href_end = match try body.find("\"") { .Ok(i) => i, .Err(_) => break }
-        let href = body[0u64..href_end].clone()
-        let after_href = body[href_end..].clone()
-        let tag_end = match try after_href.find(">") { .Ok(i) => i, .Err(_) => break }
-        let tail = after_href[(tag_end + 1u64)..].clone()
-        let title_end = match try tail.find("</a>") { .Ok(i) => i, .Err(_) => break }
-        let title = clean_html_snippet(tail[0u64..title_end].clone())
-        let after_title = tail[(title_end + 4u64)..].clone()
-        let seg_end = match try after_title.find("</li>") {
-            .Ok(i) => i,
-            .Err(_) => after_title.len(),
+        let Some(e) = man_arch_next(rest.clone()) else { break }
+        rest = e.next.clone()
+        if e.url.is_empty() || e.title.is_empty() { continue }
+        if out_has_url(out.clone(), e.url.clone()) { continue }
+        let desc = match descs.lookup(e.url.clone()) {
+            .Some(d) => d,
+            .None => "Arch Linux manual page".clone(),
         }
-        let seg = after_title[0u64..seg_end].clone()
-        rest = after_title[seg_end..].clone()
-        let url = man_arch_url_of(href)
-        let desc = match text_between(seg, "<dd>", "</dd>") {
-            .Some(d) => clean_html_snippet(d),
-            .None => "".clone(),
-        }
-        if url.is_empty() || title.is_empty() { continue }
-        if require_desc && desc.is_empty() { continue }
-        if out_has_url(out.clone(), url.clone()) { continue }
         out.push(SearchHit {
             source: "man-arch",
-            title,
+            title: e.title,
             meta: "man page".clone(),
             snippet: clip(desc, SNIPPET_MAX),
-            urls: [url],
+            urls: [e.url],
             popularity: 0u64,
             is_accepted: false,
         })
     }
-}
-
-/// Arch manual pages search HTML: `<a href="/man/...">curl(1)</a>` entries, with the apropos `<dd>`
-/// description preferred over name-only rows.
-pub fn parse_man_archlinux(html: str, max: u64, mut out: Vec<SearchHit>) {
-    let stop_at = out.len() + max
-    man_arch_pass(html.clone(), stop_at, true, mut out)
-    if out.len() < stop_at { man_arch_pass(html, stop_at, false, mut out) }
 }
 
 fn docsrs_crate_from_href(href: str) -> str {
@@ -1871,6 +1941,303 @@ pub fn parse_firecrawl(json: str, fallback_url: str) -> Option<Fetched> {
     .Some(Fetched { text: sanitize_multiline(markdown), final_url })
 }
 
+// ---------------------------------------------------------------- Exa MCP
+
+/// `BLOOD_SEARCH_EXA` is on by default; `0` or `false` disables the Exa upstream completely.
+pub fn exa_enabled_raw(raw: str) -> bool {
+    let low = blood_search.util.ascii_lower(raw.trim().clone())
+    !(low == "0" || low == "false")
+}
+
+pub fn exa_enabled() -> bool needs { std.sys.Env } {
+    exa_enabled_raw(blood_search.util.env_or("BLOOD_SEARCH_EXA", "1"))
+}
+
+/// `BLOOD_SEARCH_EXA_KEY` wins over `EXA_API_KEY`; empty means the public free MCP endpoint.
+pub fn exa_api_key() -> str needs { std.sys.Env } {
+    let own = blood_search.util.env_or("BLOOD_SEARCH_EXA_KEY", "")
+    if !own.is_empty() { return own }
+    blood_search.util.env_or("EXA_API_KEY", "")
+}
+
+/// Never log or echo the key: it only ever becomes the `exaApiKey` query parameter.
+pub fn exa_url_with_key(key: str) -> str {
+    let k = key.trim().clone()
+    if k.is_empty() { return EXA_MCP_BASE.clone() }
+    "${EXA_MCP_BASE}?exaApiKey=${url_encode(k)}"
+}
+
+pub fn exa_url() -> str needs { std.sys.Env } {
+    exa_url_with_key(exa_api_key())
+}
+
+pub fn exa_payload(raw_q: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${json_str(raw_q)},\"numResults\":5,\"type\":\"fast\"}}}"
+}
+
+/// Read one `KEY=VALUE` entry from `/proc/self/environ`; used only by paths that cannot hold the
+/// `std.sys.Env` capability (the HTTP worker path, which receives its cache dir from `serve`).
+fn proc_env_value(key: str) -> str needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read("/proc/self/environ".clone()) {
+        .Ok(b) => b,
+        .Err(_) => return "",
+    }
+    let text = match try std.text.from_utf8(bytes) {
+        .Ok(t) => t,
+        .Err(_) => return "",
+    }
+    let needle = "${key}="
+    let at: u64 = 0u64
+    while at < text.len() {
+        let found = match try text.find_from(needle.clone(), at) {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let entry_start = found == 0u64 || text.byte(found - 1u64) == 0u8
+        if entry_start {
+            let vstart = found + needle.len()
+            let end = vstart
+            while end < text.len() && text.byte(end) != 0u8 { end = end + 1u64 }
+            return text[vstart..end].clone()
+        }
+        at = found + needle.len()
+    }
+    "".clone()
+}
+
+pub fn exa_enabled_proc() -> bool needs { std.sys.Fs } {
+    exa_enabled_raw(proc_env_value("BLOOD_SEARCH_EXA"))
+}
+
+pub fn exa_url_proc() -> str needs { std.sys.Fs } {
+    let own = proc_env_value("BLOOD_SEARCH_EXA_KEY")
+    if !own.is_empty() { return exa_url_with_key(own) }
+    exa_url_with_key(proc_env_value("EXA_API_KEY"))
+}
+
+pub fn exa_cooldown_path(cache_dir: str) -> str {
+    "${cache_dir}/${EXA_COOLDOWN_FILE}"
+}
+
+pub fn exa_in_cooldown(cache_dir: str, now_s: u64) -> bool needs { std.sys.Fs } {
+    if cache_dir.is_empty() { return false }
+    let raw = try { std.sys.Fs.read_text(exa_cooldown_path(cache_dir))? } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let stamp = std.num.parse_u64(raw.trim().clone()) ?? 0u64
+    if stamp == 0u64 { return false }
+    if stamp <= now_s { return now_s - stamp < EXA_COOLDOWN_S }
+    stamp - now_s < EXA_COOLDOWN_S
+}
+
+pub fn mark_exa_cooldown(cache_dir: str, now_s: u64) needs { std.sys.Fs } {
+    if cache_dir.is_empty() { return }
+    let _ = try { std.sys.Fs.make_dir_all(cache_dir.clone())? } catch { std.sys.IoError { .. } => () }
+    let path = exa_cooldown_path(cache_dir)
+    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${now_s}"))? } catch { std.sys.IoError { .. } => () }
+}
+
+fn exa_body_rate_limited(low: str) -> bool {
+    if low.contains("\"iserror\":true") || low.contains("\"iserror\": true") { return true }
+    if low.contains("sign in to a free exa account") { return true }
+    if low.contains("too many requests") || low.contains("rate limit") { return true }
+    false
+}
+
+fn exa_value_is_error(v: std.json.Value) -> bool {
+    if bool_field(v.clone(), "isError") { return true }
+    if v.get_view("error").is_some() { return true }
+    match v.get_view("result") {
+        .Some(r) => bool_field(r, "isError"),
+        .None => false,
+    }
+}
+
+fn exa_texts_from_value(v: std.json.Value) -> Vec<str> {
+    let texts: Vec<str> = Vec.new()
+    let .Some(result) = v.get_view("result") else { return texts }
+    let .Some(content) = result.get_view("content") else { return texts }
+    let i: u64 = 0u64
+    while i < content.len() {
+        let Some(item) = content.at_view(i) else { break }
+        i = i + 1u64
+        let t = blood_search.util.json_str_at(item, "text")
+        if !t.trim().is_empty() { texts.push(t) }
+    }
+    texts
+}
+
+fn exa_author_meta(author: str, date: str) -> str {
+    let a = sanitize_text(author.clone())
+    let short = if a.len() <= 40u64 { a } else { "".clone() }
+    meta_line([year_of(date), short])
+}
+
+fn exa_push_block(
+    title: str, author: str, date: str, url: str, text: str, stop_at: u64, mut out: Vec<SearchHit>
+) {
+    if out.len() >= stop_at { return }
+    let t = sanitize_text(title.clone())
+    let u = url.trim().clone()
+    if t.is_empty() || !is_http_url(u.clone()) { return }
+    let clean = sanitize_text(text.clone())
+    out.push(SearchHit {
+        source: "exa".clone(),
+        title: t,
+        meta: exa_author_meta(author, date),
+        snippet: clip(clean, SNIPPET_MAX),
+        urls: [u],
+        popularity: 0u64,
+        is_accepted: false,
+    })
+}
+
+struct ExaBlock {
+    title: str,
+    author: str,
+    date: str,
+    url: str,
+    text: str,
+    active: bool,
+}
+
+fn exa_block_new(title: str) -> ExaBlock {
+    ExaBlock {
+        title: title.clone(),
+        author: "".clone(),
+        date: "".clone(),
+        url: "".clone(),
+        text: "".clone(),
+        active: true,
+    }
+}
+
+fn exa_block_field(line: str, prefix: str) -> Option<str> {
+    if line.starts_with(prefix.clone()) { return .Some(line[prefix.len()..].trim().clone()) }
+    .None
+}
+
+fn exa_block_apply(mut b: ExaBlock, line: str) {
+    if exa_block_field(line.clone(), "Author:".clone()) is .Some(v) {
+        b.author = v
+        return
+    }
+    if exa_block_field(line.clone(), "Published Date:".clone()) is .Some(v) {
+        if v != "N/A" { b.date = v }
+        return
+    }
+    if exa_block_field(line.clone(), "Published:".clone()) is .Some(v) {
+        if v != "N/A" { b.date = v }
+        return
+    }
+    if exa_block_field(line.clone(), "URL:".clone()) is .Some(v) {
+        b.url = v
+        return
+    }
+    if exa_block_field(line.clone(), "Text:".clone()) is .Some(v) {
+        b.text = v
+        return
+    }
+    if exa_block_field(line.clone(), "Highlights:".clone()) is .Some(v) {
+        if !v.is_empty() { b.text = v }
+        return
+    }
+    if line == "---" || line == "***" { return }
+    if b.text.is_empty() {
+        b.text = line.clone()
+    } else {
+        b.text = "${b.text} ${line}"
+    }
+}
+
+fn exa_block_flush(b: ExaBlock, stop_at: u64, mut out: Vec<SearchHit>) {
+    if b.active && !b.url.is_empty() {
+        exa_push_block(b.title, b.author, b.date, b.url, b.text, stop_at, mut out)
+    }
+}
+
+fn parse_exa_blocks(text: str, max: u64, mut out: Vec<SearchHit>) {
+    let stop_at = out.len() + max
+    let lines = text.split("\n")
+    let block = ExaBlock {
+        title: "".clone(),
+        author: "".clone(),
+        date: "".clone(),
+        url: "".clone(),
+        text: "".clone(),
+        active: false,
+    }
+    for i in 0..lines.len() {
+        let line = lines[i].trim().clone()
+        if line.is_empty() { continue }
+        if exa_block_field(line.clone(), "Title:".clone()) is .Some(title) {
+            exa_block_flush(block.clone(), stop_at, mut out)
+            block = exa_block_new(title)
+            continue
+        }
+        if !block.active { continue }
+        exa_block_apply(mut block, line)
+    }
+    exa_block_flush(block, stop_at, mut out)
+}
+
+fn exa_collect_value(v: std.json.Value, mut payloads: Vec<str>) -> bool {
+    if exa_value_is_error(v.clone()) { return false }
+    let texts = exa_texts_from_value(v)
+    for j in 0..texts.len() { payloads.push(texts[j].clone()) }
+    true
+}
+
+/// Parse SSE `data:` frames into payload texts. Returns -1 on an error frame, 0 when no JSON
+/// frame was found, 1 when at least one frame parsed.
+fn exa_sse_payloads(body: str, mut payloads: Vec<str>) -> i64 {
+    let status: i64 = 0i64
+    let lines = body.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim().clone()
+        if !line.starts_with("data:") { continue }
+        let data = line[5u64..].trim().clone()
+        if data.is_empty() || data == "[DONE]" { continue }
+        match try std.json.Value.parse(data) {
+            .Ok(v) => {
+                if !exa_collect_value(v, mut payloads) { return -1i64 }
+                status = 1i64
+            },
+            .Err(_) => (),
+        }
+    }
+    status
+}
+
+/// Parse an Exa MCP `tools/call` reply (SSE `data:` frames or plain JSON). Returns `false` on a
+/// rate-limit/error reply and pushes zero hits, so rate-limit prose can never leak as a result.
+pub fn parse_exa_mcp(body: str, max: u64, mut out: Vec<SearchHit>) -> bool {
+    let low = blood_search.util.ascii_lower(body.clone())
+    if exa_body_rate_limited(low) { return false }
+    let payloads: Vec<str> = Vec.new()
+    let parsed_ok = false
+    let trimmed = body.trim().clone()
+    match try std.json.Value.parse(trimmed) {
+        .Ok(v) => {
+            if !exa_collect_value(v, mut payloads) { return false }
+            parsed_ok = true
+        },
+        .Err(_) => {
+            let status = exa_sse_payloads(body.clone(), mut payloads)
+            if status < 0i64 { return false }
+            if status > 0i64 { parsed_ok = true }
+        },
+    }
+    if payloads.is_empty() {
+        if parsed_ok { return true }
+        if !body.contains("Title:") { return false }
+        payloads.push(body.clone())
+    }
+    parse_exa_blocks(std.text.join(payloads, "\n"), max, mut out)
+    true
+}
+
 // ---------------------------------------------------------------- rendering
 
 /// Two crisp lines per hit: `N. **Title** (src · meta) — snippet` then the exact URLs on one
@@ -1909,6 +2276,8 @@ pub struct Upstream {
     pub url: str,
     pub accept: str,
     pub budget_ms: u64,
+    /// Empty means a bounded GET; non-empty is a JSON POST body (Exa MCP).
+    pub post_body: str,
 }
 
 /// Run every upstream at once (`std.tasks.par_map`), so a query costs the slowest single call
@@ -1916,7 +2285,13 @@ pub struct Upstream {
 /// the call.
 pub fn fan_out(upstreams: Vec<Upstream>, ua: str) -> Vec<Option<str>> needs { std.sys.Process, std.tasks.Tasks } {
     std.tasks.par_map(upstreams, |u| {
-        curl_get(u.url.clone(), u.accept.clone(), ua.clone(), SEARCH_CONNECT_MS, u.budget_ms)
+        if u.post_body.is_empty() {
+            curl_get(u.url.clone(), u.accept.clone(), ua.clone(), SEARCH_CONNECT_MS, u.budget_ms)
+        } else {
+            curl_post_json_budget(
+                u.url.clone(), u.post_body.clone(), u.accept.clone(), ua.clone(), SEARCH_CONNECT_MS, u.budget_ms
+            )
+        }
     })
 }
 

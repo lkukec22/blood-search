@@ -104,12 +104,30 @@ fn stackoverflow_url(q: str, n: u64) -> str {
     "https://api.stackexchange.com/2.3/search/excerpts?order=desc&sort=relevance&q=${q}&site=stackoverflow&pagesize=${n}"
 }
 
-/// HN Algolia with `optionalWords` so 5-6 word queries still return rich ranked discussions.
+/// HN Algolia with a required anchor token and only the remaining terms as `optionalWords`, so a
+/// conversational query cannot pull in off-topic stories that merely match a filler word.
+fn hn_filler(tok: str) -> bool {
+    if tok == "best" || tok == "difference" || tok == "between" { return true }
+    if tok == "how" || tok == "what" || tok == "why" || tok == "vs" || tok == "versus" { return true }
+    if tok == "for" || tok == "the" || tok == "with" { return true }
+    tok == "tutorial" || tok == "tutorials" || tok == "guide" || tok == "guides"
+}
+
 pub fn hackernews_url(q: str, n: u64) -> str {
     let trimmed = q.trim().clone()
-    let encoded = blood_search.fetch.url_encode(trimmed.clone())
-    let toks = query_tokens(trimmed)
-    let opt = std.text.join(toks, ",")
+    let toks = query_tokens(trimmed.clone())
+    let kept: Vec<str> = Vec.new()
+    for i in 0..toks.len() {
+        let tok = toks[i].clone()
+        if !hn_filler(tok.clone()) { kept.push(tok) }
+    }
+    let query_text = if kept.is_empty() { trimmed } else { std.text.join(kept.clone(), " ") }
+    let encoded = blood_search.fetch.url_encode(query_text)
+    let opt = if kept.len() >= 2u64 {
+        let others: Vec<str> = Vec.new()
+        for i in 1..kept.len() { others.push(kept[i].clone()) }
+        std.text.join(others, ",")
+    } else { "".clone() }
     "https://hn.algolia.com/api/v1/search?query=${encoded}&tags=story&hitsPerPage=${n}&optionalWords=${opt}"
 }
 
@@ -306,6 +324,7 @@ fn up(engine: str, url: str, accept: str, budget_ms: u64) -> blood_search.fetch.
         url: url.clone(),
         accept: accept.clone(),
         budget_ms,
+        post_body: "".clone(),
     }
 }
 
@@ -316,6 +335,30 @@ fn fast_up(engine: str, url: str, accept: str) -> blood_search.fetch.Upstream {
 
 fn fast_json_up(engine: str, url: str) -> blood_search.fetch.Upstream {
     fast_up(engine, url, "application/json")
+}
+
+fn exa_up_with(raw_q: str, exa_url: str) -> blood_search.fetch.Upstream {
+    blood_search.fetch.Upstream {
+        engine: "exa".clone(),
+        url: exa_url.clone(),
+        accept: blood_search.fetch.EXA_ACCEPT.clone(),
+        budget_ms: blood_search.fetch.EXA_BUDGET_MS,
+        post_body: blood_search.fetch.exa_payload(raw_q),
+    }
+}
+
+/// The Exa URL when enabled and not cooling down; empty otherwise. `cache_dir` empty (cache off)
+/// disables the disk cooldown check so `--no-cache` runs stay deterministic.
+fn current_exa_url(cache_dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !blood_search.fetch.exa_enabled() { return "".clone() }
+    let now = blood_search.util.now_epoch_s()
+    if blood_search.fetch.exa_in_cooldown(cache_dir, now) { return "".clone() }
+    blood_search.fetch.exa_url()
+}
+
+fn exa_url_now() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let cache_dir = blood_search.cache.dir_path() ?? ""
+    current_exa_url(cache_dir)
 }
 
 /// arXiv + OpenAlex + Crossref + EuropePMC + Hugging Face Papers: preprints, journals and clinical
@@ -395,7 +438,7 @@ fn wants_man_general(q: str) -> bool {
 
 /// Always-on developer sources plus intent-routed web and Rust references: MDN/npm join only for
 /// web questions (or language-neutral ones), docs.rs/crates only for Rust ones, and man pages always.
-pub fn it_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+fn it_upstreams_with(q: str, n: u64, exa_url: str) -> Vec<blood_search.fetch.Upstream> {
     let rawq = q.trim().clone()
     let eq = blood_search.fetch.url_encode(rawq.clone())
     let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
@@ -412,8 +455,14 @@ pub fn it_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
     }
     ups.push(fast_json_up("unix-se", unix_se_url(eq.clone(), n)))
     ups.push(fast_json_up("archwiki", archwiki_url(eq, n)))
-    ups.push(fast_up("man-arch", man_arch_url(rawq), "text/html"))
+    ups.push(fast_up("man-arch", man_arch_url(rawq.clone()), "text/html"))
+    if !exa_url.is_empty() { ups.push(exa_up_with(rawq, exa_url)) }
     ups
+}
+
+pub fn it_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    it_upstreams_with(q, n, exa_url_now())
 }
 
 /// Wikipedia + Wikidata: encyclopedic background and entity facts.
@@ -425,23 +474,27 @@ pub fn facts_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
     ]
 }
 
-/// Hacker News + Lobsters + Marginalia: the blog/discussion fan-out. Lobsters is fast and rich, so
-/// blogs still answers well even when Marginalia times out at its 1.5 s cap.
-pub fn blogs_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+/// Hacker News + Lobsters + Marginalia (+ Exa when enabled): the blog/discussion fan-out.
+fn blogs_upstreams_with(q: str, n: u64, exa_url: str) -> Vec<blood_search.fetch.Upstream> {
     let marg_budget = std.num.min(blood_search.fetch.MARGINALIA_MAX_MS, MARGINALIA_BUDGET_MS)
     let rawq = q.trim().clone()
     let eq = blood_search.fetch.url_encode(rawq.clone())
-    [
-        up("hn", hackernews_url(rawq.clone(), n), "application/json", BLOG_BUDGET_MS),
-        up("lobsters", lobsters_url(rawq), "text/html", BLOG_BUDGET_MS),
-        up("marginalia", marginalia_url(eq, n), "application/json", marg_budget),
-    ]
+    let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
+    ups.push(up("hn", hackernews_url(rawq.clone(), n), "application/json", BLOG_BUDGET_MS))
+    ups.push(up("lobsters", lobsters_url(rawq.clone()), "text/html", BLOG_BUDGET_MS))
+    ups.push(up("marginalia", marginalia_url(eq, n), "application/json", marg_budget))
+    if !exa_url.is_empty() { ups.push(exa_up_with(rawq, exa_url)) }
+    ups
 }
 
-/// Seven fast engines in one parallel wave, plus the Arch manual pages when the query is a CLI or
-/// Linux/systems question. Hacker News and Lobsters contribute *external* open-web articles, the
-/// rest reference pages, repos, Q&A and encyclopedic background.
-pub fn general_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+pub fn blogs_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    blogs_upstreams_with(q, n, exa_url_now())
+}
+
+/// Fast engines in one parallel wave (plus Exa MCP when enabled and not cooling down), plus the
+/// Arch manual pages when the query is a CLI or Linux/systems question.
+fn general_upstreams_with(q: str, n: u64, exa_url: str) -> Vec<blood_search.fetch.Upstream> {
     let rawq = q.trim().clone()
     let eq = blood_search.fetch.url_encode(rawq.clone())
     let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
@@ -453,13 +506,29 @@ pub fn general_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
     ups.push(fast_json_up("wikipedia", wikipedia_url(rawq.clone(), n)))
     ups.push(fast_json_up("ddg-instant", ddg_instant_url(eq)))
     if wants_man_general(rawq.clone()) {
-        ups.push(fast_up("man-arch", man_arch_url(rawq), "text/html"))
+        ups.push(fast_up("man-arch", man_arch_url(rawq.clone()), "text/html"))
     }
+    if !exa_url.is_empty() { ups.push(exa_up_with(rawq, exa_url)) }
     ups
 }
 
+pub fn general_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    general_upstreams_with(q, n, exa_url_now())
+}
+
+fn upstreams_for_with(category: str, q: str, n: u64, exa_url: str) -> Vec<blood_search.fetch.Upstream> {
+    let cat = normalize_category(category)
+    if cat == "science" { return science_upstreams(q, n) }
+    if cat == "it" { return it_upstreams_with(q, n, exa_url) }
+    if cat == "blogs" { return blogs_upstreams_with(q, n, exa_url) }
+    if cat == "facts" { return facts_upstreams(q, n) }
+    general_upstreams_with(q, n, exa_url)
+}
+
 /// The upstreams of one category; an unknown category gets the diverse general wave.
-pub fn upstreams_for(category: str, q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+pub fn upstreams_for(category: str, q: str, n: u64) -> Vec<blood_search.fetch.Upstream>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let cat = normalize_category(category)
     if cat == "science" { return science_upstreams(q, n) }
     if cat == "it" { return it_upstreams(q, n) }
@@ -967,16 +1036,25 @@ fn contains_word_token(low: str, word: str) -> bool {
     false
 }
 
-/// Dependency-bot PR noise (`chore(deps`, `build(deps`, Dependabot, Renovate, version bumps)
-/// never belongs in code results, while legitimate topics like "bump allocator" stay.
-pub fn is_dep_noise(title: str) -> bool {
-    let low = blood_search.util.ascii_lower(title)
-    if low.contains("chore(deps") || low.contains("build(deps") { return true }
-    if low.contains("dependabot") { return true }
-    if low.contains("renovate[bot]") || low.contains("renovate:") { return true }
-    if contains_word_token(low.clone(), "renovate") { return true }
-    if low.contains("bump ") {
-        if low.contains(" from ") || low.contains(" to ") || low.contains("deps") || low.contains("version") {
+fn renovate_pattern(low: str) -> bool {
+    if low.contains("update rust crate ") || low.contains("update dependency ") { return true }
+    if low.contains("update crate ") || low.contains("this pr contains the following updates") { return true }
+    if low.contains("configure renovate") || low.contains("update all non-major dependencies") { return true }
+    false
+}
+
+/// Dependency-bot PR noise (`chore(deps`, `build(deps`, Dependabot, Renovate title/body patterns,
+/// version bumps) never belongs in code results, while legitimate topics like "bump allocator" stay.
+pub fn is_dep_noise(title: str, snippet: str) -> bool {
+    let low_t = blood_search.util.ascii_lower(title)
+    let low_s = blood_search.util.ascii_lower(snippet)
+    if low_t.contains("chore(deps") || low_t.contains("build(deps") { return true }
+    if low_t.contains("dependabot") { return true }
+    if low_t.contains("renovate[bot]") || low_t.contains("renovate:") { return true }
+    if contains_word_token(low_t.clone(), "renovate") { return true }
+    if renovate_pattern(low_t.clone()) || renovate_pattern(low_s) { return true }
+    if low_t.contains("bump ") {
+        if low_t.contains(" from ") || low_t.contains(" to ") || low_t.contains("deps") || low_t.contains("version") {
             return true
         }
     }
@@ -991,7 +1069,7 @@ pub fn parse_github_issues(json: str, max: u64, mut out: Vec<blood_search.fetch.
     for i in 0..tmp.len() {
         if out.len() >= stop_at { break }
         let h = tmp[i].clone()
-        if is_dep_noise(h.title.clone()) { continue }
+        if is_dep_noise(h.title.clone(), h.snippet.clone()) { continue }
         out.push(h)
     }
 }
@@ -1034,30 +1112,58 @@ pub fn collect_tracked_bodies(
     for i in 0..ups.len() {
         let engine = ups[i].engine.clone()
         match bodies.get(i) ?? .None {
-            .Some(body) => parse_body(engine, body, n, mut hits),
+            .Some(body) => {
+                if engine == "exa" {
+                    if !blood_search.fetch.parse_exa_mcp(body, n, mut hits) {
+                        unresponsive.push(engine)
+                    }
+                } else {
+                    parse_body(engine, body, n, mut hits)
+                }
+            },
             .None => unresponsive.push(engine),
         }
     }
     (hits, unresponsive)
 }
 
+fn run_upstreams(
+    ups: Vec<blood_search.fetch.Upstream>, ua: str, n: u64, cache_dir: str
+) -> (Vec<blood_search.fetch.SearchHit>, Vec<str>, u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let total = ups.len()
+    let bodies = blood_search.fetch.fan_out(ups.clone(), ua)
+    let (hits, unresponsive) = collect_tracked_bodies(ups, bodies, n)
+    if unresponsive.contains("exa".clone()) {
+        blood_search.fetch.mark_exa_cooldown(cache_dir, blood_search.util.now_epoch_s())
+    }
+    (hits, unresponsive, total)
+}
+
+fn collect_tracked_with(category: str, query: str, limit: u64, ua: str, cache_dir: str, exa_url: str)
+    -> (Vec<blood_search.fetch.SearchHit>, Vec<str>, u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let n = per_engine(limit)
+    let ups = upstreams_for_with(category, query.trim().clone(), n, exa_url)
+    run_upstreams(ups, ua, n, cache_dir)
+}
+
 /// Every source of one category asked at once, plus the engines that were unreachable and the
 /// total upstream count. The raw trimmed query reaches `upstreams_for`; each source encodes it.
 fn collect_tracked(category: str, query: str, limit: u64, ua: str)
     -> (Vec<blood_search.fetch.SearchHit>, Vec<str>, u64)
-    needs { std.sys.Process, std.tasks.Tasks } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let n = per_engine(limit)
     let ups = upstreams_for(category, query.trim().clone(), n)
-    let total = ups.len()
-    let bodies = blood_search.fetch.fan_out(ups.clone(), ua)
-    let (hits, unresponsive) = collect_tracked_bodies(ups, bodies, n)
-    (hits, unresponsive, total)
+    let cache_dir = blood_search.cache.dir_path() ?? ""
+    run_upstreams(ups, ua, n, cache_dir)
 }
 
 // ---------------------------------------------------------------- ranking
 
 /// Static quality of one engine: reference sources outrank chatty aggregators.
 pub fn engine_weight(engine: str) -> u64 {
+    if engine == "exa" { return 32u64 }
     if engine == "wikipedia" { return 30u64 }
     if engine == "openalex" { return 29u64 }
     if engine == "arxiv" { return 28u64 }
@@ -1797,10 +1903,35 @@ pub struct WireResult {
     pub unresponsive: Vec<str>,
 }
 
+/// Wire path that receives its cache directory from `serve` and reads Exa settings without the
+/// `std.sys.Env` capability (the HTTP worker path cannot hold it).
+pub fn collect_wire_result_in(
+    query: str, limit: u64, category: str, compact: bool, ua: str, cache_dir: str
+) -> WireResult
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let cat = normalize_category(category)
+    let n = clamp_wire_limit(limit)
+    let now = blood_search.util.now_epoch_s()
+    let exa_url = if blood_search.fetch.exa_enabled_proc() {
+        if blood_search.fetch.exa_in_cooldown(cache_dir.clone(), now) {
+            "".clone()
+        } else {
+            blood_search.fetch.exa_url_proc()
+        }
+    } else {
+        "".clone()
+    }
+    let (hits, unresponsive, total) =
+        collect_tracked_with(cat.clone(), query.clone(), n, ua, cache_dir, exa_url)
+    let failed_all = hits.is_empty() && total > 0u64 && unresponsive.len() == total
+    let json = render_wire_json_with(query, hits, cat, n, compact, unresponsive.clone())
+    WireResult { json, failed_all, unresponsive }
+}
+
 /// Fan out, merge, diversify and render the wire JSON while tracking which upstreams returned
 /// empty or errored. `failed_all` is true when every upstream returned nothing.
 pub fn collect_wire_result(query: str, limit: u64, category: str, compact: bool, ua: str) -> WireResult
-    needs { std.sys.Process, std.tasks.Tasks } {
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let cat = normalize_category(category)
     let n = clamp_wire_limit(limit)
     let (hits, unresponsive, total) = collect_tracked(cat.clone(), query.clone(), n, ua)
@@ -1811,7 +1942,7 @@ pub fn collect_wire_result(query: str, limit: u64, category: str, compact: bool,
 
 /// Convenience wrapper returning only the rendered wire JSON from the tracked collector.
 pub fn wire_json(query: str, limit: u64, category: str, compact: bool, ua: str) -> str
-    needs { std.sys.Process, std.tasks.Tasks } {
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let result = collect_wire_result(query, limit, category, compact, ua)
     result.json
 }

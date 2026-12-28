@@ -212,75 +212,91 @@ test "source URLs hit the documented zero-key endpoints" {
 }
 
 test "categories route to their own engine sets" {
-    let science = blood_search.sources.upstreams_for("science", "raft", 8u64)
-    assert science.len() == 5u64
-    assert science[0u64].engine == "openalex"
-    assert science[1u64].engine == "arxiv"
-    // Crossref stays where its journals are the point: `science`, never the general wave.
-    assert science[2u64].engine == "crossref"
-    assert science[3u64].engine == "europepmc"
-    assert science[4u64].engine == "hf-papers"
-    // Crossref keeps a tight 1.4 s budget and every science upstream is capped at <= 2 s.
-    assert science[2u64].budget_ms == 1400u64
-    for i in 0..science.len() {
-        assert science[i].budget_ms <= 2000u64
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_NO_CACHE", "1")])?),
+        } {
+            let science = blood_search.sources.upstreams_for("science", "raft", 8u64)
+            assert science.len() == 5u64
+            assert science[0u64].engine == "openalex"
+            assert science[1u64].engine == "arxiv"
+            // Crossref stays where its journals are the point: `science`, never the general wave.
+            assert science[2u64].engine == "crossref"
+            assert science[3u64].engine == "europepmc"
+            assert science[4u64].engine == "hf-papers"
+            // Crossref keeps a tight 1.4 s budget and every science upstream is capped at <= 2 s.
+            assert science[2u64].budget_ms == 1400u64
+            for i in 0..science.len() {
+                assert science[i].budget_ms <= 2000u64
+            }
+            assert science[0u64].budget_ms == 2000u64
+            assert science[1u64].budget_ms == 2000u64
+            assert science[3u64].budget_ms == 2000u64
+            assert science[4u64].budget_ms == 1800u64
+            assert blood_search.sources.timeout_s_for("science") == 4u64
+
+            // A language-neutral query gets the full it fan-out, including both web and Rust sources
+            // plus the default-on Exa MCP neural web upstream.
+            let it = blood_search.sources.upstreams_for("it", "raft", 8u64)
+            assert it.len() == 11u64
+            assert it[0u64].engine == "github-repos"
+            assert it[1u64].engine == "github-issues"
+            assert it[2u64].engine == "stackoverflow"
+            assert it[3u64].engine == "mdn"
+            assert it[4u64].engine == "npm"
+            assert it[5u64].engine == "docs-rs"
+            assert it[6u64].engine == "crates"
+            assert it[7u64].engine == "unix-se"
+            assert it[8u64].engine == "archwiki"
+            assert it[9u64].engine == "man-arch"
+            assert it[10u64].engine == "exa"
+            assert it[10u64].url == "https://mcp.exa.ai/mcp"
+            assert it[10u64].post_body.contains("web_search_exa")
+            assert it[10u64].budget_ms == 1800u64
+            assert it[0u64].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
+            assert blood_search.sources.timeout_s_for("it") == 3u64
+
+            // Fast engines, all in one wave: HN and Lobsters bring external open-web articles,
+            // GitHub repos/issues and StackOverflow add developer hits, arXiv belongs to `science` only,
+            // Crossref is gone (it stalled at its ceiling), MDN is gone from `general` (it only knows
+            // web-platform pages, so it answered off-topic queries with `Django/Deployment`-style noise)
+            // and Wiby is gone (its 1990s Windows/qmail tail drowned out real answers).
+            let general = blood_search.sources.upstreams_for("", "raft", 8u64)
+            assert general.len() == 8u64
+            assert general[0u64].engine == "hn"
+            assert general[1u64].engine == "lobsters"
+            assert general[2u64].engine == "github-repos"
+            assert general[3u64].engine == "github-issues"
+            assert general[4u64].engine == "stackoverflow"
+            assert general[5u64].engine == "wikipedia"
+            assert general[6u64].engine == "ddg-instant"
+            assert general[7u64].engine == "exa"
+            for i in 0..general.len() {
+                assert general[i].engine != "crossref"
+                assert general[i].engine != "mdn"
+                assert general[i].engine != "arxiv"
+                assert general[i].engine != "wiby"
+                if general[i].engine != "exa" {
+                    assert general[i].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
+                }
+            }
+            assert general[1u64].accept == "text/html"
+            assert blood_search.sources.timeout_s_for("general") == 3u64
+
+            let blogs = blood_search.sources.upstreams_for("blogs", "raft", 8u64)
+            assert blogs.len() == 4u64
+            assert blogs[0u64].engine == "hn"
+            assert blogs[1u64].engine == "lobsters"
+            assert blogs[2u64].engine == "marginalia"
+            assert blogs[3u64].engine == "exa"
+            // HN and Lobsters keep the full 2.5 s budget and Marginalia 2.0 s, so parallel load never
+            // empties `blogs` with premature timeouts.
+            assert blogs[0u64].budget_ms == 2500u64
+            assert blogs[1u64].budget_ms == 2500u64
+            assert blogs[2u64].budget_ms == 2000u64
+            assert blogs[3u64].budget_ms == 1800u64
+        }
     }
-    assert science[0u64].budget_ms == 2000u64
-    assert science[1u64].budget_ms == 2000u64
-    assert science[3u64].budget_ms == 2000u64
-    assert science[4u64].budget_ms == 1800u64
-    assert blood_search.sources.timeout_s_for("science") == 4u64
-
-    // A language-neutral query gets the full it fan-out, including both web and Rust sources.
-    let it = blood_search.sources.upstreams_for("it", "raft", 8u64)
-    assert it.len() == 10u64
-    assert it[0u64].engine == "github-repos"
-    assert it[1u64].engine == "github-issues"
-    assert it[2u64].engine == "stackoverflow"
-    assert it[3u64].engine == "mdn"
-    assert it[4u64].engine == "npm"
-    assert it[5u64].engine == "docs-rs"
-    assert it[6u64].engine == "crates"
-    assert it[7u64].engine == "unix-se"
-    assert it[8u64].engine == "archwiki"
-    assert it[9u64].engine == "man-arch"
-    assert it[0u64].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
-    assert blood_search.sources.timeout_s_for("it") == 3u64
-
-    // Seven fast engines, all in one wave: HN and Lobsters bring external open-web articles,
-    // GitHub repos/issues and StackOverflow add developer hits, arXiv belongs to `science` only,
-    // Crossref is gone (it stalled at its ceiling), MDN is gone from `general` (it only knows
-    // web-platform pages, so it answered off-topic queries with `Django/Deployment`-style noise)
-    // and Wiby is gone (its 1990s Windows/qmail tail drowned out real answers).
-    let general = blood_search.sources.upstreams_for("", "raft", 8u64)
-    assert general.len() == 7u64
-    assert general[0u64].engine == "hn"
-    assert general[1u64].engine == "lobsters"
-    assert general[2u64].engine == "github-repos"
-    assert general[3u64].engine == "github-issues"
-    assert general[4u64].engine == "stackoverflow"
-    assert general[5u64].engine == "wikipedia"
-    assert general[6u64].engine == "ddg-instant"
-    for i in 0..general.len() {
-        assert general[i].engine != "crossref"
-        assert general[i].engine != "mdn"
-        assert general[i].engine != "arxiv"
-        assert general[i].engine != "wiby"
-        assert general[i].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
-    }
-    assert general[1u64].accept == "text/html"
-    assert blood_search.sources.timeout_s_for("general") == 3u64
-
-    let blogs = blood_search.sources.upstreams_for("blogs", "raft", 8u64)
-    assert blogs.len() == 3u64
-    assert blogs[0u64].engine == "hn"
-    assert blogs[1u64].engine == "lobsters"
-    assert blogs[2u64].engine == "marginalia"
-    // HN and Lobsters keep the full 2.5 s budget and Marginalia 2.0 s, so parallel load never
-    // empties `blogs` with premature timeouts.
-    assert blogs[0u64].budget_ms == 2500u64
-    assert blogs[1u64].budget_ms == 2500u64
-    assert blogs[2u64].budget_ms == 2000u64
 }
 
 test "the lobsters source URL is the documented relevance-ordered story search" {
@@ -545,18 +561,24 @@ test "an on-topic hit outranks a zero-overlap engine top hit" {
 }
 
 test "mdn is in the it category only" {
-    let it = blood_search.sources.upstreams_for("it", "javascript array", 8u64)
-    let general = blood_search.sources.upstreams_for("general", "javascript array", 8u64)
-    let it_mdn: u64 = 0u64
-    for i in 0..it.len() {
-        if it[i].engine == "mdn" { it_mdn = it_mdn + 1u64 }
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_NO_CACHE", "1")])?),
+        } {
+            let it = blood_search.sources.upstreams_for("it", "javascript array", 8u64)
+            let general = blood_search.sources.upstreams_for("general", "javascript array", 8u64)
+            let it_mdn: u64 = 0u64
+            for i in 0..it.len() {
+                if it[i].engine == "mdn" { it_mdn = it_mdn + 1u64 }
+            }
+            let general_mdn: u64 = 0u64
+            for i in 0..general.len() {
+                if general[i].engine == "mdn" { general_mdn = general_mdn + 1u64 }
+            }
+            assert it_mdn == 1u64
+            assert general_mdn == 0u64
+        }
     }
-    let general_mdn: u64 = 0u64
-    for i in 0..general.len() {
-        if general[i].engine == "mdn" { general_mdn = general_mdn + 1u64 }
-    }
-    assert it_mdn == 1u64
-    assert general_mdn == 0u64
 }
 
 // ---------------------------------------------------------------- new source parsers
@@ -651,15 +673,24 @@ test "openalex trimmed select payload reads the title field" {
 test "github-repos has its own weight and dependency-bot PRs are filtered" {
     assert blood_search.sources.engine_weight("github-repos") == 21u64
     assert blood_search.sources.engine_weight("github") == 21u64
+    assert blood_search.sources.engine_weight("exa") == 32u64
+    assert blood_search.sources.engine_weight("exa") > blood_search.sources.engine_weight("wikipedia")
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     blood_search.sources.parse_github_issues(GITHUB_ISSUES_NOISE, 8u64, mut hits)
     assert hits.len() == 1u64
     assert hits[0u64].title == "Fix crash in parser"
-    assert blood_search.sources.is_dep_noise("chore(deps): update lockfile")
-    assert blood_search.sources.is_dep_noise("Bump tokio to 1.40")
-    assert blood_search.sources.is_dep_noise("[dependabot] bump x")
-    assert blood_search.sources.is_dep_noise("Renovate: pin action")
-    assert !blood_search.sources.is_dep_noise("Fix crash in parser")
+    assert blood_search.sources.is_dep_noise("chore(deps): update lockfile", "")
+    assert blood_search.sources.is_dep_noise("Bump tokio to 1.40", "")
+    assert blood_search.sources.is_dep_noise("[dependabot] bump x", "")
+    assert blood_search.sources.is_dep_noise("Renovate: pin action", "")
+    assert !blood_search.sources.is_dep_noise("Fix crash in parser", "")
+    // Renovate PRs carry their signal in the title and body patterns.
+    assert blood_search.sources.is_dep_noise("Update Rust crate tokio to 1.51.6 [SECURITY]", "This PR contains the following updates...")
+    assert blood_search.sources.is_dep_noise("Update dependency serde to v1.0.200", "")
+    assert blood_search.sources.is_dep_noise("Update crate foo", "")
+    assert blood_search.sources.is_dep_noise("chore: configure renovate", "")
+    assert blood_search.sources.is_dep_noise("Update all non-major dependencies", "")
+    assert !blood_search.sources.is_dep_noise("Fix tokio runtime panic on shutdown", "A legitimate Rust crate issue")
 }
 
 // ---------------------------------------------------------------- ranking quality
@@ -856,9 +887,9 @@ test "compact wire output trims category and single-engine engines, and titles a
 
 test "collect_tracked_bodies only flags .None as unresponsive, not 0-hit 200s" {
     let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
-    ups.push(blood_search.fetch.Upstream { engine: "crossref", url: "https://api.crossref.org/works?query=raft", accept: "application/json", budget_ms: 2500u64 })
-    ups.push(blood_search.fetch.Upstream { engine: "wikipedia", url: "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=4&srsearch=raft", accept: "application/json", budget_ms: 2500u64 })
-    ups.push(blood_search.fetch.Upstream { engine: "ddg-instant", url: "https://api.duckduckgo.com/?q=raft&format=json", accept: "application/json", budget_ms: 2500u64 })
+    ups.push(blood_search.fetch.Upstream { engine: "crossref", url: "https://api.crossref.org/works?query=raft", accept: "application/json", budget_ms: 2500u64, post_body: "".clone() })
+    ups.push(blood_search.fetch.Upstream { engine: "wikipedia", url: "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=4&srsearch=raft", accept: "application/json", budget_ms: 2500u64, post_body: "".clone() })
+    ups.push(blood_search.fetch.Upstream { engine: "ddg-instant", url: "https://api.duckduckgo.com/?q=raft&format=json", accept: "application/json", budget_ms: 2500u64, post_body: "".clone() })
     let bodies: Vec<Option<str>> = Vec.new()
     // Healthy HTTP 200 bodies that legitimately contain zero hits.
     bodies.push(.Some("[]".clone()))
@@ -940,15 +971,15 @@ test "title-only dedup is restricted to scholarly engines" {
 }
 
 test "is_dep_noise keeps legitimate bump and renovated topics" {
-    assert blood_search.sources.is_dep_noise("chore(deps): update lockfile")
-    assert blood_search.sources.is_dep_noise("build(deps): bump foo to 2.0")
-    assert blood_search.sources.is_dep_noise("[dependabot] bump x")
-    assert blood_search.sources.is_dep_noise("renovate[bot] update")
-    assert blood_search.sources.is_dep_noise("Renovate: pin action")
-    assert blood_search.sources.is_dep_noise("Bump tokio to 1.40")
-    assert !blood_search.sources.is_dep_noise("bump allocator design")
-    assert !blood_search.sources.is_dep_noise("renovated kitchen")
-    assert !blood_search.sources.is_dep_noise("Fix crash in parser")
+    assert blood_search.sources.is_dep_noise("chore(deps): update lockfile", "")
+    assert blood_search.sources.is_dep_noise("build(deps): bump foo to 2.0", "")
+    assert blood_search.sources.is_dep_noise("[dependabot] bump x", "")
+    assert blood_search.sources.is_dep_noise("renovate[bot] update", "")
+    assert blood_search.sources.is_dep_noise("Renovate: pin action", "")
+    assert blood_search.sources.is_dep_noise("Bump tokio to 1.40", "")
+    assert !blood_search.sources.is_dep_noise("bump allocator design", "")
+    assert !blood_search.sources.is_dep_noise("renovated kitchen", "")
+    assert !blood_search.sources.is_dep_noise("Fix crash in parser", "")
 }
 
 test "is_arxiv_abs checks the host and the /abs/ path" {
@@ -1057,27 +1088,39 @@ test "official docs hosts outrank random demo pages" {
 }
 
 test "it routing keeps MDN/npm for web queries and excludes them for Rust" {
-    let rust = engine_names(blood_search.sources.upstreams_for("it", "rust tokio select biased", 8u64))
-    assert rust.contains("docs-rs")
-    assert rust.contains("crates")
-    assert rust.contains("man-arch")
-    assert !rust.contains("mdn")
-    assert !rust.contains("npm")
-    let web = engine_names(blood_search.sources.upstreams_for("it", "playwright waitForResponse", 8u64))
-    assert web.contains("mdn")
-    assert web.contains("npm")
-    assert web.contains("man-arch")
-    assert !web.contains("docs-rs")
-    assert !web.contains("crates")
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_NO_CACHE", "1")])?),
+        } {
+            let rust = engine_names(blood_search.sources.upstreams_for("it", "rust tokio select biased", 8u64))
+            assert rust.contains("docs-rs")
+            assert rust.contains("crates")
+            assert rust.contains("man-arch")
+            assert !rust.contains("mdn")
+            assert !rust.contains("npm")
+            let web = engine_names(blood_search.sources.upstreams_for("it", "playwright waitForResponse", 8u64))
+            assert web.contains("mdn")
+            assert web.contains("npm")
+            assert web.contains("man-arch")
+            assert !web.contains("docs-rs")
+            assert !web.contains("crates")
+        }
+    }
 }
 
 test "general routing adds man-arch only for CLI, Linux and systems queries" {
-    let cli = engine_names(blood_search.sources.upstreams_for("general", "git worktree remove locked", 8u64))
-    assert cli.contains("man-arch")
-    let curl = engine_names(blood_search.sources.upstreams_for("general", "curl --proto =https", 8u64))
-    assert curl.contains("man-arch")
-    let plain = engine_names(blood_search.sources.upstreams_for("general", "raft consensus", 8u64))
-    assert !plain.contains("man-arch")
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_NO_CACHE", "1")])?),
+        } {
+            let cli = engine_names(blood_search.sources.upstreams_for("general", "git worktree remove locked", 8u64))
+            assert cli.contains("man-arch")
+            let curl = engine_names(blood_search.sources.upstreams_for("general", "curl --proto =https", 8u64))
+            assert curl.contains("man-arch")
+            let plain = engine_names(blood_search.sources.upstreams_for("general", "raft consensus", 8u64))
+            assert !plain.contains("man-arch")
+        }
+    }
 }
 
 test "man_query picks the command or manpage token" {
@@ -1091,12 +1134,25 @@ test "man_query picks the command or manpage token" {
 
 test "HN uses optionalWords and Wikipedia strips conversational filler" {
     let hn = blood_search.sources.hackernews_url("SQLite FTS5 bm25 negative", 5u64)
-    assert hn.contains("query=SQLite%20FTS5%20bm25%20negative")
-    assert hn.contains("optionalWords=sqlite,fts5,bm25,negative")
+    assert hn.contains("query=sqlite%20fts5%20bm25%20negative")
+    assert hn.contains("optionalWords=fts5,bm25,negative")
     let udp = blood_search.sources.wikipedia_url("difference between TCP and UDP", 5u64)
     assert udp.contains("srsearch=tcp%20udp")
     let sourdough = blood_search.sources.wikipedia_url("best sourdough hydration percentage", 5u64)
     assert sourdough.contains("srsearch=sourdough%20hydration%20percentage")
+}
+
+test "HN strips conversational filler and keeps the anchor token required" {
+    let hn = blood_search.sources.hackernews_url("best sourdough hydration percentage", 8u64)
+    assert !hn.contains("best")
+    assert hn.contains("query=sourdough%20hydration%20percentage")
+    assert hn.contains("optionalWords=hydration,percentage")
+    assert !hn.contains("optionalWords=sourdough")
+    let tutorial = blood_search.sources.hackernews_url("best sqlite tutorial guide", 5u64)
+    assert !tutorial.contains("tutorial")
+    assert !tutorial.contains("guide")
+    assert tutorial.contains("query=sqlite")
+    assert tutorial.ends_with("optionalWords=")
 }
 
 test "unix-se excerpts get unix.stackexchange URLs and rich snippets" {
@@ -1126,8 +1182,14 @@ test "lobsters relaxes long queries to three distinctive tokens" {
     assert !lmax.contains("sympathy")
     assert blood_search.sources.lobsters_url("raft")
         == "https://lobste.rs/search?q=raft&what=stories&order=relevance"
-    let blogs = blood_search.sources.upstreams_for("blogs", "io_uring sqpoll memory ordering", 8u64)
-    assert blogs[1u64].url.contains("q=io_uring%20sqpoll%20memory&")
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_NO_CACHE", "1")])?),
+        } {
+            let blogs = blood_search.sources.upstreams_for("blogs", "io_uring sqpoll memory ordering", 8u64)
+            assert blogs[1u64].url.contains("q=io_uring%20sqpoll%20memory&")
+        }
+    }
 }
 
 test "exact man-page stem outranks a lookalike page" {
@@ -1174,4 +1236,75 @@ test "Wikipedia TCP and UDP results stay in the top three for a comparison query
     assert blood_search.sources.query_tokens("difference between TCP and UDP").len() == 2u64
     let udp = blood_search.sources.wikipedia_url("difference between TCP and UDP", 5u64)
     assert udp.contains("srlimit=8")
+}
+
+test "Exa upstream is default-on, disableable, key-aware and skipped during cooldown" {
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([
+                ("BLOOD_SEARCH_NO_CACHE", "1"),
+            ])?),
+        } {
+            let general = engine_names(blood_search.sources.upstreams_for("general", "raft", 8u64))
+            assert general.contains("exa")
+            let it = engine_names(blood_search.sources.upstreams_for("it", "raft", 8u64))
+            assert it.contains("exa")
+            let blogs = engine_names(blood_search.sources.upstreams_for("blogs", "raft", 8u64))
+            assert blogs.contains("exa")
+        }
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([
+                ("BLOOD_SEARCH_NO_CACHE", "1"),
+                ("BLOOD_SEARCH_EXA", "0"),
+            ])?),
+        } {
+            let general = engine_names(blood_search.sources.upstreams_for("general", "raft", 8u64))
+            assert !general.contains("exa")
+            let it = engine_names(blood_search.sources.upstreams_for("it", "raft", 8u64))
+            assert !it.contains("exa")
+            let blogs = engine_names(blood_search.sources.upstreams_for("blogs", "raft", 8u64))
+            assert !blogs.contains("exa")
+        }
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([
+                ("BLOOD_SEARCH_NO_CACHE", "1"),
+                ("EXA_API_KEY", "wrong-key"),
+                ("BLOOD_SEARCH_EXA_KEY", "right-key"),
+            ])?),
+        } {
+            let ups = blood_search.sources.upstreams_for("general", "raft", 8u64)
+            let found = false
+            for i in 0..ups.len() {
+                if ups[i].engine == "exa" {
+                    found = true
+                    assert ups[i].url == "https://mcp.exa.ai/mcp?exaApiKey=right-key"
+                    assert ups[i].accept.contains("text/event-stream")
+                    assert ups[i].post_body.contains("\"name\":\"web_search_exa\"")
+                }
+            }
+            assert found
+        }
+        let root = std.r#test.TempDir.with_prefix("blood-search-exa-route")?
+        defer root.close()?
+        let dir = root.path()
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([
+                ("BLOOD_SEARCH_CACHE_DIR", dir.clone()),
+            ])?),
+        } {
+            blood_search.fetch.mark_exa_cooldown(dir.clone(), blood_search.util.now_epoch_s())
+            let general = engine_names(blood_search.sources.upstreams_for("general", "raft", 8u64))
+            assert !general.contains("exa")
+        }
+        // --no-cache ignores the disk cooldown marker so cold tests stay deterministic.
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([
+                ("BLOOD_SEARCH_CACHE_DIR", dir.clone()),
+                ("BLOOD_SEARCH_NO_CACHE", "1"),
+            ])?),
+        } {
+            let general = engine_names(blood_search.sources.upstreams_for("general", "raft", 8u64))
+            assert general.contains("exa")
+        }
+    }
 }

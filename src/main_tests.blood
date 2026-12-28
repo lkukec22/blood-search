@@ -82,6 +82,13 @@ test "the usage text documents every subcommand and every setting" {
     assert text.contains("BLOOD_SEARCH_FIRECRAWL_URL")
     assert text.contains("BLOOD_SEARCH_USER_AGENT")
     assert text.contains("BLOOD_SEARCH_SERVE_WORKERS")
+    assert text.contains("BLOOD_SEARCH_EXA")
+    assert text.contains("BLOOD_SEARCH_EXA_KEY")
+    assert text.contains("EXA_API_KEY")
+    assert text.contains("Exa MCP")
+    assert text.contains("https://mcp.exa.ai/mcp")
+    assert text.contains("60 s rate-limit circuit breaker")
+    assert text.contains("21 keyless sources")
     assert text.contains("TMPDIR")
     assert text.contains(blood_search.VERSION)
 }

@@ -980,3 +980,105 @@ test "huggingface papers parse into arxiv hits with upvotes and clean summaries"
     assert hits[0u64].meta.contains("459 upvotes")
     assert hits[0u64].snippet == "We introduce our first-generation reasoning models."
 }
+
+// ---------------------------------------------------------------- Exa MCP and man ordering
+
+test "man.archlinux keeps a top exact match with its later <dd> description at index 0" {
+    let html = r#"
+<ul>
+ <li><a href="/man/core/curl/curl.1.en">curl(1)</a> [en]</li>
+</ul>
+<ul>
+ <li><a href="/man/extra/buf/buf-curl.1.en">buf-curl(1)</a> [en]</li>
+ <li><a href="/man/core/curl/curl.1.en">curl(1)</a> [en]</li>
+ <li><a href="/man/core/git/git-worktree.1.en">git-worktree(1)</a> [en]</li>
+</ul>
+<dl>
+ <dt><a href="/man/extra/buf/buf-curl.1.en">buf-curl(1)</a> [en]</dt>
+ <dd><b>buf-curl</b> - buf curl plugin</dd>
+ <dt><a href="/man/core/curl/curl.1.en">curl(1)</a> [en]</dt>
+ <dd><b>curl</b> - transfer a URL</dd>
+ <dt><a href="/man/core/git/git-worktree.1.en">git-worktree(1)</a> [en]</dt>
+ <dd><b>git-worktree</b> - manage multiple working trees</dd>
+</dl>
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_man_archlinux(html, 8u64, mut hits)
+    assert hits.len() == 3u64
+    assert hits[0u64].title == "curl(1)"
+    assert hits[0u64].urls[0u64] == "https://man.archlinux.org/man/core/curl/curl.1.en"
+    assert hits[0u64].snippet == "curl - transfer a URL"
+    assert hits[1u64].title == "buf-curl(1)"
+    assert hits[1u64].snippet == "buf-curl - buf curl plugin"
+    assert hits[2u64].title == "git-worktree(1)"
+    assert hits[2u64].snippet == "git-worktree - manage multiple working trees"
+}
+
+test "Exa MCP parser handles SSE and plain JSON blocks with clean fields" {
+    let plain = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Title: Raft\tConsensus\nAuthor: Ada Lovelace\nPublished Date: 2014-05-01T00:00:00Z\nURL: https://example.org/raft\nText: Raft is a consensus algorithm for replicated logs.\n\nTitle: Bad URL\nURL: javascript:alert(1)\nText: ignored"}]}}"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    assert blood_search.fetch.parse_exa_mcp(plain, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].source == "exa"
+    assert hits[0u64].title == "Raft Consensus"
+    assert hits[0u64].urls[0u64] == "https://example.org/raft"
+    assert hits[0u64].meta.contains("2014")
+    assert hits[0u64].meta.contains("Ada Lovelace")
+    assert hits[0u64].snippet == "Raft is a consensus algorithm for replicated logs."
+    assert hits[0u64].popularity == 0u64
+    assert !hits[0u64].is_accepted
+
+    let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: Sourdough\\nURL: https://example.org/sourdough\\nText: Hydration matters.\"}]}}\n\n"
+    let sse_hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    assert blood_search.fetch.parse_exa_mcp(sse, 8u64, mut sse_hits)
+    assert sse_hits.len() == 1u64
+    assert sse_hits[0u64].title == "Sourdough"
+    assert sse_hits[0u64].snippet == "Hydration matters."
+}
+
+test "Exa MCP parser rejects rate limits and errors without leaking text as a hit" {
+    let plain: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    assert !blood_search.fetch.parse_exa_mcp("Too Many Requests", 8u64, mut plain)
+    assert plain.is_empty()
+
+    let err = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"Rate limit exceeded. Sign in to a free Exa account for more.\"}]}}\n\n"
+    let err_hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    assert !blood_search.fetch.parse_exa_mcp(err, 8u64, mut err_hits)
+    assert err_hits.is_empty()
+
+    let signin: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    assert !blood_search.fetch.parse_exa_mcp("Sign in to a free Exa account to continue", 8u64, mut signin)
+    assert signin.is_empty()
+    let garbage: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    assert !blood_search.fetch.parse_exa_mcp("not json at all", 8u64, mut garbage)
+    assert garbage.is_empty()
+}
+
+test "Exa URL, payload, enable switch and 60-second cooldown marker" {
+    assert blood_search.fetch.exa_url_with_key("") == "https://mcp.exa.ai/mcp"
+    assert blood_search.fetch.exa_url_with_key("sk-test") == "https://mcp.exa.ai/mcp?exaApiKey=sk-test"
+    assert blood_search.fetch.exa_url_with_key("a b&c") == "https://mcp.exa.ai/mcp?exaApiKey=a%20b%26c"
+    let payload = blood_search.fetch.exa_payload("raft \"consensus\"")
+    assert payload.contains("\"name\":\"web_search_exa\"")
+    assert payload.contains("\"numResults\":5")
+    assert payload.contains("\"type\":\"fast\"")
+    assert payload.contains("raft \\\"consensus\\\"")
+    assert blood_search.fetch.exa_enabled_raw("1")
+    assert blood_search.fetch.exa_enabled_raw("")
+    assert !blood_search.fetch.exa_enabled_raw("0")
+    assert !blood_search.fetch.exa_enabled_raw("false")
+    assert !blood_search.fetch.exa_enabled_raw("FALSE")
+
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-exa-cooldown")?
+        defer root.close()?
+        let dir = root.path()
+        let now = 1_000_000u64
+        assert !blood_search.fetch.exa_in_cooldown(dir.clone(), now)
+        blood_search.fetch.mark_exa_cooldown(dir.clone(), now)
+        assert blood_search.fetch.exa_in_cooldown(dir.clone(), now + 59u64)
+        assert !blood_search.fetch.exa_in_cooldown(dir.clone(), now + 60u64)
+        // Cache disabled (empty dir) never suppresses Exa.
+        assert !blood_search.fetch.exa_in_cooldown("", now)
+    }
+}

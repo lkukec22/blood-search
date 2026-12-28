@@ -17,10 +17,15 @@ blood-search mcp                              # MCP server on stdio
   answers the shape clients already parse, so anything pointed at a SearXNG instance works.
 * **MCP server.** Five tools over JSON-RPC 2.0 on stdio: `search_web`, `search_papers`,
   `search_blogs`, `search_code`, `fetch_smart`.
-* **21 free, key-less sources.** Wikipedia, Wikidata, DuckDuckGo Instant Answer, Hacker News
-  (Algolia), Lobsters, StackOverflow, Unix & Linux SE, GitHub repositories, GitHub issues/PRs, MDN,
-  ArchWiki, man.archlinux.org, docs.rs, crates.io, npm, Marginalia, OpenAlex, arXiv, Crossref,
-  EuropePMC and Hugging Face Papers — routed per category and asked in parallel.
+* **21 free, key-less sources plus Exa MCP.** Wikipedia, Wikidata, DuckDuckGo Instant Answer,
+  Hacker News (Algolia), Lobsters, StackOverflow, Unix & Linux SE, GitHub repositories, GitHub
+  issues/PRs, MDN, ArchWiki, man.archlinux.org, docs.rs, crates.io, npm, Marginalia, OpenAlex,
+  arXiv, Crossref, EuropePMC and Hugging Face Papers — routed per category and asked in parallel.
+  Exa MCP (`https://mcp.exa.ai/mcp`) is enabled by default via Exa's public free MCP endpoint with
+  an automatic 60 s rate-limit circuit breaker: when Exa is rate-limited or cooling down, the
+  request skips it and falls back seamlessly to the 21 keyless sources. Optional `EXA_API_KEY` or
+  `BLOOD_SEARCH_EXA_KEY` raises limits (never logged); set `BLOOD_SEARCH_EXA=0` to disable Exa
+  completely.
 * **Exact result caps.** Markdown output returns at most 15 hits; JSON (`--json`, `--compact` or
   `/search?format=json`) accepts `limit` 1-40 (default 20).
 * **Real dedup, not a list of ten GitHub links.** URLs are canonicalized (scheme, `www.` normalized
@@ -50,6 +55,9 @@ blood-search mcp                              # MCP server on stdio
 * `pdftotext` from `poppler-utils` — optional, only needed to extract text from PDFs in `fetch`.
 * Firecrawl — **not a dependency and never required**; optional only when you set
   `BLOOD_SEARCH_FIRECRAWL_URL`.
+* Exa MCP — enabled by default over Exa's public free MCP (`https://mcp.exa.ai/mcp`); no key is
+  required. `EXA_API_KEY` / `BLOOD_SEARCH_EXA_KEY` are optional for higher limits, and
+  `BLOOD_SEARCH_EXA=0` disables the Exa upstream entirely.
 * Python 3 — only for `bench/bench.py`; the binary itself has no Python runtime dependency.
 
 ## Quickstart
@@ -125,6 +133,11 @@ The OpenCode row is a head-to-head run of the same query set through OpenCode's 
 rather than `bench/bench.py`: it is LLM-planned and Exa-backed, so it is not a cold HTTP fan-out and
 the script cannot reproduce it. Everything else in the table is `bench/bench.py`.
 
+The table was measured before Exa MCP became default-on. With Exa enabled, a cold query also fans
+out to `https://mcp.exa.ai/mcp` inside the same parallel wave (1.8 s budget), so it cannot add its
+latency serially; when Exa is rate-limited it is skipped for 60 s and the 21 keyless sources answer
+alone.
+
 Read that honestly, in both directions:
 
 * **SearXNG wins the cold open-web request.** 286 ms against 2245 ms, and more domains per query
@@ -165,18 +178,21 @@ the same Markdown table with every row labelled by its actual category.
 
 | `--cat` | Sources |
 | --- | --- |
-| `general` (default) | Wikipedia, DuckDuckGo Instant Answer, Hacker News, Lobsters, StackOverflow, GitHub repositories, GitHub issues/PRs (no arXiv); man.archlinux.org for CLI/Linux/systems queries |
-| `it` | GitHub repositories, GitHub issues/PRs, StackOverflow, Unix & Linux SE, ArchWiki, man.archlinux.org; MDN and npm for web/JS queries; docs.rs and crates.io for Rust queries |
+| `general` (default) | Wikipedia, DuckDuckGo Instant Answer, Hacker News, Lobsters, StackOverflow, GitHub repositories, GitHub issues/PRs (no arXiv); man.archlinux.org for CLI/Linux/systems queries; Exa MCP when enabled and not in cooldown |
+| `it` | GitHub repositories, GitHub issues/PRs, StackOverflow, Unix & Linux SE, ArchWiki, man.archlinux.org; MDN and npm for web/JS queries; docs.rs and crates.io for Rust queries; Exa MCP when enabled and not in cooldown |
 | `science` | OpenAlex, arXiv, Crossref, EuropePMC, Hugging Face Papers (2.0 s budget, Crossref 1.4 s, HF Papers 1.8 s) |
-| `blogs` | Hacker News, Lobsters, Marginalia (HN/Lobsters 2.5 s, Marginalia 2.0 s budget) |
+| `blogs` | Hacker News, Lobsters, Marginalia; Exa MCP when enabled and not in cooldown (HN/Lobsters 2.5 s, Marginalia 2.0 s, Exa 1.8 s budget) |
 | `facts` | Wikipedia, Wikidata |
 
 ## Security defaults and environment variables
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BLOOD_SEARCH_CACHE_DIR` | `~/.cache/blood-search` | Disk cache directory (10-minute TTL, 256 files max) |
-| `BLOOD_SEARCH_NO_CACHE` | unset | `1` disables the disk cache: network only |
+| `BLOOD_SEARCH_CACHE_DIR` | `~/.cache/blood-search` | Disk cache directory (10-minute TTL, 256 files max; also holds the Exa cooldown marker) |
+| `BLOOD_SEARCH_NO_CACHE` | unset | `1` disables the disk cache and disk cooldown suppression: network only |
+| `BLOOD_SEARCH_EXA` | `1` (enabled) | Exa MCP upstream; `0` or `false` disables it completely |
+| `BLOOD_SEARCH_EXA_KEY` | empty | Optional Exa API key (takes precedence over `EXA_API_KEY`; never logged) |
+| `EXA_API_KEY` | empty | Optional Exa API key for higher limits on `https://mcp.exa.ai/mcp` |
 | `BLOOD_SEARCH_FIRECRAWL_URL` | empty (disabled) | Optional Firecrawl base URL for `fetch_smart`; Firecrawl is not a dependency and is only contacted when you set this |
 | `BLOOD_SEARCH_USER_AGENT` | `blood-search/0.1 (+https://github.com/lkukec22/blood-search)` | User-Agent every upstream sees |
 | `BLOOD_SEARCH_SERVE_WORKERS` | `8` | Worker threads for `serve` (max 32) |
@@ -190,9 +206,15 @@ Defaults worth knowing:
   literals, credentials in the URL, and every private, loopback, link-local, CGNAT, multicast and
   reserved IPv4 range.
 * Upstream requests are bounded: gzip accepted, 1.5 s connect, 2.5 s total for fast engines,
-  science 2.0 s (Crossref 1.4 s), Marginalia 2.0 s. A dead source is simply absent from the answer.
-* No keys, no accounts, no telemetry. Outbound traffic is the public search APIs above, plus your
-  own Firecrawl instance only if you explicitly opt in with `BLOOD_SEARCH_FIRECRAWL_URL`.
+  science 2.0 s (Crossref 1.4 s), Marginalia 2.0 s, Exa 1.8 s. A dead source is simply absent from
+  the answer.
+* Exa MCP is enabled by default (`https://mcp.exa.ai/mcp`) and runs in the same parallel fan-out
+  with an automatic 60 s rate-limit circuit breaker; a rate-limit/error reply marks Exa
+  unresponsive and is never leaked as a result, and the search falls back to the keyless sources.
+  With `BLOOD_SEARCH_NO_CACHE=1` the disk cooldown marker is ignored for deterministic cold runs.
+* No keys or accounts are required and there is no telemetry. Outbound traffic is the public search
+  APIs above, Exa's public MCP endpoint unless `BLOOD_SEARCH_EXA=0`, plus your own Firecrawl
+  instance only if you explicitly opt in with `BLOOD_SEARCH_FIRECRAWL_URL`.
 
 ## Package layout
 
