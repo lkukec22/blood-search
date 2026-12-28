@@ -938,31 +938,74 @@ fn first_token(s: str) -> str {
     s[start..i].clone()
 }
 
-/// Resolve `host` through `getent ahosts` and reject the target if ANY address is non-public.
-/// Returns one public address to pin curl with `--resolve` (prefers IPv4 when both exist).
-fn resolve_public_ip(host: str) -> Result<str, str> needs { std.sys.Process } {
-    let out = match run_command("getent", ["ahosts", host.clone()], 2_000_000_000u64, false) {
-        .Ok(o) => o,
-        .Err(e) => {
-            if e == "missing:getent" {
-                return .Err("could not resolve ${host} (getent not found in PATH)")
-            }
-            return .Err("could not resolve ${host}")
-        },
-    }
-    if !(out.status == (std.sys.Exit.Code { code: 0u8 })) {
-        return .Err("could not resolve ${host}")
-    }
-    let lines = out.stdout.lines()
+/// Parse `getent ahosts` output into unique IP strings.
+pub fn parse_getent_ips(stdout: str) -> Vec<str> {
+    let lines = stdout.lines()
     let ips: Vec<str> = Vec.new()
     let seen: Set<str> = Set.new()
     for i in 0..lines.len() {
         let ip = first_token(lines[i].trim().clone())
-        if ip.is_empty() { continue }
-        if seen.contains(ip.clone()) { continue }
+        if ip.is_empty() || seen.contains(ip.clone()) { continue }
         seen.insert(ip.clone())
         ips.push(ip)
     }
+    ips
+}
+
+/// Parse macOS `dscacheutil -q host -a name <host>` output into unique IPv4/IPv6 strings.
+pub fn parse_dscacheutil_ips(stdout: str) -> Vec<str> {
+    let lines = stdout.lines()
+    let ips: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    for i in 0..lines.len() {
+        let line = lines[i].trim().clone()
+        let val = if line.starts_with("ip_address:") {
+            line[11u64..].trim().clone()
+        } else if line.starts_with("ipv6_address:") {
+            line[13u64..].trim().clone()
+        } else {
+            "".clone()
+        }
+        if val.is_empty() || seen.contains(val.clone()) { continue }
+        seen.insert(val.clone())
+        ips.push(val)
+    }
+    ips
+}
+
+fn resolve_host_ips(host: str) -> Result<Vec<str>, str> needs { std.sys.Process } {
+    match run_command("getent", ["ahosts", host.clone()], 2_000_000_000u64, false) {
+        .Ok(o) => {
+            if !(o.status == (std.sys.Exit.Code { code: 0u8 })) {
+                return .Err("could not resolve ${host}")
+            }
+            return .Ok(parse_getent_ips(o.stdout))
+        },
+        .Err(e) => {
+            if e != "missing:getent" { return .Err("could not resolve ${host}") }
+        },
+    }
+    match run_command("dscacheutil", ["-q", "host", "-a", "name", host.clone()], 2_000_000_000u64, false) {
+        .Ok(o) => {
+            if !(o.status == (std.sys.Exit.Code { code: 0u8 })) {
+                return .Err("could not resolve ${host}")
+            }
+            .Ok(parse_dscacheutil_ips(o.stdout))
+        },
+        .Err(e) => {
+            if e == "missing:dscacheutil" {
+                return .Err("could not resolve ${host} (neither getent nor dscacheutil found in PATH)")
+            }
+            .Err("could not resolve ${host}")
+        },
+    }
+}
+
+/// Resolve `host` through `getent ahosts` (Linux) or `dscacheutil` (macOS) and reject the target
+/// if ANY address is non-public. Returns one public address to pin curl with `--resolve` (prefers
+/// IPv4 when both exist).
+fn resolve_public_ip(host: str) -> Result<str, str> needs { std.sys.Process } {
+    let ips = resolve_host_ips(host.clone())?
     if ips.is_empty() { return .Err("could not resolve ${host}") }
     let chosen_v4 = "".clone()
     let chosen_any = "".clone()

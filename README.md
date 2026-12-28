@@ -28,11 +28,16 @@ blood-search mcp
 
 ## Quickstart
 
-**Requirements:** `curl`, `getent` (Linux, for `fetch` DNS checks), and optional `pdftotext` (`poppler-utils`) for PDFs.
+**Requirements:** `curl` (required), `getent` (Linux) or `dscacheutil` (macOS, built-in) for `fetch` DNS checks, and optional `pdftotext` (`poppler-utils`) for PDFs.
 
-**Download prebuilt binary (Linux `x86_64` / `aarch64`):**
+**Download prebuilt binary:**
 
 ```sh
+# macOS (Apple Silicon)
+curl -fsSL "https://github.com/lkukec22/blood-search/releases/latest/download/blood-search-macos-arm64" -o ~/.local/bin/blood-search
+chmod +x ~/.local/bin/blood-search
+
+# Linux (x86_64 or aarch64)
 curl -fsSL "https://github.com/lkukec22/blood-search/releases/latest/download/blood-search-linux-$(uname -m)" -o ~/.local/bin/blood-search
 chmod +x ~/.local/bin/blood-search
 ```

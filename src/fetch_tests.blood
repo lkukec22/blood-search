@@ -1191,3 +1191,17 @@ test "best_snippet skips GitHub checklist boilerplate and joins top matching sen
     let clipped = blood_search.fetch.best_snippet("日本語のテキスト", Vec.new(), 4u64)
     assert clipped.len() <= 4u64
 }
+
+test "parse_dscacheutil_ips and parse_getent_ips extract deduplicated IPv4 and IPv6 addresses" {
+    let mac = "name: example.com\nipv6_address: 2606:2800:220:1:248:1893:25c8:1946\nip_address: 93.184.216.34\nip_address: 93.184.216.34\n"
+    let mips = blood_search.fetch.parse_dscacheutil_ips(mac)
+    assert mips.len() == 2u64
+    assert mips[0u64] == "2606:2800:220:1:248:1893:25c8:1946"
+    assert mips[1u64] == "93.184.216.34"
+
+    let lin = "93.184.216.34   STREAM example.com\n93.184.216.34   DGRAM\n2606:2800:220:1:248:1893:25c8:1946 STREAM\n"
+    let lips = blood_search.fetch.parse_getent_ips(lin)
+    assert lips.len() == 2u64
+    assert lips[0u64] == "93.184.216.34"
+    assert lips[1u64] == "2606:2800:220:1:248:1893:25c8:1946"
+}

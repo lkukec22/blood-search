@@ -1,0 +1,101 @@
+name: Release & CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing release tag (e.g. v0.1.0) to upload binaries to"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "v0.0.25"
+
+jobs:
+  build:
+    name: Build & test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            blood_archive: blood-0.0.25-linux-x86_64.tar.gz
+          - os: ubuntu-24.04-arm
+            target: linux-aarch64
+            blood_archive: blood-0.0.25-linux-arm64.tar.gz
+          - os: macos-15
+            target: macos-arm64
+            blood_archive: blood-0.0.25-macos-arm64.tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.blood-toolchain"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/${{ matrix.blood_archive }}" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood-toolchain"
+          blood_bin="$(find "$HOME/.blood-toolchain" -type f -name blood -perm -u+x | head -n 1)"
+          test -n "$blood_bin"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+          "$blood_bin" --version
+
+      - name: Check & test
+        shell: bash
+        run: |
+          blood check
+          BLOOD_NO_VERDICT_CACHE=1 blood test
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          blood build --release -o "dist/blood-search-${{ matrix.target }}"
+          chmod +x "dist/blood-search-${{ matrix.target }}"
+          "./dist/blood-search-${{ matrix.target }}" --version
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-search-${{ matrix.target }}
+          path: dist/blood-search-${{ matrix.target }}
+
+  publish:
+    name: Attach binaries to GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          chmod +x blood-search-*
+          sha256sum blood-search-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" blood-search-* SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" blood-search-* SHA256SUMS.txt \
+              --title "$TAG — blood-search" \
+              --generate-notes
+          fi
