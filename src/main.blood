@@ -1,0 +1,222 @@
+namespace blood_search
+
+// `blood-search`: one zero-dependency binary over the pure-Blood search engine.
+//
+//   blood-search <query> [--json|--compact|--cat=general|it|science|--limit=20]
+//   blood-search serve [--bind 127.0.0.1:8888]
+//   blood-search mcp
+//   blood-search --help | --version
+
+pub const VERSION: str = "0.1.0"
+const DEFAULT_BIND: str = "127.0.0.1:8888"
+
+pub fn usage_text() -> str {
+    std.text.join([
+        "blood-search ${VERSION} — zero-key web search in one pure-Blood binary",
+        "",
+        "Usage: blood-search <query> [--json|--compact|--cat=general|it|science|--limit=N]",
+        "       blood-search search <query> [--json|--compact|--cat=CAT|--limit=N]",
+        "       blood-search serve [--bind ADDR[,ADDR]]",
+        "       blood-search mcp",
+        "       blood-search --help | --version",
+        "",
+        "Commands:",
+        "  search <query>         Fan out over the free engines and print the answer (the default).",
+        "  serve                  HTTP daemon: /healthz plus SearXNG-compatible /search?format=json.",
+        "  mcp                    JSON-RPC 2.0 MCP server on stdio (search_web, search_papers,",
+        "                         search_blogs, search_code, fetch_smart).",
+        "",
+        "Options:",
+        "  --json                 Lean SearXNG-compatible JSON instead of Markdown.",
+        "  --compact              JSON with 80-char snippets (implies --json).",
+        "  --cat CATEGORY         general (default), it, science or blogs.",
+        "  --limit N              Distinct sites to return, 1-40 (default 20, Markdown caps at 15).",
+        "  --bind ADDR[,ADDR]     Loopback or private HOST:PORT addresses (default ${DEFAULT_BIND}).",
+        "",
+        "Environment:",
+        "  BLOOD_SEARCH_CACHE_DIR      Disk cache directory (default ~/.cache/blood-search).",
+        "  BLOOD_SEARCH_NO_CACHE=1     Disable every cache, network only.",
+        "  BLOOD_SEARCH_FIRECRAWL_URL  Local Firecrawl base URL (default http://127.0.0.1:3002).",
+        "  BLOOD_SEARCH_USER_AGENT     User-Agent every upstream sees.",
+        "  BLOOD_SEARCH_SERVE_WORKERS  serve worker threads (default 4, max 16).",
+    ], "\n")
+}
+
+/// `/search?limit=N` accepts 1..40 and defaults to 20.
+pub fn clamp_limit(n: u64) -> u64 {
+    if n == 0u64 { return blood_search.sources.WIRE_DEFAULT_LIMIT }
+    std.num.min(n, blood_search.sources.WIRE_MAX_LIMIT)
+}
+
+fn limit_from(raw: str) -> Option<u64> {
+    let n = std.num.parse_u64(raw.trim().clone()) ?? 0u64
+    if n == 0u64 { return .None }
+    .Some(n)
+}
+
+/// Value of `--name VALUE` or `--name=VALUE`, or `None`.
+fn flag(args: Vec<str>, name: str) -> Option<str> {
+    let key = "--${name}"
+    for i in 0..args.len() {
+        let a = args.get_view(i) ?? continue
+        if a == key && i + 1u64 < args.len() {
+            return .Some((args.get_cloned(i + 1u64) ?? "").clone())
+        }
+        if a.starts_with("${key}=") {
+            return .Some(a[(key.len() + 1u64)..].clone())
+        }
+    }
+    .None
+}
+
+/// One search invocation: the query, the output shape and the routing knobs.
+pub struct SearchArgs {
+    pub query: str,
+    pub json: bool,
+    pub compact: bool,
+    pub category: str,
+    pub limit: u64,
+}
+
+/// Parse `[search] <query> [--json|--compact|--cat=CAT|--limit=N]`.
+pub fn parse_search_args(args: Vec<str>) -> Result<SearchArgs, str> {
+    let words: Vec<str> = Vec.new()
+    let json: bool = false
+    let compact: bool = false
+    let category: str = "general".clone()
+    let limit: u64 = blood_search.sources.WIRE_DEFAULT_LIMIT
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i = i + 1u64
+        if a == "--json" {
+            json = true
+        } else if a == "--compact" {
+            compact = true
+            json = true
+        } else if a == "--cat" || a == "--category" {
+            let Some(v) = args.get_cloned(i) else { return .Err("${a} needs a value") }
+            i = i + 1u64
+            category = v
+        } else if a.starts_with("--cat=") {
+            category = a[6u64..].clone()
+        } else if a.starts_with("--category=") {
+            category = a[11u64..].clone()
+        } else if a.starts_with("--limit=") {
+            match limit_from(a[8u64..].clone()) {
+                .Some(n) => limit = n,
+                .None => return .Err("--limit takes a positive number"),
+            }
+        } else if a == "--limit" {
+            let Some(v) = args.get_cloned(i) else { return .Err("--limit needs a value") }
+            i = i + 1u64
+            match limit_from(v) {
+                .Some(n) => limit = n,
+                .None => return .Err("--limit takes a positive number"),
+            }
+        } else if a.starts_with("--") {
+            return .Err("unknown flag ${a}")
+        } else {
+            words.push(a)
+        }
+    }
+    if words.is_empty() {
+        return .Err("usage: blood-search <query> [--json|--compact|--cat=CAT|--limit=N]")
+    }
+    .Ok(SearchArgs {
+        query: std.text.join(words, " "),
+        json,
+        compact,
+        category,
+        limit,
+    })
+}
+
+/// The rendered answer for one parsed invocation: lean JSON, or the two-line Markdown.
+pub fn search_text(p: SearchArgs) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let n = clamp_limit(p.limit)
+    if p.json {
+        let dir = blood_search.cache.dir_path() ?? ""
+        return blood_search.rpc.search_wire_json_in(p.query, n, p.category, p.compact, dir)
+    }
+    let cap = std.num.min(n, blood_search.fetch.MAX_LIMIT)
+    blood_search.sources.search_tool("search_web", p.query, cap, p.category)
+}
+
+fn out(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))? } catch { std.sys.IoError { .. } => () }
+}
+
+fn err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Every stdin line answered with the MCP handler, until EOF.
+fn serve_stdio() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let pending = std.bytes.Bytes.new()
+    while true {
+        let .Some(line) = blood_search.rpc.next_line(mut pending) else { break }
+        if blood_search.rpc.handle_rpc_line(line) is .Some(reply) {
+            blood_search.rpc.write_line(reply)
+        }
+    }
+}
+
+fn run_search(args: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let parsed = match parse_search_args(args) {
+        .Ok(p) => p,
+        .Err(why) => {
+            err("[blood-search] ${why}")
+            return 2u8
+        },
+    }
+    out(search_text(parsed))
+    0u8
+}
+
+fn dispatch(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.tasks.Tasks } {
+    let first = args.get_cloned(0u64) ?? ""
+    if first == "--help" || first == "-h" {
+        out(usage_text())
+        return 0u8
+    }
+    if first == "--version" || first == "-V" {
+        out("blood-search ${VERSION}")
+        return 0u8
+    }
+    if first == "mcp" {
+        serve_stdio()
+        return 0u8
+    }
+    if first == "serve" {
+        let rest: Vec<str> = Vec.new()
+        for i in 1..args.len() { rest.push(args[i].clone()) }
+        if rest.contains("--help") || rest.contains("-h") {
+            out(usage_text())
+            return 0u8
+        }
+        let spec = flag(rest, "bind") ?? DEFAULT_BIND
+        return blood_search.serve.run(spec)
+    }
+    if first == "search" {
+        let rest: Vec<str> = Vec.new()
+        for i in 1..args.len() { rest.push(args[i].clone()) }
+        return run_search(rest)
+    }
+    run_search(args)
+}
+
+pub fn main() {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let code = dispatch(std.os.args())
+        if code != 0u8 {
+            std.sys.Process.exit(code)
+        }
+    }
+}

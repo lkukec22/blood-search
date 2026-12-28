@@ -1,0 +1,313 @@
+namespace blood_search.serve_tests
+
+// The validator, the parser and the router are pure, so each is pinned directly; the last test
+// drives the real accept loop over a real loopback socket.
+
+struct ServerArg {
+    pub fd: std.os.Fd,
+    pub canned: str,
+}
+
+/// A bounded server: two connections, then it returns so the test can join it.
+fn serve_two(move arg: ServerArg) -> u64
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let cfg = blood_search.serve.ServeCfg {
+        workers: 1u64,
+        max_conns: 2u64,
+        cache_dir: "".clone(),
+        user_agent: "blood-search-test".clone(),
+        canned_json: arg.canned.clone(),
+        limit: 8u64,
+    }
+    let mem = blood_search.serve.new_mem()
+    defer std.sync.Shared.release_mutex(move mem)
+    blood_search.serve.accept_loop_shared(arg.fd, cfg, mem)
+    std.sys.Net.close_quiet(move arg.fd)
+    0u64
+}
+
+const CANNED: str = "{\"query\":\"raft\",\"results\":[{\"title\":\"Raft\",\"url\":\"https://example.org/raft\",\"content\":\"consensus\",\"engine\":\"arxiv\",\"category\":\"general\"}],\"unresponsive_engines\":[]}"
+
+fn get(port: u16, target: str) -> str
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let timeout: Option<std.os.Timespec> = .None
+    let tries: u64 = 0u64
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout)? } catch {
+        std.sys.IoError { .. } => std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout) ?? return "",
+    }
+    let _ = tries
+    let request = "GET ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    let _ = try { std.sys.Net.send(fd, std.bytes.of_str(request))? } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let _ = try { std.sys.Net.recv_upto(fd, mut rx, 65536u64)? } catch { std.sys.IoError { .. } => 0u64 }
+    let text = rx.to_str() ?? ""
+    std.sys.Net.close_quiet(move fd)
+    text
+}
+
+test "bind validation allows loopback and RFC1918 and refuses everything else" {
+    assert blood_search.serve.bind_problem("127.0.0.1:8888").is_none()
+    assert blood_search.serve.bind_problem("127.1.2.3:1").is_none()
+    assert blood_search.serve.bind_problem("172.18.0.1:8888").is_none()
+    assert blood_search.serve.bind_problem("172.16.0.1:8888").is_none()
+    assert blood_search.serve.bind_problem("172.31.255.254:65535").is_none()
+    assert blood_search.serve.bind_problem("10.0.0.7:80").is_none()
+    assert blood_search.serve.bind_problem("192.168.1.5:8080").is_none()
+    // 0.0.0.0 is every interface: the whole point of the validator is to refuse it.
+    let wild = blood_search.serve.bind_problem("0.0.0.0:8888") ?? ""
+    assert wild.contains("0.0.0.0")
+    assert blood_search.serve.bind_problem("8.8.8.8:8888").is_some()
+    assert blood_search.serve.bind_problem("172.32.0.1:8888").is_some()
+    assert blood_search.serve.bind_problem("192.169.1.1:8888").is_some()
+    assert blood_search.serve.bind_problem("169.254.169.254:80").is_some()
+    assert blood_search.serve.bind_problem("localhost:8888").is_some()
+    assert blood_search.serve.bind_problem("127.0.0.1").is_some()
+    assert blood_search.serve.bind_problem("127.0.0.1:0").is_some()
+    assert blood_search.serve.bind_problem("127.0.0.1:70000").is_some()
+    assert blood_search.serve.bind_problem("127.0.0.1:abc").is_some()
+    assert blood_search.serve.bind_problem("127.0.0.256:80").is_some()
+    assert blood_search.serve.bind_problem("").is_some()
+}
+
+test "--bind takes a comma-separated list and rejects the whole list on one bad address" {
+    let one = blood_search.serve.parse_binds("127.0.0.1:8888")
+    assert one.is_ok()
+    match one {
+        .Ok(v) => assert v.len() == 1u64,
+        .Err(_) => assert false,
+    }
+    match blood_search.serve.parse_binds("127.0.0.1:8888, 172.18.0.1:8888") {
+        .Ok(v) => {
+            assert v.len() == 2u64
+            assert v[0u64] == "127.0.0.1:8888"
+            assert v[1u64] == "172.18.0.1:8888"
+        },
+        .Err(_) => assert false,
+    }
+    // An empty value falls back to the documented default.
+    match blood_search.serve.parse_binds("") {
+        .Ok(v) => assert v[0u64] == blood_search.serve.DEFAULT_BIND,
+        .Err(_) => assert false,
+    }
+    // One public address poisons the list, so a typo can never expose the service.
+    match blood_search.serve.parse_binds("127.0.0.1:8888,0.0.0.0:8888") {
+        .Ok(_) => assert false,
+        .Err(why) => {
+            assert why.contains("0.0.0.0")
+            assert why.contains("--bind")
+        },
+    }
+    match blood_search.serve.parse_binds(",,,") {
+        .Ok(_) => assert false,
+        .Err(why) => assert why.contains("no usable address"),
+    }
+}
+
+test "a validated bind splits into the address the listener wants" {
+    let Some((ip, port)) = blood_search.serve.parse_addr("127.0.0.1:8888") else { assert false }
+    assert port == 8888u16
+    assert std.text.show(ip) == "127.0.0.1"
+    let Some((private, port2)) = blood_search.serve.parse_addr("172.18.0.1:80") else { assert false }
+    assert port2 == 80u16
+    assert std.text.show(private) == "172.18.0.1"
+    assert blood_search.serve.parse_addr("0.0.0.0:8888").is_none()
+    assert blood_search.serve.parse_addr("example.com:80").is_none()
+}
+
+test "query strings decode percent escapes and plus signs" {
+    assert blood_search.serve.url_decode("raft%20consensus") == "raft consensus"
+    assert blood_search.serve.url_decode("raft+consensus") == "raft consensus"
+    assert blood_search.serve.url_decode("%41%42%43") == "ABC"
+    assert blood_search.serve.url_decode("caf%C3%A9") == "café"
+    assert blood_search.serve.url_decode("plain") == "plain"
+    assert blood_search.serve.url_decode("") == ""
+    // A truncated or invalid escape is kept as typed instead of eating the rest of the query.
+    assert blood_search.serve.url_decode("100%") == "100%"
+    assert blood_search.serve.url_decode("a%zzb") == "a%zzb"
+    assert blood_search.serve.url_decode("a%2") == "a%2"
+}
+
+test "named query parameters are found and decoded" {
+    let q = "format=json&q=raft+consensus&pageno=2&engines=github"
+    assert blood_search.serve.query_param(q.clone(), "q") == .Some("raft consensus")
+    assert blood_search.serve.query_param(q.clone(), "format") == .Some("json")
+    assert blood_search.serve.query_param(q.clone(), "pageno") == .Some("2")
+    assert blood_search.serve.query_param(q.clone(), "engines") == .Some("github")
+    assert blood_search.serve.query_param(q.clone(), "categories").is_none()
+    // A bare flag and a malformed pair never crash the lookup.
+    assert blood_search.serve.query_param("nokey&q=".clone(), "q") == .Some("")
+    assert blood_search.serve.query_param("".clone(), "q").is_none()
+    // `xq` must not be mistaken for `q`.
+    assert blood_search.serve.query_param("xq=1".clone(), "q").is_none()
+}
+
+test "the request line is parsed into method, path and query" {
+    let Some(req) = blood_search.serve.parse_request("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") else { assert false }
+    assert req.method == "GET"
+    assert req.path == "/healthz"
+    assert req.query == ""
+    let Some(search) = blood_search.serve.parse_request("GET /search?format=json&q=raft HTTP/1.1\r\n\r\n") else { assert false }
+    assert search.path == "/search"
+    assert search.query == "format=json&q=raft"
+    // A bare newline and a request without headers are both fine.
+    let Some(nl) = blood_search.serve.parse_request("GET /healthz HTTP/1.0\n") else { assert false }
+    assert nl.path == "/healthz"
+    assert blood_search.serve.parse_request("").is_none()
+    assert blood_search.serve.parse_request("GET").is_none()
+    assert blood_search.serve.parse_request("GET healthz HTTP/1.1").is_none()
+    let Some(post) = blood_search.serve.parse_request("POST /search?q=x HTTP/1.1\r\n\r\n") else { assert false }
+    assert post.method == "POST"
+}
+
+test "responses are framed with an exact content length and Connection: close" {
+    let res = blood_search.serve.Response { status: 200u16, content_type: "text/plain", body: "ok\n" }
+    let text = blood_search.serve.render(res)
+    assert text.starts_with("HTTP/1.1 200 OK\r\n")
+    assert text.contains("Content-Type: text/plain\r\n")
+    assert text.contains("Content-Length: 3\r\n")
+    assert text.contains("Connection: close\r\n")
+    assert text.ends_with("\r\n\r\nok\n")
+    let missing = blood_search.serve.render(blood_search.serve.Response {
+        status: 404u16, content_type: "application/json", body: "{}",
+    })
+    assert missing.starts_with("HTTP/1.1 404 Not Found\r\n")
+}
+
+test "the router answers healthz and search and nothing else" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cfg = blood_search.serve.ServeCfg {
+            workers: 1u64, max_conns: 0u64, cache_dir: "".clone(), user_agent: "blood-search-test".clone(),
+            canned_json: CANNED.clone(), limit: 8u64,
+        }
+        let mem = blood_search.serve.new_mem()
+        defer std.sync.Shared.release_mutex(move mem)
+        let health = blood_search.serve.route(
+            blood_search.serve.Request { method: "GET", path: "/healthz", query: "" }, cfg, mem
+        )
+        assert health.status == 200u16
+        assert health.body == "ok\n"
+        assert health.content_type.starts_with("text/plain")
+
+        let found = blood_search.serve.route(
+            blood_search.serve.Request { method: "GET", path: "/search", query: "format=json&q=raft&pageno=2&engines=github" },
+            cfg, mem
+        )
+        assert found.status == 200u16
+        assert found.content_type == "application/json"
+        assert found.body == CANNED
+
+        let bare = blood_search.serve.route(
+            blood_search.serve.Request { method: "GET", path: "/search", query: "format=json" }, cfg, mem
+        )
+        assert bare.status == 400u16
+        assert bare.body.contains("q is required")
+
+        let blank = blood_search.serve.route(
+            blood_search.serve.Request { method: "GET", path: "/search", query: "q=+" }, cfg, mem
+        )
+        assert blank.status == 400u16
+
+        let other = blood_search.serve.route(
+            blood_search.serve.Request { method: "GET", path: "/v2/search", query: "q=raft" }, cfg, mem
+        )
+        assert other.status == 404u16
+        let posted = blood_search.serve.route(
+            blood_search.serve.Request { method: "POST", path: "/search", query: "q=raft" }, cfg, mem
+        )
+        assert posted.status == 404u16
+    }
+}
+
+test "a live loopback server answers /healthz and /search over real sockets" {
+    provide {
+        std.sys.Host,
+        std.sys.Threads = std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), blood_search.serve.listen_options())?
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        if port == 0u16 {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+            return
+        }
+        let spawned = std.sys.Thread.spawn(
+            move ServerArg { fd: move listener, canned: CANNED.clone() },
+            std.sys.Thread.Options {},
+            serve_two,
+        )
+        let handle = match spawned {
+            .Ok(t) => t,
+            .Err(e) => {
+                let dead = e.arg
+                std.sys.Net.close_quiet(move dead.fd)
+                assert false
+                return
+            },
+        }
+        // The thread binds nothing: it already owns the listener, so the first connect succeeds.
+        let health = get(port, "/healthz")
+        assert health.starts_with("HTTP/1.1 200 OK\r\n")
+        assert health.contains("Content-Type: text/plain")
+        assert health.contains("Connection: close\r\n")
+        assert health.ends_with("\r\n\r\nok\n")
+
+        let search = get(port, "/search?format=json&q=raft")
+        assert search.starts_with("HTTP/1.1 200 OK\r\n")
+        assert search.contains("Content-Type: application/json")
+        assert search.ends_with(CANNED.clone())
+
+        assert std.sys.Thread.join(move handle) == 0u64
+    }
+}
+
+test "compact, true and yes all switch the short content form on" {
+    assert blood_search.serve.is_on(.Some("1".clone()))
+    assert blood_search.serve.is_on(.Some("true".clone()))
+    assert blood_search.serve.is_on(.Some(" YES ".clone()))
+    assert !blood_search.serve.is_on(.Some("0".clone()))
+    assert !blood_search.serve.is_on(.Some("".clone()))
+    assert !blood_search.serve.is_on(.None)
+}
+
+test "a hot entry answers /search from RAM before any disk or network" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let mem = blood_search.serve.new_mem()
+        defer std.sync.Shared.release_mutex(move mem)
+        let key = blood_search.cache.variant_key("search_all", "raft", "science", 5u64, true)
+        let now_s = blood_search.util.now_epoch_s()
+        assert blood_search.serve.mem_hit(mem, key.clone(), now_s).is_none()
+        blood_search.serve.mem_store(mem, key.clone(), "HOT".clone(), now_s)
+        assert blood_search.serve.mem_hit(mem, key.clone(), now_s) == .Some("HOT")
+        // The answer path rebuilds the same key from the request, so the hot body wins with no
+        // cache directory at all — no disk read, no upstream call.
+        assert blood_search.serve.answer(mem, "raft", "SCIENCE", 5u64, true, "".clone(), "ua".clone()) == "HOT"
+        // The same question without --compact is a different key and a different answer.
+        assert blood_search.serve.mem_hit(mem, key, now_s + 601u64).is_none()
+    }
+}
+
+test "the router ignores extra searxng knobs and still answers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cfg = blood_search.serve.ServeCfg {
+            workers: 1u64, max_conns: 0u64, cache_dir: "".clone(), user_agent: "blood-search-test".clone(),
+            canned_json: CANNED.clone(),
+            limit: blood_search.serve.DEFAULT_LIMIT,
+        }
+        let mem = blood_search.serve.new_mem()
+        defer std.sync.Shared.release_mutex(move mem)
+        let res = blood_search.serve.route(
+            blood_search.serve.Request {
+                method: "GET".clone(),
+                path: "/search".clone(),
+                query: "format=json&q=raft&categories=science&limit=40&compact=1&safesearch=1".clone(),
+            },
+            cfg,
+            mem,
+        )
+        assert res.status == 200u16
+        assert res.body == CANNED
+    }
+}

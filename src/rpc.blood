@@ -1,0 +1,269 @@
+namespace blood_search.rpc
+
+// The MCP protocol layer (`blood-search mcp`): JSON-RPC 2.0 framing, tool schemas, dispatch and
+// the tool wrappers. It sits above `blood_search.fetch` (parsers, HTTP, fetch) and
+// `blood_search.sources` (routing, ranking, wire format), so neither of those knows about JSON-RPC.
+
+// ---------------------------------------------------------------- envelope
+
+/// One decoded JSON-RPC request: the raw `id` (echoed back verbatim), the method and the params.
+pub struct RpcCall {
+    pub id_json: str,
+    pub method: str,
+    pub msg: std.json.Value,
+}
+
+/// Decode one JSON-RPC line; `None` for blank input, bad JSON or a notification without an id.
+pub fn parse_rpc_line(line: str) -> Option<RpcCall> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let .Ok(msg) = try std.json.Value.parse(trimmed) else { return .None }
+    let Some(id_val) = msg.get_view("id") else { return .None }
+    let id_json = id_val.encode()
+    let method = match msg.get_view("method") {
+        .Some(mv) => mv.as_str() ?? "",
+        .None => "",
+    }
+    .Some(RpcCall { id_json, method: method.clone(), msg: msg.clone() })
+}
+
+/// One JSON-RPC 2.0 success envelope around an already-encoded `result`.
+pub fn rpc_result(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+/// One JSON-RPC 2.0 error envelope in the shape every MCP client accepts.
+pub fn rpc_error(id_json: str, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":-32603,\"message\":${blood_search.util.json_str(message)}}}"
+}
+
+/// The `initialize` result: echo the client's protocol version and name the server.
+pub fn rpc_initialize(id_json: str, proto: str, name: str, version: str) -> str {
+    rpc_result(id_json, "{\"protocolVersion\":${blood_search.util.json_str(proto)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":${blood_search.util.json_str(name)},\"version\":${blood_search.util.json_str(version)}}}")
+}
+
+/// The `tools/list` result around a comma-joined list of tool schema objects.
+pub fn rpc_tools_list(id_json: str, tools_json: str) -> str {
+    rpc_result(id_json, "{\"tools\":[${tools_json}]}")
+}
+
+/// The `tools/call` result: one text content block, flagged when the tool failed.
+pub fn rpc_text(id_json: str, text: str, is_error: bool) -> str {
+    let flag = if is_error { "true" } else { "false" }
+    rpc_result(id_json, "{\"content\":[{\"type\":\"text\",\"text\":${blood_search.util.json_str(text)}}],\"isError\":${flag}}")
+}
+
+/// The protocol version a client asked for, or the MCP default.
+pub fn requested_protocol(msg: std.json.Value) -> str {
+    match msg.get_view("params") {
+        .Some(p) => match p.get_view("protocolVersion") {
+            .Some(pv) => pv.as_str() ?? "2024-11-05",
+            .None => "2024-11-05",
+        },
+        .None => "2024-11-05",
+    }
+}
+
+/// Next newline-delimited line on stdin, draining whatever `pending` already holds; `None` at EOF.
+pub fn next_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    while true {
+        let s = pending.to_str() ?? ""
+        match try s.find("\n") {
+            .Ok(nl) => {
+                let line = s[0u64..nl].clone()
+                let rest = s[(nl + 1u64)..].clone()
+                pending.clear()
+                pending.push_str(rest)
+                return .Some(line)
+            },
+            .Err(_) => {
+                let chunk = std.bytes.Bytes.with_capacity(4096u64)
+                let n = std.sys.Stdio.read_in(mut chunk) ?? 0u64
+                if n == 0u64 {
+                    if pending.is_empty() { return .None }
+                    let tail = pending.to_str() ?? ""
+                    pending.clear()
+                    return .Some(tail)
+                }
+                pending.push_bytes(chunk.view_of())
+            },
+        }
+    }
+    .None
+}
+
+/// Write one reply line to stdout; a closed pipe is not an error worth failing the server over.
+pub fn write_line(reply: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${reply}\n"))
+}
+
+// ---------------------------------------------------------------- tools
+
+/// OpenAlex + arXiv + Crossref + EuropePMC: preprints, journals and clinical literature at once.
+pub fn search_papers(query: str, limit: u64) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    blood_search.sources.search_tool("search_papers", query, limit, "science")
+}
+
+/// Hacker News (Algolia) + Marginalia: personal engineering blogs and discussion threads.
+pub fn search_blogs(query: str, limit: u64) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    blood_search.sources.search_tool("search_blogs", query, limit, "blogs")
+}
+
+/// GitHub repositories and issues, StackOverflow, MDN, crates.io and npm, in one parallel wave.
+pub fn search_code(query: str, limit: u64) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    blood_search.sources.search_tool("search_code", query, limit, "it")
+}
+
+/// The general fan-out: seven fast engines merged into distinct sites.
+pub fn search_web(query: str, limit: u64, categories: str) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    blood_search.sources.search_tool("search_web", query, limit, categories)
+}
+
+// ---------------------------------------------------------------- SearXNG-compatible fan-out
+
+/// The unified `/search?format=json` answer: category routing, canonical dedup, host diversity
+/// and the compact wire format, cached on disk under a key that covers every knob.
+pub fn search_wire_json_in(query: str, limit: u64, category: str, compact: bool, cache_dir: str) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    search_wire_json_ua(query, limit, category, compact, cache_dir, blood_search.fetch.user_agent())
+}
+
+/// `search_wire_json_in` with the user agent already resolved, so a worker thread that may not
+/// read the environment can still answer a request.
+pub fn search_wire_json_ua(query: str, limit: u64, category: str, compact: bool, cache_dir: str, ua: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let cat = blood_search.sources.normalize_category(category)
+    let n = blood_search.sources.clamp_wire_limit(limit)
+    let key = blood_search.cache.variant_key("search_all", query.trim().clone(), cat.clone(), n, compact)
+    let now_s = blood_search.util.now_epoch_s()
+    if !cache_dir.is_empty() {
+        match blood_search.cache.lookup_in(cache_dir.clone(), key.clone(), now_s) {
+            .Some(hit) => return hit,
+            .None => (),
+        }
+    }
+    let hits = blood_search.sources.collect_for(cat.clone(), query, n, ua)
+    let body = blood_search.sources.render_wire_json(query, hits, cat, n, compact)
+    if !cache_dir.is_empty() {
+        blood_search.cache.store_in(cache_dir, key, body.clone(), now_s)
+    }
+    body
+}
+
+// ---------------------------------------------------------------- tool schemas
+
+fn search_schema(name: str, desc: str) -> str {
+    "{\"name\":${blood_search.util.json_str(name)},\"description\":${blood_search.util.json_str(desc)},\"inputSchema\":{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":15,\"default\":8,\"description\":\"Distinct sites to return (max 15)\"}}}}"
+}
+
+/// `search_web` takes the same shape plus a `categories` knob (science, it or general).
+fn search_web_schema() -> str {
+    "{\"name\":\"search_web\",\"description\":\"Free general web search across Hacker News and Lobsters external articles, GitHub repositories, StackOverflow, arXiv, Wikipedia and MDN at once. Results are canonicalized, de-duplicated across engines, capped at two per host and merged into distinct sites.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":15,\"default\":8,\"description\":\"Distinct sites to return (max 15)\"},\"categories\":{\"type\":\"string\",\"enum\":[\"general\",\"science\",\"it\"],\"default\":\"general\",\"description\":\"Which engine set to fan out over\"}}}}"
+}
+
+pub fn tool_schemas_json() -> str {
+    let fetch_schema = "{\"name\":\"fetch_smart\",\"description\":\"Fetch one public page as clean Markdown: local Firecrawl first, direct curl (and pdftotext for PDFs) as fallback. Private and loopback hosts are refused.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"url\"],\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Public http:// or https:// URL\"},\"max_chars\":{\"type\":\"integer\",\"minimum\":500,\"maximum\":24000,\"default\":12000,\"description\":\"Truncate the Markdown at this many chars\"}}}}"
+    std.text.join([
+        search_schema("search_papers", "Free paper search across OpenAlex, arXiv, Crossref and EuropePMC in parallel: title, year, citations, authors, journal and exact HTML/PDF/DOI URLs."),
+        search_schema("search_blogs", "Free blog search across Hacker News (Algolia) and Marginalia in parallel: personal engineering blogs, discussion threads and exact URLs."),
+        search_schema("search_code", "Free code search across GitHub issues, pull requests and repositories, StackOverflow, MDN, crates.io and npm, all in parallel."),
+        search_web_schema(),
+        fetch_schema,
+    ], ",")
+}
+
+fn param_str(msg: std.json.Value, key: str) -> str {
+    match msg.get_view("params") {
+        .Some(p) => match p.get_view(key) {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+fn arg_str(msg: std.json.Value, key: str) -> str {
+    match msg.get_view("params") {
+        .Some(p) => match p.get_view("arguments") {
+            .Some(a) => match a.get_view(key) {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+fn arg_u64(msg: std.json.Value, key: str, fallback: u64) -> u64 {
+    match msg.get_view("params") {
+        .Some(p) => match p.get_view("arguments") {
+            .Some(a) => match a.get_view(key) {
+                .Some(v) => v.as_u64() ?? fallback,
+                .None => fallback,
+            },
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+/// Answer one JSON-RPC line for the search server; `None` for blank/unparseable input.
+pub fn handle_rpc_line(line: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let Some(call) = parse_rpc_line(line) else { return .None }
+    let id_json = call.id_json.clone()
+    let method = call.method.clone()
+    let msg = call.msg.clone()
+    if method == "initialize" {
+        let proto = requested_protocol(msg)
+        return .Some(rpc_initialize(id_json, proto, blood_search.fetch.SERVER_NAME, blood_search.fetch.SERVER_VERSION))
+    }
+    if method == "tools/list" {
+        return .Some(rpc_tools_list(id_json, tool_schemas_json()))
+    }
+    if method == "ping" {
+        return .Some(rpc_result(id_json, "{}"))
+    }
+    if method == "tools/call" {
+        return .Some(call_tool(msg, id_json))
+    }
+    .Some(rpc_error(id_json, "Unknown method: ${method}"))
+}
+
+fn call_tool(msg: std.json.Value, id_json: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let name = param_str(msg, "name")
+    let query = arg_str(msg, "query")
+    if name == "search_papers" || name == "search_blogs" || name == "search_code" || name == "search_web" {
+        if query.trim().is_empty() {
+            return rpc_text(id_json, "error: query is required", true)
+        }
+        let limit = arg_u64(msg, "limit", blood_search.fetch.DEFAULT_LIMIT)
+        let text = if name == "search_papers" {
+            search_papers(query, limit)
+        } else if name == "search_blogs" {
+            search_blogs(query, limit)
+        } else if name == "search_code" {
+            search_code(query, limit)
+        } else {
+            search_web(query, limit, arg_str(msg, "categories"))
+        }
+        return rpc_text(id_json, text, false)
+    }
+    if name == "fetch_smart" {
+        let target = arg_str(msg, "url")
+        if target.trim().is_empty() {
+            return rpc_text(id_json, "error: url is required", true)
+        }
+        let text = blood_search.fetch.fetch_smart(target, arg_u64(msg, "max_chars", blood_search.fetch.DEFAULT_MAX_CHARS))
+        let failed = text.starts_with("error:")
+        return rpc_text(id_json, text, failed)
+    }
+    rpc_error(id_json, "Unknown tool: ${name}")
+}
+

@@ -1,0 +1,82 @@
+namespace blood_search.main_tests
+
+// The CLI parses a query and its flags before any network call, and refuses bad usage with a
+// non-zero exit instead of a stack trace.
+
+test "the search subcommand parses its query and flags" {
+    match blood_search.parse_search_args(["raft consensus".clone()]) {
+        .Ok(p) => {
+            assert p.query == "raft consensus"
+            assert !p.json
+            assert !p.compact
+            assert p.category == "general"
+            assert p.limit == 20u64
+        },
+        .Err(_) => assert false,
+    }
+    match blood_search.parse_search_args(["raft".clone(), "consensus".clone(), "--json".clone()]) {
+        .Ok(p) => {
+            assert p.query == "raft consensus"
+            assert p.json
+            assert !p.compact
+        },
+        .Err(_) => assert false,
+    }
+    // --compact implies the JSON body with 80-char snippets.
+    match blood_search.parse_search_args(["--compact".clone(), "raft".clone()]) {
+        .Ok(p) => {
+            assert p.json
+            assert p.compact
+        },
+        .Err(_) => assert false,
+    }
+    match blood_search.parse_search_args(
+        ["--cat=science".clone(), "raft".clone(), "--limit=7".clone()]
+    ) {
+        .Ok(p) => {
+            assert p.category == "science"
+            assert p.limit == 7u64
+        },
+        .Err(_) => assert false,
+    }
+    // The spaced forms work too, and a later flag wins.
+    match blood_search.parse_search_args(
+        ["raft".clone(), "--cat".clone(), "it".clone(), "--limit".clone(), "40".clone()]
+    ) {
+        .Ok(p) => {
+            assert p.category == "it"
+            assert p.limit == 40u64
+        },
+        .Err(_) => assert false,
+    }
+    // Bad usage is refused before any network call.
+    assert blood_search.parse_search_args(Vec.new()).is_err()
+    assert blood_search.parse_search_args(["--json".clone()]).is_err()
+    assert blood_search.parse_search_args(["--nope".clone(), "raft".clone()]).is_err()
+    assert blood_search.parse_search_args(["raft".clone(), "--limit=0".clone()]).is_err()
+    assert blood_search.parse_search_args(["raft".clone(), "--limit=abc".clone()]).is_err()
+    assert blood_search.parse_search_args(["raft".clone(), "--cat".clone()]).is_err()
+}
+
+test "the usage text documents every subcommand and every setting" {
+    let text = blood_search.usage_text()
+    assert text.contains("blood-search serve")
+    assert text.contains("blood-search mcp")
+    assert text.contains("--compact")
+    assert text.contains("--limit")
+    // Every knob is documented under its own BLOOD_SEARCH_ name, never a generic one.
+    assert text.contains("BLOOD_SEARCH_CACHE_DIR")
+    assert text.contains("BLOOD_SEARCH_NO_CACHE")
+    assert text.contains("BLOOD_SEARCH_FIRECRAWL_URL")
+    assert text.contains("BLOOD_SEARCH_USER_AGENT")
+    assert text.contains("BLOOD_SEARCH_SERVE_WORKERS")
+    assert text.contains(blood_search.VERSION)
+}
+
+test "the wire limit clamps to 1..40 and defaults to 20" {
+    assert blood_search.clamp_limit(0u64) == 20u64
+    assert blood_search.clamp_limit(1u64) == 1u64
+    assert blood_search.clamp_limit(20u64) == 20u64
+    assert blood_search.clamp_limit(40u64) == 40u64
+    assert blood_search.clamp_limit(400u64) == 40u64
+}

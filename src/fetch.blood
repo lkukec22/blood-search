@@ -1,0 +1,900 @@
+namespace blood_search.fetch
+
+// The network layer: bounded curl GETs, one SSRF guard, the zero-key upstream parsers and
+// `fetch_smart` (local Firecrawl first, curl plus pdftotext as the fallback).
+// Everything it talks to is a free public API or a local service the user opted into.
+
+pub const DEFAULT_LIMIT: u64 = 8u64
+pub const MAX_LIMIT: u64 = 15u64
+pub const DEFAULT_MAX_CHARS: u64 = 12000u64
+pub const MAX_CHARS_CAP: u64 = 24000u64
+pub const HTTP_TIMEOUT_NS: u64 = 17_000_000_000u64
+/// Budget promised to the fast categories (`general`, `it`): every one of their engines answers
+/// in well under a second on a healthy host, so three seconds is already a generous stall guard.
+pub const FAST_SEARCH_TIMEOUT_S: u64 = 3u64
+/// Science waits a little longer: Crossref and journal APIs are slower and more variable.
+pub const SCIENCE_SEARCH_TIMEOUT_S: u64 = 4u64
+/// 1.5 s to connect and 2.5 s end to end for the fast engines: no sluggish upstream can drag the
+/// tail latency of a whole fan-out along.
+pub const SEARCH_CONNECT_MS: u64 = 1500u64
+pub const FAST_SEARCH_MAX_MS: u64 = 2500u64
+/// The slower scholarly sources keep the wider 3.5 s ceiling.
+pub const SEARCH_MAX_MS: u64 = 3500u64
+/// Marginalia is often rate-limited, so it gets the tightest budget of all.
+pub const MARGINALIA_MAX_MS: u64 = 2500u64
+const FETCH_CONNECT_MS: u64 = 3000u64
+const FETCH_MAX_MS: u64 = 10000u64
+pub const SERVER_NAME: str = "blood_search"
+pub const SERVER_VERSION: str = "0.1"
+/// Wikipedia answers `429` to a generic or missing agent and `200` in ~175 ms to a descriptive
+/// one, so every search upstream introduces itself honestly instead of hiding behind a token.
+pub const DEFAULT_USER_AGENT: str = "blood-search/0.1 (+https://github.com/lkukec22/blood-search)"
+const DEFAULT_FIRECRAWL_URL: str = "http://127.0.0.1:3002"
+pub const SNIPPET_MAX: u64 = 240u64
+
+/// One result row, uniform across every upstream so the Markdown renderer is shared.
+pub struct SearchHit {
+    pub source: str,
+    pub title: str,
+    pub meta: str,
+    pub snippet: str,
+    pub urls: Vec<str>,
+}
+
+/// A fetched document plus the URL the fetch actually ended on.
+pub struct Fetched {
+    pub text: str,
+    pub final_url: str,
+}
+
+fn json_str(s: str) -> str {
+    blood_search.util.json_str(s)
+}
+
+// ---------------------------------------------------------------- limits & encoding
+
+pub fn clamp_limit(n: u64) -> u64 {
+    if n == 0u64 { return DEFAULT_LIMIT }
+    std.num.min(n, MAX_LIMIT)
+}
+
+pub fn clamp_max_chars(n: u64) -> u64 {
+    if n == 0u64 { return DEFAULT_MAX_CHARS }
+    std.num.min(n, MAX_CHARS_CAP)
+}
+
+/// Percent-encode everything outside the RFC 3986 unreserved set, so a query is one safe token.
+pub fn url_encode(s: str) -> str {
+    let bytes = std.bytes.of_str(s.clone())
+    let out = std.bytes.Bytes.with_capacity(s.len() * 3u64 + 8u64)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let unreserved = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_digit(b / 16u8))
+            out.push_byte(hex_digit(b % 16u8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn hex_digit(n: u8) -> u8 {
+    // Uppercase hex, the form every other percent-encoder produces.
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+/// Collapse every run of whitespace to one space (XML/HTML bodies arrive pre-wrapped).
+pub fn collapse_ws(s: str) -> str {
+    let flat = s.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let parts = flat.split(" ")
+    let out: Vec<str> = Vec.new()
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if !p.is_empty() { out.push(p.clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+pub fn clip(s: str, max: u64) -> str {
+    let flat = collapse_ws(s)
+    if flat.len() <= max { return flat }
+    "${blood_search.util.truncate_utf8(flat, max)}..."
+}
+
+fn year_of(s: str) -> str {
+    let t = s.trim().clone()
+    if t.len() < 4u64 { return "" }
+    t[0u64..4u64].clone()
+}
+
+/// Raw text between the first `open` and the next `close`.
+pub fn text_between(hay: str, open: str, close: str) -> Option<str> {
+    let start = match try hay.find(open.clone()) {
+        .Ok(i) => i + open.len(),
+        .Err(_) => return .None,
+    }
+    let rest = hay[start..].clone()
+    match try rest.find(close.clone()) {
+        .Ok(j) => .Some(rest[0u64..j].clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// Every `open`..`close` chunk, up to `max` of them.
+pub fn texts_between(hay: str, open: str, close: str, max: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let rest = hay.clone()
+    while out.len() < max {
+        let Some(chunk) = text_between(rest.clone(), open.clone(), close.clone()) else { return out }
+        out.push(chunk)
+        let open_at = match try rest.find(open.clone()) {
+            .Ok(i) => i,
+            .Err(_) => return out,
+        }
+        let after = rest[(open_at + open.len())..].clone()
+        let close_at = match try after.find(close.clone()) {
+            .Ok(j) => j,
+            .Err(_) => return out,
+        }
+        rest = after[(close_at + close.len())..].clone()
+    }
+    out
+}
+
+pub fn add_url(mut urls: Vec<str>, mut seen: Set<str>, raw: str) {
+    let u = raw.trim().clone()
+    if u.is_empty() { return }
+    let nu = blood_search.util.norm_url(u.clone())
+    if seen.contains(nu.clone()) { return }
+    seen.insert(nu)
+    urls.push(u)
+}
+
+pub fn join_authors(names: Vec<str>, max: u64) -> str {
+    let picked: Vec<str> = Vec.new()
+    for i in 0..names.len() {
+        if picked.len() >= max { break }
+        let n = names[i].trim().clone()
+        if !n.is_empty() { picked.push(n) }
+    }
+    std.text.join(picked, ", ")
+}
+
+pub fn meta_line(parts: Vec<str>) -> str {
+    let kept: Vec<str> = Vec.new()
+    for i in 0..parts.len() {
+        let p = parts[i].trim().clone()
+        if !p.is_empty() { kept.push(p) }
+    }
+    std.text.join(kept, " · ")
+}
+
+// ---------------------------------------------------------------- SSRF guard
+
+/// The part after `https://` or `http://`; `None` when the URL has no scheme we accept.
+pub fn strip_scheme(raw: str) -> Option<str> {
+    let s = raw.trim().clone()
+    let low = blood_search.util.ascii_lower(s.clone())
+    if low.starts_with("https://") { return .Some(s[8u64..].clone()) }
+    if low.starts_with("http://") { return .Some(s[7u64..].clone()) }
+    .None
+}
+
+/// Everything before the first `/`, `?` or `#`: the `host[:port]` of a URL without its scheme.
+pub fn authority_of(rest: str) -> str {
+    let end: u64 = 0u64
+    let bytes = std.bytes.of_str(rest.clone())
+    while end < bytes.len() {
+        let b = bytes[end]
+        if b == 47u8 || b == 63u8 || b == 35u8 { break }
+        end = end + 1u64
+    }
+    rest[0u64..end].clone()
+}
+
+/// A URL a client can actually open: absolute `http(s)://` with a dotted, space-free host. Every
+/// search result is filtered through this, so a relative or schemeless upstream value never reaches
+/// a page of links.
+pub fn is_http_url(raw: str) -> bool {
+    let Some(rest) = strip_scheme(raw.clone()) else { return false }
+    // A space or tab anywhere means this was never a URL, only prose that looked like one.
+    if rest.contains(" ") || rest.contains("\t") { return false }
+    let host = authority_of(rest)
+    if host.is_empty() || !host.contains(".") { return false }
+    if host.starts_with(".") || host.ends_with(".") { return false }
+    !host.contains("@")
+}
+
+/// `None` when the URL is a plain public http(s) target; a short reason otherwise.
+pub fn url_problem(raw: str) -> Option<str> {
+    let Some(rest) = strip_scheme(raw.clone()) else {
+        return .Some("only public http:// or https:// URLs are allowed")
+    }
+    let authority = authority_of(rest.clone())
+    if authority.is_empty() { return .Some("the URL has no host") }
+    if authority.contains("@") { return .Some("credentials in the URL are not allowed") }
+    let host = match try authority.find(":") {
+        .Ok(i) => authority[0u64..i].clone(),
+        .Err(_) => authority.clone(),
+    }
+    check_host(blood_search.util.ascii_lower(host))
+}
+
+fn check_host(host: str) -> Option<str> {
+    if host.is_empty() { return .Some("the URL has no host") }
+    if host.contains(":") || host.contains("[") || host.contains("]") {
+        return .Some("IPv6 literals are not allowed")
+    }
+    if host == "localhost" || host.ends_with(".localhost") { return .Some("localhost is not a public host") }
+    if host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".home.arpa") {
+        return .Some("${host} is a private host name")
+    }
+    if !host.contains(".") { return .Some("${host} is not a public host name") }
+    let labels = host.split(".")
+    let numeric = is_numeric_host(labels.clone())
+    if numeric {
+        return ipv4_problem(labels)
+    }
+    .None
+}
+
+fn is_numeric_host(labels: Vec<str>) -> bool {
+    for i in 0..labels.len() {
+        if !blood_search.util.is_digits(labels[i].clone()) { return false }
+    }
+    true
+}
+
+fn ipv4_problem(labels: Vec<str>) -> Option<str> {
+    if labels.len() != 4u64 { return .Some("only dotted-quad IPv4 addresses are allowed") }
+    let a = std.num.parse_u64(labels[0u64].clone()) ?? 999u64
+    let b = std.num.parse_u64(labels[1u64].clone()) ?? 999u64
+    if a == 999u64 || b == 999u64 { return .Some("malformed IPv4 address") }
+    if a == 10u64 || a == 127u64 || a == 0u64 || a == 255u64 { return .Some("private IPv4 address") }
+    if a == 192u64 && b == 168u64 { return .Some("private IPv4 address") }
+    if a == 172u64 && b >= 16u64 && b <= 31u64 { return .Some("private IPv4 address") }
+    if a == 169u64 && b == 254u64 { return .Some("link-local address") }
+    if a == 100u64 && b >= 64u64 && b <= 127u64 { return .Some("carrier-grade NAT address") }
+    if a >= 224u64 { return .Some("multicast or reserved address") }
+    .None
+}
+
+// ---------------------------------------------------------------- HTTP (curl)
+
+/// Hard ceiling on one curl process: curl's own `--max-time` plus a one-second guard.
+fn guard_ns(max_ms: u64) -> u64 {
+    (max_ms / 1000u64 + 1u64) * 1_000_000_000u64
+}
+
+/// `1500` as the `1.5` seconds `curl --connect-timeout` expects.
+pub fn secs_text(ms: u64) -> str {
+    let whole = ms / 1000u64
+    let tenth = (ms % 1000u64) / 100u64
+    "${whole}.${tenth}"
+}
+
+fn curl_capture(args: Vec<str>, hard_ns: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: hard_ns,
+    }
+    let .Ok(o) = try std.sys.Process.run_status(cmd) else { return .None }
+    if o.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
+    .Some(o.stdout)
+}
+
+/// One bounded GET: gzip accepted (StackExchange and GitHub both compress), connect and read
+/// budgets tight. `None` on timeout, HTTP error or offline.
+pub fn curl_get(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u64) -> Option<str> needs { std.sys.Process } {
+    let body = curl_capture([
+        "-fsSL",
+        "--compressed",
+        "--connect-timeout", secs_text(connect_ms),
+        "--max-time", secs_text(max_ms),
+        "-H", "User-Agent: ${ua}",
+        "-H", "Accept: ${accept}",
+        url.clone(),
+    ], guard_ns(max_ms)) ?? ""
+    if body.trim().is_empty() { return .None }
+    .Some(body)
+}
+
+pub fn curl_post_json(url: str, payload: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let body = curl_capture([
+        "-fsSL",
+        "--compressed",
+        "--connect-timeout", secs_text(FETCH_CONNECT_MS),
+        "--max-time", secs_text(FETCH_MAX_MS),
+        "-X", "POST",
+        "-H", "User-Agent: ${user_agent()}",
+        "-H", "Content-Type: application/json",
+        "-d", payload.clone(),
+        url.clone(),
+    ], guard_ns(FETCH_MAX_MS)) ?? ""
+    if body.trim().is_empty() { return .None }
+    .Some(body)
+}
+
+// ---------------------------------------------------------------- upstream parsers
+
+/// OpenAlex works: title, year, citations, up to three authors, venue, landing/PDF/DOI URLs.
+pub fn parse_openalex(json: str, max: u64, mut out: Vec<SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(results) = v.get_view("results") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < results.len() && out.len() < stop_at {
+        let Some(w) = results.at_view(i) else { break }
+        i = i + 1u64
+        let title = blood_search.util.json_str_at(w, "display_name")
+        if title.trim().is_empty() { continue }
+        let year = u64_field(w, "publication_year")
+        let cites = u64_field(w, "cited_by_count")
+        let authors = work_authors(w)
+        let (venue, landing, pdf) = work_location(w)
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        add_url(mut urls, mut seen, blood_search.util.json_str_at(w, "doi"))
+        add_url(mut urls, mut seen, landing.clone())
+        add_url(mut urls, mut seen, pdf.clone())
+        add_url(mut urls, mut seen, blood_search.util.json_str_at(w, "id"))
+        let cite_meta = if cites > 0u64 { "${cites} citations" } else { "" }
+        let snippet = if !venue.is_empty() { venue.clone() } else { blood_search.util.json_str_at(w, "type") }
+        out.push(SearchHit {
+            source: "openalex",
+            title: collapse_ws(title),
+            meta: meta_line(["${year}", cite_meta, authors]),
+            snippet: clip(snippet, SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+pub fn u64_field(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+fn work_authors(w: std.json.Value) -> str {
+    let names: Vec<str> = Vec.new()
+    let .Some(ships) = w.get_view("authorships") else { return "" }
+    let i: u64 = 0u64
+    while i < ships.len() && names.len() < 3u64 {
+        let .Some(ship) = ships.at_view(i) else { break }
+        i = i + 1u64
+        let .Some(author) = ship.get_view("author") else { continue }
+        let n = blood_search.util.json_str_at(author, "display_name")
+        if !n.trim().is_empty() { names.push(n) }
+    }
+    join_authors(names, 3u64)
+}
+
+fn work_location(w: std.json.Value) -> (str, str, str) {
+    let .Some(loc) = w.get_view("primary_location") else { return ("", "", "") }
+    let venue = match loc.get_view("source") {
+        .Some(src) => blood_search.util.json_str_at(src, "display_name"),
+        .None => "",
+    }
+    (venue, blood_search.util.json_str_at(loc, "landing_page_url"), blood_search.util.json_str_at(loc, "pdf_url"))
+}
+
+/// arXiv Atom feed: `<entry>` blocks, with abs/html/pdf URLs derived from the abs id.
+pub fn parse_arxiv(xml: str, max: u64, mut out: Vec<SearchHit>) {
+    let entries = texts_between(xml.clone(), "<entry>", "</entry>", max)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let raw_title = text_between(e.clone(), "<title>", "</title>") ?? ""
+        let title = collapse_ws(raw_title)
+        if title.is_empty() { continue }
+        let published = text_between(e.clone(), "<published>", "</published>") ?? ""
+        let summary = text_between(e.clone(), "<summary>", "</summary>") ?? ""
+        let id = text_between(e.clone(), "<id>", "</id>") ?? ""
+        let authors = join_authors(texts_between(e.clone(), "<name>", "</name>", 3u64), 3u64)
+        let urls = arxiv_urls(id)
+        out.push(SearchHit {
+            source: "arxiv",
+            title,
+            meta: meta_line([year_of(published), authors]),
+            snippet: clip(summary, SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+/// `https://arxiv.org/abs/ID`, plus the HTML and PDF mirrors of the same id.
+pub fn arxiv_urls(id: str) -> Vec<str> {
+    let urls: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let trimmed = id.trim().clone()
+    if trimmed.is_empty() { return urls }
+    let short = match try trimmed.find("/abs/") {
+        .Ok(i) => trimmed[(i + 5u64)..].trim().clone(),
+        .Err(_) => "",
+    }
+    if short.is_empty() {
+        add_url(mut urls, mut seen, trimmed)
+        return urls
+    }
+    add_url(mut urls, mut seen, "https://arxiv.org/abs/${short}")
+    add_url(mut urls, mut seen, "https://arxiv.org/html/${short}")
+    add_url(mut urls, mut seen, "https://arxiv.org/pdf/${short}")
+    urls
+}
+
+/// Hacker News (Algolia) stories: the external article is the hit, points, year and comments are
+/// the meta. Only a text-only post (Ask HN, a self-post) falls back to its discussion page — so one
+/// `hn` engine yields a dozen distinct open-web sites instead of a single host.
+pub fn parse_hn(json: str, max: u64, mut out: Vec<SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(hits) = v.get_view("hits") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < hits.len() && out.len() < stop_at {
+        let Some(h) = hits.at_view(i) else { break }
+        i = i + 1u64
+        let title = blood_search.util.json_str_at(h, "title")
+        if title.trim().is_empty() { continue }
+        let urls: Vec<str> = [hn_primary_url(h)]
+        if urls[0u64].is_empty() { continue }
+        let points = u64_field(h, "points")
+        let comments = u64_field(h, "num_comments")
+        let points_meta = if points > 0u64 { "${points} points" } else { "" }
+        let comments_meta = if comments > 0u64 { "${comments} comments" } else { "" }
+        out.push(SearchHit {
+            source: "hn",
+            title: collapse_ws(title),
+            meta: meta_line([year_of(blood_search.util.json_str_at(h, "created_at")), points_meta, comments_meta]),
+            snippet: clip(blood_search.util.json_str_at(h, "story_text"), SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+/// The story's external `url` when it is a real `http(s)` link, otherwise the discussion page.
+fn hn_primary_url(h: std.json.Value) -> str {
+    let external = blood_search.util.json_str_at(h, "url")
+    if is_http_url(external.clone()) { return external.trim().clone() }
+    let object_id = blood_search.util.json_str_at(h, "objectID")
+    if object_id.trim().is_empty() { return "".clone() }
+    "https://news.ycombinator.com/item?id=${object_id.trim().clone()}"
+}
+
+/// The anchor prefix of one Lobsters story: `<a class="u-url" href="URL" ...>Title</a>`.
+const LOBSTERS_ANCHOR: str = "<a class=\"u-url\" href=\""
+
+/// Lobsters search HTML: one `u-url` anchor per story, pointing at the *external* blog, article or
+/// repository rather than at lobste.rs. ~400 ms for twenty indie engineering posts.
+pub fn parse_lobsters(html: str, max: u64, mut out: Vec<SearchHit>) {
+    let rest = html.clone()
+    let stop_at = out.len() + max
+    while out.len() < stop_at {
+        let at = match try rest.find(LOBSTERS_ANCHOR) {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let body = rest[(at + LOBSTERS_ANCHOR.len())..].clone()
+        let href_end = match try body.find("\"") {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let href = body[0u64..href_end].clone()
+        let after_href = body[href_end..].clone()
+        let tag_end = match try after_href.find(">") {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let tail = after_href[(tag_end + 1u64)..].clone()
+        let title_end = match try tail.find("</a>") {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let title = collapse_ws(decode_entities(strip_tags(tail[0u64..title_end].clone())))
+        rest = tail[(title_end + 4u64)..].clone()
+        let url = lobsters_link(href)
+        if url.is_empty() || title.is_empty() { continue }
+        let urls: Vec<str> = [url]
+        out.push(SearchHit {
+            source: "lobsters",
+            title,
+            meta: "lobsters".clone(),
+            snippet: "".clone(),
+            urls,
+        })
+    }
+}
+
+/// The external story link, absolute; a self-post resolves to its own lobste.rs discussion page.
+fn lobsters_link(href: str) -> str {
+    let h = href.trim().clone()
+    if h.starts_with("https://") || h.starts_with("http://") { return h }
+    if h.starts_with("/") { return "https://lobste.rs${h}" }
+    "".clone()
+}
+
+/// The handful of HTML entities real search pages emit, decoded once so titles read as prose.
+/// `&amp;` goes last: decoding it first would turn `&amp;lt;` into a stray tag.
+pub fn decode_entities(s: str) -> str {
+    let a = s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+    let b = a.replace("&#39;", "'").replace("&apos;", "'").replace("&nbsp;", " ")
+    b.replace("&amp;", "&")
+}
+
+/// Marginalia public search: personal blogs and small sites, no rankings to game.
+pub fn parse_marginalia(json: str, max: u64, mut out: Vec<SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(results) = v.get_view("results") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < results.len() && out.len() < stop_at {
+        let Some(r) = results.at_view(i) else { break }
+        i = i + 1u64
+        let url = blood_search.util.json_str_at(r, "url")
+        if url.trim().is_empty() { continue }
+        let title = blood_search.util.json_str_at(r, "title")
+        let label = if title.trim().is_empty() { url.clone() } else { collapse_ws(title) }
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        add_url(mut urls, mut seen, url)
+        out.push(SearchHit {
+            source: "marginalia",
+            title: label,
+            meta: meta_line([blood_search.util.json_str_at(r, "index")]),
+            snippet: clip(blood_search.util.json_str_at(r, "description"), SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+/// GitHub `/search/issues` hits: issues and pull requests, both open and closed.
+pub fn parse_github_issues(json: str, max: u64, mut out: Vec<SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(items) = v.get_view("items") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < items.len() && out.len() < stop_at {
+        let Some(it) = items.at_view(i) else { break }
+        i = i + 1u64
+        let html_url = blood_search.util.json_str_at(it, "html_url")
+        let title = blood_search.util.json_str_at(it, "title")
+        if html_url.trim().is_empty() || title.trim().is_empty() { continue }
+        let kind = if it.get_view("pull_request").is_some() { "PR" } else { "issue" }
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        add_url(mut urls, mut seen, html_url)
+        out.push(SearchHit {
+            source: "github",
+            title: collapse_ws(title),
+            meta: meta_line([kind, blood_search.util.json_str_at(it, "state"), year_of(blood_search.util.json_str_at(it, "created_at"))]),
+            snippet: clip(blood_search.util.json_str_at(it, "body"), SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+/// GitHub `/search/repositories` hits.
+pub fn parse_github_repos(json: str, max: u64, mut out: Vec<SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(items) = v.get_view("items") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < items.len() && out.len() < stop_at {
+        let Some(it) = items.at_view(i) else { break }
+        i = i + 1u64
+        let html_url = blood_search.util.json_str_at(it, "html_url")
+        if html_url.trim().is_empty() { continue }
+        let full_name = blood_search.util.json_str_at(it, "full_name")
+        let stars = u64_field(it, "stargazers_count")
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        add_url(mut urls, mut seen, html_url)
+        out.push(SearchHit {
+            source: "github",
+            title: if full_name.is_empty() { html_url.clone() } else { full_name },
+            meta: meta_line(["${stars} stars", blood_search.util.json_str_at(it, "language"), year_of(blood_search.util.json_str_at(it, "created_at"))]),
+            snippet: clip(blood_search.util.json_str_at(it, "description"), SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+/// Drop HTML tags so a snippet reads as prose; anything that is not a tag is kept verbatim.
+pub fn strip_tags(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let bytes = std.bytes.of_str(s)
+    let in_tag = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 60u8 {
+            in_tag = true
+        } else if b == 62u8 {
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// A JSON array of strings, flattened to one `a, b` line.
+pub fn json_str_list(v: std.json.Value, key: str) -> str {
+    let .Some(items) = v.get_view(key) else { return "" }
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let Some(item) = items.at_view(i) else { break }
+        i = i + 1u64
+        let s = item.as_str() ?? ""
+        if !s.trim().is_empty() { names.push(s.trim().clone()) }
+    }
+    std.text.join(names, ", ")
+}
+
+/// StackOverflow `/2.3/search/advanced`: score, answer count, tags and the question URL.
+pub fn parse_stackoverflow(json: str, max: u64, mut out: Vec<SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(items) = v.get_view("items") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < items.len() && out.len() < stop_at {
+        let Some(it) = items.at_view(i) else { break }
+        i = i + 1u64
+        let title = blood_search.util.json_str_at(it, "title")
+        let link = blood_search.util.json_str_at(it, "link")
+        if title.trim().is_empty() || link.trim().is_empty() { continue }
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        add_url(mut urls, mut seen, link)
+        let score = u64_field(it, "score")
+        let answers = u64_field(it, "answer_count")
+        let answered = match it.get_view("is_answered") {
+            .Some(a) => (a.as_bool() ?? false),
+            .None => false,
+        }
+        let answer_meta = if answered { "${answers} answers (accepted)" } else { "${answers} answers" }
+        let tags = json_str_list(it, "tags")
+        out.push(SearchHit {
+            source: "stackoverflow",
+            title: collapse_ws(title),
+            meta: meta_line(["${score} votes", answer_meta]),
+            snippet: clip(tags, SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+/// Wikipedia `action=query&list=search`: title, plain-text extract, article URL and word count.
+pub fn parse_wikipedia(json: str, max: u64, mut out: Vec<SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(query) = v.get_view("query") else { return }
+    let .Some(items) = query.get_view("search") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < items.len() && out.len() < stop_at {
+        let Some(it) = items.at_view(i) else { break }
+        i = i + 1u64
+        let title = collapse_ws(blood_search.util.json_str_at(it, "title"))
+        if title.is_empty() { continue }
+        let slug = title.replace(" ", "_")
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        add_url(mut urls, mut seen, "https://en.wikipedia.org/wiki/${slug}")
+        let words = u64_field(it, "wordcount")
+        out.push(SearchHit {
+            source: "wikipedia",
+            title,
+            meta: meta_line([year_of(blood_search.util.json_str_at(it, "timestamp")), "${words} words"]),
+            snippet: clip(strip_tags(blood_search.util.json_str_at(it, "snippet")), SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+/// Firecrawl `/v2/scrape` envelope: `{"success":true,"data":{"markdown":...,"metadata":{"sourceURL":...}}}`.
+pub fn parse_firecrawl(json: str, fallback_url: str) -> Option<Fetched> {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return .None }
+    let ok = match v.get_view("success") {
+        .Some(s) => s.as_bool() ?? false,
+        .None => true,
+    }
+    if !ok { return .None }
+    let .Some(data) = v.get_view("data") else { return .None }
+    let markdown = blood_search.util.json_str_at(data, "markdown")
+    if markdown.trim().is_empty() { return .None }
+    let final_url = match data.get_view("metadata") {
+        .Some(m) => match m.get_view("sourceURL") {
+            .Some(u) => {
+                let s = u.as_str() ?? ""
+                if s.trim().is_empty() { fallback_url.clone() } else { s.trim().clone() }
+            },
+            .None => fallback_url.clone(),
+        },
+        .None => fallback_url.clone(),
+    }
+    .Some(Fetched { text: markdown, final_url })
+}
+
+// ---------------------------------------------------------------- rendering
+
+/// Two crisp lines per hit: `N. **Title** (src · meta) — snippet` then the exact URLs on one
+/// line, so URI grounding can copy them verbatim and an agent sees twice the sites per token.
+pub fn render_hits(tool: str, query: str, hits: Vec<SearchHit>, notes: Vec<str>) -> str {
+    let lines: Vec<str> = Vec.new()
+    lines.push("## ${tool}: ${query}")
+    for i in 0..notes.len() { lines.push("- note: ${notes[i]}") }
+    if hits.is_empty() {
+        lines.push("")
+        lines.push("No results.")
+        return std.text.join(lines, "\n")
+    }
+    for i in 0..hits.len() {
+        let h = hits[i]
+        let meta = if h.meta.is_empty() { h.source.clone() } else { "${h.source} · ${h.meta}" }
+        let head = "${i + 1u64}. **${h.title}** (${meta})"
+        if h.snippet.is_empty() {
+            lines.push(head)
+        } else {
+            lines.push("${head} — ${h.snippet}")
+        }
+        if !h.urls.is_empty() { lines.push("   ${std.text.join(h.urls, " ")}") }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------- parallel fan-out
+
+/// One upstream request: how to attribute it, where to call, what it returns and its budget.
+pub struct Upstream {
+    pub engine: str,
+    pub url: str,
+    pub accept: str,
+    pub budget_ms: u64,
+}
+
+/// Run every upstream at once (`std.tasks.par_map`), so a query costs the slowest single call
+/// instead of their sum. Bodies keep request order; a dead source is simply `None` and never fails
+/// the call.
+pub fn fan_out(upstreams: Vec<Upstream>, ua: str) -> Vec<Option<str>> needs { std.sys.Process, std.tasks.Tasks } {
+    std.tasks.par_map(upstreams, |u| {
+        curl_get(u.url.clone(), u.accept.clone(), ua.clone(), SEARCH_CONNECT_MS, u.budget_ms)
+    })
+}
+
+/// `BLOOD_SEARCH_USER_AGENT` overrides the descriptive default every upstream sees.
+pub fn user_agent() -> str needs { std.sys.Env } {
+    blood_search.util.env_or("BLOOD_SEARCH_USER_AGENT", DEFAULT_USER_AGENT)
+}
+
+// ---------------------------------------------------------------- fetch_smart
+
+/// Firecrawl first (local, keeps its own cache), then a direct curl + pdftotext fallback.
+pub fn fetch_smart(url: str, max_chars: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let cap = clamp_max_chars(max_chars)
+    if url_problem(url.clone()) is .Some(why) {
+        return "error: ${why}"
+    }
+    let target = url.trim().clone()
+    match firecrawl_scrape(target.clone()) {
+        .Some(f) => return render_fetch(target, f, cap),
+        .None => (),
+    }
+    match direct_fetch(target.clone()) {
+        .Some(f) => render_fetch(target, f, cap),
+        .None => "error: could not fetch ${target} (Firecrawl unreachable and curl failed)",
+    }
+}
+
+fn render_fetch(requested: str, f: Fetched, cap: u64) -> str {
+    let body = blood_search.util.truncate_utf8(f.text.clone(), cap)
+    let truncated = if f.text.len() > cap {
+        "\n\n[truncated: showing ${cap} chars of ${f.text.len()}]".clone()
+    } else {
+        "".clone()
+    }
+    "## fetch_smart\n\nfinal_url: ${f.final_url}\nrequested: ${requested}\n\n${body}${truncated}"
+}
+
+/// POST `/v2/scrape` (markdown only, no maxAge so the local cache is never bypassed blindly).
+pub fn firecrawl_scrape(url: str) -> Option<Fetched> needs { std.sys.Env, std.sys.Process } {
+    let base = blood_search.util.env_or("BLOOD_SEARCH_FIRECRAWL_URL", DEFAULT_FIRECRAWL_URL)
+    let payload = "{\"url\":${json_str(url.clone())},\"formats\":[\"markdown\"]}"
+    let raw = curl_post_json("${base}/v2/scrape", payload) ?? ""
+    parse_firecrawl(raw, url.clone())
+}
+
+fn scratch_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let base = blood_search.util.env_or("TMPDIR", "/tmp")
+    let dir = "${base}/blood-fetch-${std.sys.Process.pid()}-${blood_search.util.rand_hex(4u64)}"
+    match try std.sys.Fs.make_dir_all(dir.clone()) {
+        .Ok(()) => .Some(dir),
+        .Err(_) => .None,
+    }
+}
+
+fn split_meta(meta: str) -> (str, str) {
+    match try meta.find("|") {
+        .Ok(i) => (meta[0u64..i].clone(), meta[(i + 1u64)..].clone()),
+        .Err(_) => (meta.clone(), "".clone()),
+    }
+}
+
+fn read_text_bytes(path: str) -> str needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read(path.clone()) {
+        .Ok(b) => b,
+        .Err(_) => return "",
+    }
+    match try std.text.from_utf8(bytes) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+}
+
+fn pdf_to_text(path: str) -> Option<str> needs { std.sys.Process } {
+    let text = pdftotext_run(path) ?? ""
+    if text.trim().is_empty() { return .None }
+    .Some(text)
+}
+
+fn pdftotext_run(path: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "pdftotext",
+        args: ["-q", path.clone(), "-"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: HTTP_TIMEOUT_NS,
+    }
+    let .Ok(o) = try std.sys.Process.run_status(cmd) else { return .None }
+    if o.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
+    .Some(o.stdout)
+}
+
+/// `curl` into a file so PDFs stay binary, reporting content type and the final URL.
+fn curl_to_file(url: str, path: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let meta = curl_capture([
+        "-fsSL",
+        "--compressed",
+        "--connect-timeout", secs_text(FETCH_CONNECT_MS),
+        "--max-time", secs_text(FETCH_MAX_MS),
+        "-H", "User-Agent: ${user_agent()}",
+        "-o", path.clone(),
+        "-w", "%{content_type}|%{url_effective}",
+        url.clone(),
+    ], guard_ns(FETCH_MAX_MS)) ?? ""
+    if meta.trim().is_empty() { return .None }
+    .Some(meta.trim().clone())
+}
+
+fn direct_fetch(url: str) -> Option<Fetched> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let Some(dir) = scratch_dir() else { return .None }
+    let body = "${dir}/body"
+    let meta = match curl_to_file(url.clone(), body.clone()) {
+        .Some(m) => m,
+        .None => {
+            let _ = try std.sys.Fs.remove_tree(dir.clone())
+            return .None
+        },
+    }
+    let (ctype, final_url) = split_meta(meta)
+    let text = if ctype.contains("pdf") {
+        match pdf_to_text(body.clone()) {
+            .Some(t) => t,
+            .None => read_text_bytes(body.clone()),
+        }
+    } else {
+        read_text_bytes(body.clone())
+    }
+    let _ = try std.sys.Fs.remove_tree(dir.clone())
+    if text.trim().is_empty() { return .None }
+    let resolved = if final_url.trim().is_empty() { url.clone() } else { final_url.trim().clone() }
+    .Some(Fetched { text, final_url: resolved })
+}

@@ -1,0 +1,173 @@
+# blood-search
+
+A complete web search stack in one zero-dependency Blood binary: a CLI, a SearXNG-compatible HTTP
+daemon and an MCP server, all over free public APIs that need no keys.
+
+```
+blood-search "raft consensus"                 # Markdown, 20 distinct sites
+blood-search serve --bind 127.0.0.1:8888      # SearXNG JSON on localhost
+blood-search mcp                              # MCP server on stdio
+```
+
+* **Tiny and idle.** One static binary, ~6-7 MB RSS while serving, 0% CPU when nothing asks it a
+  question. No Python, no Docker, no Redis, no SearXNG install.
+* **SearXNG JSON drop-in.** `GET /search?format=json&q=...&categories=...&limit=...&compact=1`
+  answers the shape clients already parse, so anything pointed at a SearXNG instance works.
+* **MCP server.** Five tools over JSON-RPC 2.0 on stdio: `search_web`, `search_papers`,
+  `search_blogs`, `search_code`, `fetch_smart`.
+* **10+ free, key-less sources.** Hacker News, Lobsters, GitHub repositories and issues,
+  StackOverflow, arXiv, Wikipedia, Wikidata, MDN, crates.io, npm, Marginalia, OpenAlex, Crossref
+  and EuropePMC — routed per category and asked in parallel.
+* **Real dedup, not a list of ten GitHub links.** URLs are canonicalized (scheme, `www.`, tracking
+  parameters, trailing slash), merged across engines with a convergence boost, then capped at two
+  results per host so a page of 20 spans many sites.
+* **SSRF-safe `fetch_smart`.** One public page as Markdown: local Firecrawl first, then `curl` plus
+  `pdftotext`. Loopback, RFC1918, link-local, CGNAT and IPv6 literals are refused before any socket
+  is opened.
+
+## Quickstart
+
+Build (Blood toolchain, no package dependencies):
+
+```sh
+blood build -o blood-search
+```
+
+Search from the shell:
+
+```sh
+./blood-search "postgres index bloat"              # Markdown, human or agent reading
+./blood-search --json "raft consensus" --limit 20  # lean SearXNG-compatible JSON
+./blood-search --compact --cat=it "borrow checker" # 80-char snippets, IT sources
+./blood-search --cat=science "sparse attention"    # OpenAlex + arXiv + Crossref + EuropePMC
+```
+
+Run the daemon and check it:
+
+```sh
+./blood-search serve --bind 127.0.0.1:8888
+curl -s localhost:8888/healthz
+curl -s "localhost:8888/search?format=json&q=raft&categories=it&limit=5" | head -c 400
+```
+
+Point Firecrawl at it — `SEARXNG_ENDPOINT` replaces the Python SearXNG container entirely:
+
+```sh
+docker run --rm -p 3002:3002 \
+  -e SEARXNG_ENDPOINT=http://host.docker.internal:8888 \
+  ghcr.io/firecrawl/firecrawl
+```
+
+`--bind` accepts a comma-separated list of **loopback or private RFC1918** addresses. `0.0.0.0`,
+public IPs, host names and IPv6 literals are refused: this is a local service, not an
+internet-exposed one.
+
+Register the MCP server with any MCP client. The config is the standard `mcpServers` shape:
+
+```json
+{
+  "mcpServers": {
+    "blood_search": {
+      "command": "/path/to/blood-search",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+## Measured benchmark (2026-12-28)
+
+8 queries, `limit=20`, same host, same network, medians per query. SearXNG is the stock Docker
+image with its default engine set. Reproduce it with `bench/bench.py` (see below).
+
+| Case | p50 | Bytes/query | Hits | Unique hosts | Bytes/hit | Valid | RSS |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Blood search (general, cold) | 2245 ms | 6.0 KB/q | 20 hits | 10.8 unique hosts | 308 B/hit | 100% valid | 6.9 MB RAM |
+| Blood search (general, RAM cached) | 0.2 ms | 6.0 KB/q | 20 hits | 10.8 unique hosts | 308 B/hit | 100% valid | 6.9 MB RAM |
+| Blood search (compact=1) | 1764 ms | 5.3 KB/q | 20 hits | 10.8 unique hosts | 271 B/hit | 100% valid | 6.9 MB RAM |
+| Default SearXNG (Docker, cold) | 286 ms | 17.4 KB/q | 20 hits | 17.9 unique hosts | 889 B/hit | 100% valid | 97.8 MB RAM |
+| Default SearXNG (Docker, repeat) | 283 ms | 17.3 KB/q | 20 hits | 18.4 unique hosts | 888 B/hit | 100% valid | 97.8 MB RAM |
+
+Read that honestly, in both directions:
+
+* **SearXNG wins the cold open-web request.** 286 ms against 2245 ms, and more domains per query
+  (17.9 hosts against 10.8) because it queries far more general engines and does not cap per host.
+  If you need the broadest cold crawl of the open web, a full SearXNG is still the better tool.
+* **`blood-search` wins everything after that.** 14x less RAM (6.9 MB against 97.8 MB), ~2.9x
+  smaller payloads (3.3x with `--compact`), and a repeat of the same question is 1400x faster
+  (0.2 ms against 283 ms) because it is answered straight out of a 128-entry RAM tier — no engine
+  is contacted at all.
+
+The latency gap is the deliberate trade: the fast categories hold every engine to a 2.5 s budget
+and ask fewer, higher-signal sources, which is what keeps the binary small, the payload lean and the
+second request free.
+
+Reproduce:
+
+```sh
+python3 bench/bench.py --binary ./blood-search
+python3 bench/bench.py --binary ./blood-search --searxng http://127.0.0.1:18889
+```
+
+The script starts its own `blood-search serve` on a loopback port, measures cold, RAM-cached and
+`compact=1` cases, optionally measures a SearXNG instance you point it at, and prints the same
+Markdown table.
+
+## Categories
+
+| `--cat` | Sources |
+| --- | --- |
+| `general` (default) | Hacker News, Lobsters, GitHub repositories, StackOverflow, arXiv, Wikipedia, MDN |
+| `it` | GitHub repositories, GitHub issues/PRs, StackOverflow, MDN, crates.io, npm |
+| `science` | OpenAlex, arXiv, Crossref, EuropePMC |
+| `blogs` | Hacker News, Marginalia |
+| `facts` | Wikipedia, Wikidata |
+
+## Security defaults and environment variables
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BLOOD_SEARCH_CACHE_DIR` | `~/.cache/blood-search` | Disk cache directory (10-minute TTL, 256 files max) |
+| `BLOOD_SEARCH_NO_CACHE` | unset | `1` disables the disk cache: network only |
+| `BLOOD_SEARCH_FIRECRAWL_URL` | `http://127.0.0.1:3002` | Local Firecrawl base URL for `fetch_smart` |
+| `BLOOD_SEARCH_USER_AGENT` | `blood-search/0.1 (+https://github.com/lkukec22/blood-search)` | User-Agent every upstream sees |
+| `BLOOD_SEARCH_SERVE_WORKERS` | `4` | Worker threads for `serve` (max 16) |
+
+Defaults worth knowing:
+
+* `serve` binds loopback only and refuses `0.0.0.0` and public addresses.
+* `fetch_smart` refuses non-`http(s)` schemes, `localhost`, `*.local`, `*.internal`, IPv6
+  literals, credentials in the URL, and every private, loopback, link-local, CGNAT, multicast and
+  reserved IPv4 range.
+* Upstream requests are bounded: gzip accepted, 1.5 s connect, 2.5 s total for fast engines, 3.5 s
+  for scholarly ones. A dead source is simply absent from the answer.
+* No keys, no accounts, no telemetry. Outbound traffic is the public search APIs above plus your
+  own Firecrawl instance.
+
+## Package layout
+
+```
+package.blood         name blood_search, version 0.1.0, entry blood_search.main
+src/main.blood        CLI: search, serve, mcp, --help, --version
+src/util.blood        lowercase, env, clock, hex, UTF-8 truncation, URL normalization, JSON helpers
+src/cache.blood       disk TTL cache plus the 128-entry in-memory tier
+src/fetch.blood       curl, the SSRF guard, upstream parsers, fetch_smart
+src/sources.blood     source routing, ranking, canonical dedup, host diversity, wire JSON
+src/serve.blood       HTTP/1.1 server, worker threads, shared RAM cache
+src/rpc.blood         JSON-RPC 2.0 framing, MCP tool schemas and dispatch
+src/*_tests.blood     68 tests
+bench/bench.py        reproducible benchmark against SearXNG
+```
+
+## Development
+
+```sh
+blood check                     # types and effect wiring
+blood test                      # 68 tests
+bandage                         # dead code, duplication, complexity
+blood build -o blood-search
+```
+
+## License
+
+MIT, 2026 Luka Kukec. See [LICENSE](LICENSE).

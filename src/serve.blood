@@ -1,0 +1,433 @@
+namespace blood_search.serve
+
+// `blood-search serve`: a zero-dependency HTTP server that speaks just enough HTTP/1.1 to answer
+// `GET /healthz` and SearXNG-compatible `GET /search?format=json&q=...`, so Firecrawl's
+// `/v2/search` can point at it instead of a Python SearXNG. No package dependencies: `std.sys.Net`
+// plus the pure-Blood search fan-out, a mutex-guarded 128-entry RAM cache and worker threads.
+
+pub const DEFAULT_BIND: str = "127.0.0.1:8888"
+pub const DEFAULT_WORKERS: u64 = 4u64
+const MAX_WORKERS: u64 = 16u64
+const READ_BYTES: u64 = 16384u64
+const DEFAULT_LIMIT: u64 = blood_search.sources.WIRE_DEFAULT_LIMIT
+
+// The process-wide hot cache: one shared, mutex-guarded in-memory tier every worker reads.
+// Its type is spelled out at each use: `std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>`.
+
+/// One parsed request line.
+pub struct Request {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+}
+
+/// One response, rendered by `render`.
+pub struct Response {
+    pub status: u16,
+    pub content_type: str,
+    pub body: str,
+}
+
+/// Everything a connection handler needs. `canned_json` is a test seam: when it is set, /search
+/// answers with it and never touches the network.
+pub struct ServeCfg {
+    pub workers: u64,
+    pub max_conns: u64,
+    pub cache_dir: str,
+    pub user_agent: str,
+    pub canned_json: str,
+    pub limit: u64,
+}
+
+// ---------------------------------------------------------------- bind addresses
+
+/// `None` when `host:port` is a loopback or RFC1918 address we are willing to listen on.
+/// `0.0.0.0`, public addresses, host names and IPv6 literals are refused: this server is a local
+/// service, not an internet-exposed one.
+pub fn bind_problem(spec: str) -> Option<str> {
+    let s = spec.trim().clone()
+    if s.is_empty() { return .Some("the bind address is empty") }
+    let colon = match try s.find(":") {
+        .Ok(i) => i,
+        .Err(_) => return .Some("expected HOST:PORT"),
+    }
+    let host = s[0u64..colon].trim().clone()
+    let port_s = s[(colon + 1u64)..].trim().clone()
+    if !blood_search.util.is_digits(port_s.clone()) { return .Some("the port must be a number") }
+    let port = std.num.parse_u64(port_s) ?? 0u64
+    if port < 1u64 || port > 65535u64 { return .Some("the port must be 1-65535") }
+    let labels = host.split(".")
+    if labels.len() != 4u64 { return .Some("${host} is not a dotted-quad IPv4 address") }
+    for i in 0..4u64 {
+        let label = labels[i].clone()
+        if !blood_search.util.is_digits(label.clone()) { return .Some("${host} is not a dotted-quad IPv4 address") }
+        if (std.num.parse_u64(label) ?? 999u64) > 255u64 { return .Some("${host} is not a valid IPv4 address") }
+    }
+    let a = std.num.parse_u64(labels[0u64].clone()) ?? 999u64
+    let b = std.num.parse_u64(labels[1u64].clone()) ?? 999u64
+    if a == 0u64 { return .Some("0.0.0.0 listens on every interface; bind 127.0.0.1 or a private address instead") }
+    if a == 127u64 { return .None }
+    if a == 10u64 { return .None }
+    if a == 192u64 && b == 168u64 { return .None }
+    if a == 172u64 && b >= 16u64 && b <= 31u64 { return .None }
+    .Some("${host} is not loopback or a private RFC1918 address")
+}
+
+/// Every `HOST:PORT` of a comma-separated `--bind` value, each validated.
+pub fn parse_binds(spec: str) -> Result<Vec<str>, str> {
+    let raw = if spec.trim().is_empty() { DEFAULT_BIND } else { spec.trim().clone() }
+    let parts = raw.split(",")
+    let out: Vec<str> = Vec.new()
+    for i in 0..parts.len() {
+        let one = parts[i].trim().clone()
+        if one.is_empty() { continue }
+        match bind_problem(one.clone()) {
+            .Some(why) => return .Err("--bind ${one}: ${why}"),
+            .None => out.push(one),
+        }
+    }
+    if out.is_empty() { return .Err("--bind has no usable address") }
+    .Ok(out)
+}
+
+/// Split a validated `HOST:PORT` into the address `std.sys.Net.listen` wants.
+pub fn parse_addr(spec: str) -> Option<(std.sys.Ipv4Addr, u16)> {
+    if bind_problem(spec.clone()) is .Some(_) { return .None }
+    let s = spec.trim().clone()
+    let colon = match try s.find(":") {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    let host = s[0u64..colon].trim().clone()
+    let port = std.num.parse_u64(s[(colon + 1u64)..].trim().clone()) ?? 0u64
+    if port < 1u64 || port > 65535u64 { return .None }
+    let labels = host.split(".")
+    let octets: Vec<u8> = Vec.new()
+    for i in 0..4u64 {
+        octets.push((std.num.parse_u64(labels[i].clone()) ?? 0u64).to_u8())
+    }
+    let ip = std.sys.Ipv4Addr.from_octets([octets[0u64], octets[1u64], octets[2u64], octets[3u64]])
+    .Some((ip, port.to_u16()))
+}
+
+// ---------------------------------------------------------------- request parsing
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+/// Percent- and plus-decoding for query strings; malformed escapes are kept verbatim.
+pub fn url_decode(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i = i + 1u64
+        } else if b == 37u8 && i + 2u64 < n {
+            let hi = match hex_val(bytes[i + 1u64]) {
+                .Some(v) => v,
+                .None => 255u8,
+            }
+            let lo = match hex_val(bytes[i + 2u64]) {
+                .Some(v) => v,
+                .None => 255u8,
+            }
+            if hi == 255u8 || lo == 255u8 {
+                out.push_byte(b)
+                i = i + 1u64
+            } else {
+                out.push_byte(hi * 16u8 + lo)
+                i = i + 3u64
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Value of one `&`-separated query parameter, decoded; `None` when absent.
+pub fn query_param(query: str, key: str) -> Option<str> {
+    let parts = query.split("&")
+    for i in 0..parts.len() {
+        let pair = parts[i].clone()
+        if pair.is_empty() { continue }
+        let eq = match try pair.find("=") {
+            .Ok(j) => j,
+            .Err(_) => continue,
+        }
+        let name = url_decode(pair[0u64..eq].clone())
+        if name != key { continue }
+        return .Some(url_decode(pair[(eq + 1u64)..].clone()))
+    }
+    .None
+}
+
+/// First request line of an HTTP/1.1 exchange, or `None` when it is not one.
+pub fn parse_request(raw: str) -> Option<Request> {
+    let head = if raw.contains("\r\n") {
+        match try raw.find("\r\n") {
+            .Ok(i) => raw[0u64..i].clone(),
+            .Err(_) => raw.clone(),
+        }
+    } else if raw.contains("\n") {
+        match try raw.find("\n") {
+            .Ok(i) => raw[0u64..i].clone(),
+            .Err(_) => raw.clone(),
+        }
+    } else {
+        raw.clone()
+    }
+    let line = head.trim().clone()
+    if line.is_empty() { return .None }
+    let parts = line.split(" ")
+    if parts.len() < 2u64 { return .None }
+    let method = parts[0u64].clone()
+    if method.is_empty() { return .None }
+    let target = parts[1u64].clone()
+    if !target.starts_with("/") { return .None }
+    let path = target.clone()
+    let query = "".clone()
+    match try target.clone().find("?") {
+        .Ok(q) => {
+            path = target[0u64..q].clone()
+            query = target[(q + 1u64)..].clone()
+        },
+        .Err(_) => (),
+    }
+    .Some(Request { method, path, query })
+}
+
+// ---------------------------------------------------------------- responses
+
+fn status_text(status: u16) -> str {
+    if status == 200u16 { return "OK" }
+    if status == 400u16 { return "Bad Request" }
+    if status == 404u16 { return "Not Found" }
+    "OK"
+}
+
+/// A complete HTTP/1.1 response. `Connection: close` keeps every exchange to one read and one
+/// write: no keep-alive state, no idle sockets, nothing to time out.
+pub fn render(res: Response) -> str {
+    "HTTP/1.1 ${res.status} ${status_text(res.status)}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n${res.body}"
+}
+
+fn json_response(status: u16, move body: str) -> Response {
+    Response { status, content_type: "application/json", body }
+}
+
+fn not_found() -> Response {
+    json_response(404u16, "{\"error\":\"not found\"}")
+}
+
+/// `?compact=1`, `?compact=true` and `?compact=yes` all mean the short content form.
+pub fn is_on(v: Option<str>) -> bool {
+    match v {
+        .Some(raw) => {
+            let t = blood_search.util.ascii_lower(raw.trim().clone())
+            t == "1" || t == "true" || t == "yes"
+        },
+        .None => false,
+    }
+}
+
+/// One `/search` answer: the in-memory tier first, then the disk cache, then the network.
+pub fn answer(
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+    query: str,
+    category: str,
+    limit: u64,
+    compact: bool,
+    cache_dir: str,
+    ua: str,
+) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let cat = blood_search.sources.normalize_category(category)
+    let n = blood_search.sources.clamp_wire_limit(limit)
+    let key = blood_search.cache.variant_key("search_all", query.trim().clone(), cat.clone(), n, compact)
+    let now_s = blood_search.util.now_epoch_s()
+    match mem_hit(mem, key.clone(), now_s) {
+        .Some(hit) => return hit,
+        .None => (),
+    }
+    let body = blood_search.rpc.search_wire_json_ua(query, n, cat, compact, cache_dir, ua)
+    mem_store(mem, key, body.clone(), now_s)
+    body
+}
+
+/// Hot read: a pre-serialized body straight out of RAM, no disk touched.
+pub fn mem_hit(
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+    key: str,
+    now_s: u64,
+) -> Option<str> {
+    std.sync.Shared.with_mutex(mem, |mut cache| {
+        blood_search.cache.mem_get(mut cache, key.clone(), now_s, blood_search.cache.TTL_S)
+    })
+}
+
+/// Hot write: one bounded entry, evicting the oldest when the cache is full.
+pub fn mem_store(
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+    key: str,
+    body: str,
+    now_s: u64,
+) {
+    std.sync.Shared.with_mutex(mem, |mut cache| {
+        blood_search.cache.mem_put(mut cache, key.clone(), body.clone(), now_s)
+    })
+}
+
+/// A fresh process-wide hot cache.
+pub fn new_mem() -> std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>> {
+    std.sync.Shared.new_mutex(blood_search.cache.mem_new())
+}
+
+/// Route one request. `/healthz` is a liveness ping, `/search` is the SearXNG-compatible JSON.
+pub fn route(
+    req: Request,
+    cfg: ServeCfg,
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+) -> Response
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if req.method != "GET" && req.method != "HEAD" { return not_found() }
+    if req.path == "/healthz" {
+        return Response { status: 200u16, content_type: "text/plain; charset=utf-8", body: "ok\n" }
+    }
+    if req.path != "/search" { return not_found() }
+    let q = query_param(req.query.clone(), "q") ?? ""
+    if q.trim().is_empty() {
+        return json_response(400u16, "{\"error\":\"q is required\"}")
+    }
+    if !cfg.canned_json.is_empty() {
+        return json_response(200u16, cfg.canned_json.clone())
+    }
+    let cats = query_param(req.query.clone(), "categories") ?? (query_param(req.query.clone(), "category") ?? "general")
+    let limit = query_param(req.query.clone(), "limit") ?? ""
+    let n = std.num.parse_u64(limit) ?? cfg.limit
+    let compact = is_on(query_param(req.query.clone(), "compact"))
+    let body = answer(mem, q, cats, n, compact, cfg.cache_dir.clone(), cfg.user_agent.clone())
+    json_response(200u16, body)
+}
+
+// ---------------------------------------------------------------- connections
+
+/// Read one request, answer it, and let the caller close the socket.
+pub fn serve_conn(
+    client: std.os.Fd,
+    cfg: ServeCfg,
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+)
+    needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let rx = std.bytes.Bytes.with_capacity(2048u64)
+    let got = try { std.sys.Net.recv_upto(client, mut rx, READ_BYTES)? } catch { std.sys.IoError { .. } => 0u64 }
+    let raw = if got == 0u64 { "".clone() } else { rx.to_str() ?? "" }
+    let res = match parse_request(raw) {
+        .Some(req) => route(req, cfg, mem),
+        .None => json_response(400u16, "{\"error\":\"bad request\"}"),
+    }
+    let text = render(res)
+    let _ = try { std.sys.Net.send(client, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => () }
+}
+
+/// The accept loop over an existing hot cache, so every worker of `serve` reads the same entries.
+pub fn accept_loop_shared(
+    listener: std.os.Fd,
+    cfg: ServeCfg,
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+)
+    needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let handled: u64 = 0u64
+    let stop = false
+    while !stop {
+        if cfg.max_conns > 0u64 && handled >= cfg.max_conns { break }
+        let client = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => continue }
+        serve_conn(client, cfg, mem)
+        std.sys.Net.close_quiet(move client)
+        handled = handled + 1u64
+    }
+}
+
+/// Serve `binds` from a small pool of worker threads. Each worker binds its own socket with
+/// `SO_REUSEPORT`, so the kernel spreads connections across workers: `workers` connections are
+/// answered at once, and no thread is ever spawned per connection (RAM stays flat under load).
+pub fn serve(binds: Vec<str>, cfg: ServeCfg)
+    needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if binds.is_empty() { return }
+    let count = binds.len()
+    let workers = if cfg.workers == 0u64 { 1u64 } else { std.num.min(cfg.workers, MAX_WORKERS) }
+    // One hot cache for the whole process: a repeat query is answered from RAM by any worker.
+    let mem = new_mem()
+    defer std.sync.Shared.release_mutex(move mem)
+    std.tasks.parallel_for(workers, |w| {
+        let spec = binds[w % count].clone()
+        let Some((ip, port)) = parse_addr(spec.clone()) else { return }
+        let listening = try {
+            std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), listen_options())?
+        } catch {
+            std.sys.IoError { .. } => return,
+        }
+        defer std.sys.Net.close_quiet(move listening)
+        accept_loop_shared(listening, cfg, mem)
+    })
+}
+
+/// `SO_REUSEPORT` so several workers can accept on the same address; one connection at a time each.
+pub fn listen_options() -> std.sys.ListenOptions {
+    std.sys.ListenOptions { reuse_addr: true, reuse_port: true, backlog: 128i32, v6_only: .None }
+}
+
+/// `BLOOD_SEARCH_SERVE_WORKERS` (default 4) bounds concurrent connections.
+fn worker_count() -> u64 needs { std.sys.Env } {
+    let raw = blood_search.util.env_or("BLOOD_SEARCH_SERVE_WORKERS", "${DEFAULT_WORKERS}")
+    let n = std.num.parse_u64(raw) ?? DEFAULT_WORKERS
+    if n == 0u64 { DEFAULT_WORKERS } else { std.num.min(n, MAX_WORKERS) }
+}
+
+/// Bind, announce and serve forever. A port already in use fails loudly here, before any worker
+/// thread starts, instead of inside one of them.
+pub fn run(bind_spec: str) -> u8
+    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let binds = match parse_binds(bind_spec) {
+        .Ok(v) => v,
+        .Err(why) => {
+            std.sys.Stdio.eprintln("[blood-search] serve: ${why}")
+            return 2u8
+        },
+    }
+    let usable: Vec<str> = Vec.new()
+    for i in 0..binds.len() {
+        let Some((ip, port)) = parse_addr(binds[i].clone()) else { continue }
+        match try { std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), listen_options())? } {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                usable.push(binds[i].clone())
+            },
+            .Err(_) => std.sys.Stdio.eprintln("[blood-search] serve: cannot bind ${binds[i]} (not a local address, or the port is in use)"),
+        }
+    }
+    if usable.is_empty() {
+        std.sys.Stdio.eprintln("[blood-search] serve: no address could be bound")
+        return 2u8
+    }
+    let cfg = ServeCfg {
+        workers: worker_count(),
+        max_conns: 0u64,
+        cache_dir: blood_search.cache.dir_path() ?? "",
+        user_agent: blood_search.fetch.user_agent(),
+        canned_json: "",
+        limit: DEFAULT_LIMIT,
+    }
+    std.sys.Stdio.eprintln("[blood-search] serve on http://${std.text.join(usable, ", ")} (${cfg.workers} workers, ${blood_search.sources.timeout_s_for("general")}-${blood_search.sources.timeout_s_for("science")}s upstream budget, cache ${cfg.cache_dir})")
+    serve(usable, cfg)
+    0u8
+}

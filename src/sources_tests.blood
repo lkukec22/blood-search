@@ -1,0 +1,456 @@
+namespace blood_search.sources_tests
+
+// Fixtures are trimmed real API envelopes (Crossref, EuropePMC, MDN, crates.io, npm, Wikidata),
+// and every ranking rule — canonicalization, cross-engine merge, host diversity, compact wire
+// format — is pinned here without touching the network.
+
+fn hit(engine: str, title: str, url: str, snippet: str) -> blood_search.fetch.SearchHit {
+    blood_search.fetch.SearchHit {
+        source: engine.clone(),
+        title: title.clone(),
+        meta: "".clone(),
+        snippet: snippet.clone(),
+        urls: [url.clone()],
+    }
+}
+
+/// Occurrences of `needle` in `hay`, so a byte/hit budget can count rows.
+fn count_of(hay: str, needle: str) -> u64 {
+    let n: u64 = 0u64
+    let rest = hay.clone()
+    let going = true
+    while going {
+        let at = match try rest.find(needle.clone()) {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        n = n + 1u64
+        rest = rest[(at + needle.len())..].clone()
+    }
+    n
+}
+
+const CROSSREF: str = r#"
+{"status":"ok","message":{"items":[
+ {"DOI":"10.1145/3290361","title":["Raft  Revisited"],"author":[{"given":"Ada","family":"Lovelace"},{"given":"Alan","family":"Turing"}],
+  "published":{"date-parts":[[2019,5,1]]},"URL":"https://dl.acm.org/doi/10.1145/3290361","is-referenced-by-count":42},
+ {"DOI":"10.1038/nature12373","title":["A Nature letter"],"author":[],"published":{"date-parts":[[2013]]},
+  "URL":"https://www.nature.com/articles/nature12373","is-referenced-by-count":0}
+]}}
+"#
+
+const EUROPEPMC: str = r#"
+{"version":"6.9","hitCount":2,"resultList":{"result":[
+ {"id":"31234567","source":"MED","pmid":"31234567","doi":"10.1016/j.cell.2019.05.001","title":"Raft in the clinic",
+  "authorString":"Lovelace A, Turing A","journalTitle":"Cell","pubYear":"2019","abstractText":"We studied <b>consensus</b>."},
+ {"id":"PPR123","source":"PPR","title":"A preprint only","authorString":"Hopper G","pubYear":"2021","abstractText":"preprint"}
+]}}
+"#
+
+const MDN: str = r#"
+{"documents":[
+ {"title":"Array","slug":"Web/JavaScript/Reference/Global_Objects/Array","summary":"The <code>Array</code> object.",
+  "mdn_url":"https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array"},
+ {"title":"HTTP caching","slug":"Web/HTTP/Caching"},
+ {"title":"Window","slug":"web/api/window","mdn_url":"/en-US/docs/Web/API/Window"}
+]}
+"#
+
+const CRATES: str = r#"
+{"crates":[
+ {"name":"serde","max_version":"1.0.203","description":"A serialization framework","downloads":123456},
+ {"name":"raft-rs","max_version":"0.7.0","description":"Raft in Rust","downloads":98765}
+]}
+"#
+
+const NPM: str = r#"
+{"objects":[
+ {"package":{"name":"express","version":"4.19.2","description":"Fast web framework","links":{"npm":"https://www.npmjs.com/package/express"}}},
+ {"package":{"name":"left-pad","version":"1.3.0","description":"String padding"}}
+]}
+"#
+
+const WIKIDATA: str = r#"
+{"search":[
+ {"id":"Q42","label":"Douglas Adams","description":"English writer"},
+ {"id":"Q1","label":"universe","description":"all of space and time"}
+]}
+"#
+
+test "crossref items become a DOI link with year, citations and authors" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_crossref(CROSSREF, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "crossref"
+    assert hits[0u64].title == "Raft Revisited"
+    assert hits[0u64].meta.contains("2019")
+    assert hits[0u64].meta.contains("42 citations")
+    assert hits[0u64].meta.contains("Ada Lovelace")
+    assert hits[0u64].urls[0u64] == "https://doi.org/10.1145/3290361"
+    assert hits[0u64].urls.contains("https://dl.acm.org/doi/10.1145/3290361")
+    // An uncited letter keeps its landing page and drops the empty citation counter.
+    assert hits[1u64].meta.contains("2013")
+    assert !hits[1u64].meta.contains("citations")
+    assert hits[1u64].urls.contains("https://www.nature.com/articles/nature12373")
+}
+
+test "europepmc results carry DOI, PubMed and preprint landing URLs" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_europepmc(EUROPEPMC, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "europepmc"
+    assert hits[0u64].meta.contains("Cell")
+    assert hits[0u64].meta.contains("2019")
+    assert hits[0u64].urls.contains("https://doi.org/10.1016/j.cell.2019.05.001")
+    assert hits[0u64].urls.contains("https://pubmed.ncbi.nlm.nih.gov/31234567/")
+    // No DOI and no PMID: the EuropePMC article page is still citable.
+    assert hits[1u64].urls[0u64] == "https://europepmc.org/article/PPR/PPR123"
+}
+
+test "mdn documents use mdn_url and fall back to the slug" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_mdn(MDN, 8u64, mut hits)
+    assert hits.len() == 3u64
+    assert hits[0u64].source == "mdn"
+    assert hits[0u64].title == "Array"
+    assert hits[0u64].urls[0u64] == "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array"
+    assert hits[1u64].urls[0u64] == "https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching"
+    // `/api/v1/search` answers with a root-relative mdn_url: it must resolve on the origin, or the
+    // row is a dead link the host-diversity pass cannot even bucket.
+    assert hits[2u64].urls[0u64] == "https://developer.mozilla.org/en-US/docs/Web/API/Window"
+    assert blood_search.sources.is_http_url(hits[2u64].urls[0u64].clone())
+    // Tags are stripped and whitespace collapsed, never left as markup.
+    assert !hits[0u64].snippet.contains("<code>")
+}
+
+test "mdn_absolute anchors relative, slug and absolute pages exactly once" {
+    assert blood_search.sources.mdn_absolute("/en-US/docs/Web/API/Window")
+        == "https://developer.mozilla.org/en-US/docs/Web/API/Window"
+    assert blood_search.sources.mdn_absolute("https://developer.mozilla.org/en-US/docs/Web/CSS")
+        == "https://developer.mozilla.org/en-US/docs/Web/CSS"
+    assert blood_search.sources.mdn_absolute("Web/HTTP/Headers")
+        == "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers"
+    assert blood_search.sources.mdn_absolute("  ").is_empty()
+}
+
+test "crates.io and npm rows become package pages with versions" {
+    let crates: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_crates(CRATES, 8u64, mut crates)
+    assert crates.len() == 2u64
+    assert crates[0u64].source == "crates"
+    assert crates[0u64].title == "@serde"
+    assert crates[0u64].urls[0u64] == "https://crates.io/crates/serde"
+    assert crates[0u64].meta.contains("1.0.203")
+    assert crates[0u64].meta.contains("123456 downloads")
+
+    let npm: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_npm(NPM, 8u64, mut npm)
+    assert npm.len() == 2u64
+    assert npm[0u64].source == "npm"
+    assert npm[0u64].urls[0u64] == "https://www.npmjs.com/package/express"
+    // Without a `links.npm` the package name still yields a canonical page.
+    assert npm[1u64].urls[0u64] == "https://www.npmjs.com/package/left-pad"
+    assert npm[0u64].meta.contains("4.19.2")
+}
+
+test "wikidata entities become label, description and entity page" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_wikidata(WIKIDATA, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "wikidata"
+    assert hits[0u64].title == "Douglas Adams"
+    assert hits[0u64].urls[0u64] == "https://www.wikidata.org/wiki/Q42"
+    assert hits[0u64].snippet.contains("English writer")
+}
+
+test "every new parser honours its row cap and survives junk input" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_crossref(CROSSREF, 1u64, mut hits)
+    blood_search.sources.parse_europepmc(EUROPEPMC, 1u64, mut hits)
+    blood_search.sources.parse_mdn(MDN, 1u64, mut hits)
+    blood_search.sources.parse_crates(CRATES, 1u64, mut hits)
+    blood_search.sources.parse_npm(NPM, 1u64, mut hits)
+    blood_search.sources.parse_wikidata(WIKIDATA, 1u64, mut hits)
+    assert hits.len() == 6u64
+    let junk: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_crossref("not json", 8u64, mut junk)
+    blood_search.sources.parse_europepmc("{}", 8u64, mut junk)
+    blood_search.sources.parse_wikidata("[]", 8u64, mut junk)
+    assert junk.is_empty()
+}
+
+test "source URLs hit the documented zero-key endpoints" {
+    assert blood_search.sources.crossref_url("raft", 5u64)
+        == "https://api.crossref.org/works?query=raft&rows=5&select=DOI,title,author,published,URL,is-referenced-by-count"
+    assert blood_search.sources.europepmc_url("raft", 5u64)
+        == "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=raft&format=json&pageSize=5&resultType=lite"
+    assert blood_search.sources.mdn_url("array", 4u64) == "https://developer.mozilla.org/api/v1/search?q=array&size=4"
+    assert blood_search.sources.crates_url("raft", 4u64) == "https://crates.io/api/v1/crates?q=raft&per_page=4"
+    assert blood_search.sources.npm_url("raft", 4u64) == "https://registry.npmjs.org/-/v1/search?text=raft&size=4"
+    assert blood_search.sources.wikidata_url("raft", 4u64)
+        == "https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&language=en&limit=4&search=raft"
+}
+
+test "categories route to their own engine sets" {
+    let science = blood_search.sources.upstreams_for("science", "raft", 8u64)
+    assert science.len() == 4u64
+    assert science[0u64].engine == "openalex"
+    assert science[1u64].engine == "arxiv"
+    // Crossref stays where its journals are the point: `science`, never the general wave.
+    assert science[2u64].engine == "crossref"
+    assert science[3u64].engine == "europepmc"
+    assert science[2u64].budget_ms == blood_search.fetch.SEARCH_MAX_MS
+    assert blood_search.sources.timeout_s_for("science") == 4u64
+
+    let it = blood_search.sources.upstreams_for("it", "raft", 8u64)
+    assert it.len() == 6u64
+    assert it[0u64].engine == "github-repos"
+    assert it[1u64].engine == "github-issues"
+    assert it[2u64].engine == "stackoverflow"
+    assert it[3u64].engine == "mdn"
+    assert it[4u64].engine == "crates"
+    assert it[5u64].engine == "npm"
+    assert it[0u64].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
+    assert blood_search.sources.timeout_s_for("it") == 3u64
+
+    // Seven fast engines, all in one wave: HN and Lobsters bring external open-web articles,
+    // Crossref is gone (it stalled at its ceiling and doubled the cold latency).
+    let general = blood_search.sources.upstreams_for("", "raft", 8u64)
+    assert general.len() == 7u64
+    assert general[0u64].engine == "hn"
+    assert general[1u64].engine == "lobsters"
+    assert general[2u64].engine == "github-repos"
+    assert general[3u64].engine == "stackoverflow"
+    assert general[4u64].engine == "arxiv"
+    assert general[5u64].engine == "wikipedia"
+    assert general[6u64].engine == "mdn"
+    for i in 0..general.len() {
+        assert general[i].engine != "crossref"
+        assert general[i].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
+    }
+    assert general[1u64].accept == "text/html"
+    assert blood_search.sources.timeout_s_for("general") == 3u64
+
+    let blogs = blood_search.sources.upstreams_for("blogs", "raft", 8u64)
+    assert blogs.len() == 2u64
+    assert blogs[0u64].engine == "hn"
+    assert blogs[1u64].engine == "marginalia"
+    // Marginalia keeps its tighter budget: it rate-limits harder than everyone else.
+    assert blogs[1u64].budget_ms == blood_search.fetch.MARGINALIA_MAX_MS
+}
+
+test "the lobsters source URL is the documented relevance-ordered story search" {
+    assert blood_search.sources.lobsters_url("raft")
+        == "https://lobste.rs/search?q=raft&what=stories&order=relevance"
+}
+
+test "is_http_url keeps only clickable absolute URLs" {
+    assert blood_search.sources.is_http_url("https://developer.mozilla.org/en-US/docs/Web")
+    assert blood_search.sources.is_http_url("http://colin-scott.github.io/blog/post")
+    assert !blood_search.sources.is_http_url("/en-US/docs/Web/API/Window")
+    assert !blood_search.sources.is_http_url("developer.mozilla.org/en-US/docs")
+    assert !blood_search.sources.is_http_url("mailto:someone@example.org")
+    assert !blood_search.sources.is_http_url("https://")
+    assert !blood_search.sources.is_http_url("https://localhost/x")
+    assert !blood_search.sources.is_http_url("https://example.org/a b")
+    assert !blood_search.sources.is_http_url("")
+}
+
+test "merge_hits drops rows whose URL cannot be opened" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("mdn", "Relative", "/en-US/docs/Web/API/Window", ""))
+    hits.push(hit("hn", "Schemeless", "news.ycombinator.com/item?id=1", ""))
+    hits.push(hit("wikipedia", "Raft", "https://en.wikipedia.org/wiki/Raft", "algorithm"))
+    let rows = blood_search.sources.merge_hits(hits, "general")
+    assert rows.len() == 1u64
+    assert rows[0u64].url == "https://en.wikipedia.org/wiki/Raft"
+}
+
+test "wire limits, categories and per-engine counts are clamped" {
+    assert blood_search.sources.clamp_wire_limit(0u64) == 20u64
+    assert blood_search.sources.clamp_wire_limit(7u64) == 7u64
+    assert blood_search.sources.clamp_wire_limit(99u64) == 40u64
+    assert blood_search.sources.normalize_category("SCIENCE") == "science"
+    assert blood_search.sources.normalize_category(" it ") == "it"
+    assert blood_search.sources.normalize_category("blogs") == "blogs"
+    assert blood_search.sources.normalize_category("nonsense") == "general"
+    assert blood_search.sources.per_engine(1u64) == 4u64
+    assert blood_search.sources.per_engine(8u64) == 8u64
+    assert blood_search.sources.per_engine(40u64) == 12u64
+}
+
+test "URLs canonicalize to one shareable form" {
+    assert blood_search.sources.canon_url("http://arxiv.org/abs/2401.12345")
+        == "https://arxiv.org/abs/2401.12345"
+    assert blood_search.sources.canon_url("https://arxiv.org/abs/2401.12345/")
+        == "https://arxiv.org/abs/2401.12345"
+    assert blood_search.sources.canon_url("https://arxiv.org/abs/2401.12345#abstract")
+        == "https://arxiv.org/abs/2401.12345"
+    assert blood_search.sources.canon_url("https://Example.ORG/Path/")
+        == "https://example.org/Path"
+    // Tracking parameters are stripped, real ones survive in order.
+    assert blood_search.sources.canon_url("https://example.org/x?utm_source=hn&utm_medium=social&id=7")
+        == "https://example.org/x?id=7"
+    assert blood_search.sources.canon_url("https://example.org/x?ref=hn") == "https://example.org/x"
+    assert blood_search.sources.canon_url("https://example.org/x?fbclid=abc&gclid=def&q=raft")
+        == "https://example.org/x?q=raft"
+    assert blood_search.sources.canon_url("   ") == ""
+    assert blood_search.sources.keep_query("a=1&utm_x=2&b=3") == "a=1&b=3"
+    assert blood_search.sources.keep_query("") == ""
+}
+
+test "the host of a URL ignores scheme, case and www" {
+    assert blood_search.sources.host_of("https://github.com/x/y") == "github.com"
+    assert blood_search.sources.host_of("http://WWW.GitHub.com") == "github.com"
+    assert blood_search.sources.host_of("https://news.ycombinator.com/item?id=1") == "news.ycombinator.com"
+    assert blood_search.sources.host_of("https://example.org") == "example.org"
+}
+
+test "one canonical URL from two engines merges into one boosted row" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("arxiv", "Raft explained", "http://arxiv.org/abs/2401.1/", "consensus"))
+    hits.push(hit("hackernews", "Raft explained (dup)", "https://arxiv.org/abs/2401.1?utm_source=hn", ""))
+    hits.push(hit("wikipedia", "Raft", "https://en.wikipedia.org/wiki/Raft", "algorithm"))
+    let rows = blood_search.sources.merge_hits(hits, "general")
+    assert rows.len() == 2u64
+    assert rows[0u64].url == "https://arxiv.org/abs/2401.1"
+    assert rows[0u64].engines.len() == 2u64
+    assert rows[0u64].engines.contains("arxiv")
+    assert rows[0u64].engines.contains("hackernews")
+    // Convergence is a ranking signal: two engines beat a single one of equal weight.
+    let same: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    same.push(hit("hackernews", "Only HN", "https://example.org/only", ""))
+    let single = blood_search.sources.merge_hits(same, "general")
+    assert rows[0u64].score > single[0u64].score
+    assert rows[0u64].category == "general"
+    // A hit without a URL cannot be cited and never becomes a row.
+    let bare: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    bare.push(blood_search.fetch.SearchHit {
+        source: "wikipedia".clone(), title: "No URL".clone(), meta: "".clone(), snippet: "".clone(), urls: Vec.new(),
+    })
+    assert blood_search.sources.merge_hits(bare, "general").is_empty()
+}
+
+/// Ten GitHub links and four other sites: the diversity cap must float the other sites up.
+fn crowded() -> Vec<blood_search.fetch.SearchHit> {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    for i in 0..10u64 {
+        hits.push(hit("github", "repo ${i}", "https://github.com/x/repo${i}", "a repo"))
+    }
+    hits.push(hit("wikipedia", "Raft", "https://en.wikipedia.org/wiki/Raft", "algorithm"))
+    hits.push(hit("stackoverflow", "Raft question", "https://stackoverflow.com/q/1", "answer"))
+    hits.push(hit("arxiv", "Raft paper", "https://arxiv.org/abs/2401.2", "paper"))
+    hits.push(hit("mdn", "Cache-Control", "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers", "docs"))
+    hits
+}
+
+test "the host cap demotes overflow hits behind unique domains" {
+    let hits = crowded()
+    let merged = blood_search.sources.merge_hits(hits, "general")
+    assert merged.len() == 14u64
+    let rows = blood_search.sources.diversify(mut merged, 2u64, 8u64)
+    assert rows.len() == 8u64
+    let githubs: u64 = 0u64
+    let first_six_githubs: u64 = 0u64
+    for i in 0..rows.len() {
+        if blood_search.sources.host_of(rows[i].url.clone()) == "github.com" {
+            githubs = githubs + 1u64
+            if i < 6u64 { first_six_githubs = first_six_githubs + 1u64 }
+        }
+    }
+    // Two GitHub links up front, the other four sites next, and only then the overflow.
+    assert first_six_githubs == 2u64
+    assert githubs == 4u64
+    let hosts: Vec<str> = Vec.new()
+    for i in 0..6u64 {
+        let host = blood_search.sources.host_of(rows[i].url.clone())
+        if !hosts.contains(host.clone()) { hosts.push(host) }
+    }
+    // Six rows over five distinct hosts: GitHub twice, then four other sites.
+    assert hosts.len() == 5u64
+    // A zero cap means "no cap", and a cap smaller than the overflow still trims.
+    let hits2 = crowded()
+    let merged2 = blood_search.sources.merge_hits(hits2, "general")
+    assert blood_search.sources.diversify(mut merged2, 2u64, 0u64).len() == 14u64
+    let hits3 = crowded()
+    let merged3 = blood_search.sources.merge_hits(hits3, "general")
+    assert blood_search.sources.diversify(mut merged3, 2u64, 3u64).len() == 3u64
+}
+
+/// Twenty hits on twenty hosts with a realistic 140-char snippet each: the bytes/hit budget.
+fn twenty() -> Vec<blood_search.fetch.SearchHit> {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    let body = "Consensus protocols replicate a log across machines; this page walks through leader election, log replication and the safety argument in enough detail to fill a snippet."
+    for i in 0..20u64 {
+        hits.push(hit("arxiv", "Raft part ${i}", "https://site${i}.example.org/raft-consensus", body.clone()))
+    }
+    hits
+}
+
+test "the wire format is lean, capped and dense" {
+    let json = blood_search.sources.render_wire_json("raft", twenty(), "general", 20u64, false)
+    assert json.starts_with("{\"query\":\"raft\",\"results\":[")
+    assert json.ends_with("],\"unresponsive_engines\":[]}")
+    // Exactly the fields a client uses: nothing else, no SearXNG bloat.
+    assert json.contains("\"title\":")
+    assert json.contains("\"url\":")
+    assert json.contains("\"content\":")
+    assert json.contains("\"engine\":")
+    assert json.contains("\"engines\":[\"arxiv\"]")
+    assert json.contains("\"score\":")
+    assert json.contains("\"category\":\"general\"")
+    assert !json.contains("img_src")
+    assert !json.contains("iframe_src")
+    assert !json.contains("thumbnail")
+    assert !json.contains("parsed_url")
+    assert !json.contains("positions")
+    assert !json.contains("pretty_url")
+    // 20 distinct sites, and no more than 350 bytes each on average.
+    assert count_of(json.clone(), "\"url\":") == 20u64
+    assert json.len() / 20u64 <= 350u64
+}
+
+test "content is capped at 140 chars, or 80 with compact" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    let long = "x".repeat(400u64)
+    hits.push(hit("arxiv", "Long", "https://example.org/long", long.clone()))
+    let wide = blood_search.sources.wire_text(long.clone(), 140u64)
+    assert wide.len() == 140u64
+    let narrow = blood_search.sources.wire_text(long.clone(), 80u64)
+    assert narrow.len() == 80u64
+    let json = blood_search.sources.render_wire_json("q", hits.clone(), "general", 20u64, false)
+    assert json.contains("\"content\":\"${wide}\"")
+    let compact = blood_search.sources.render_wire_json("q", hits, "general", 20u64, true)
+    assert compact.contains("\"content\":\"${narrow}\"")
+    assert compact.len() < 600u64
+    // Markup and newlines never reach the wire.
+    assert blood_search.sources.wire_text("<b>bold</b>\n\n  text", 140u64) == "bold text"
+}
+
+test "the result count and quoting survive the wire format" {
+    let json = blood_search.sources.render_wire_json("raft", twenty(), "general", 3u64, false)
+    assert count_of(json.clone(), "\"url\":") == 3u64
+    let quoted: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    quoted.push(hit("hn", "Why \"Raft\" is hard", "https://example.org/q", ""))
+    let one = blood_search.sources.render_wire_json("raft", quoted, "general", 20u64, false)
+    assert one.contains("Why \\\"Raft\\\" is hard")
+    assert blood_search.sources.render_wire_json("raft", Vec.new(), "general", 20u64, false)
+        .contains("\"results\":[]")
+}
+
+test "merged rows render as two crisp Markdown lines per hit" {
+    let merged = blood_search.sources.merge_hits(crowded(), "general")
+    let rows = blood_search.sources.diversify(mut merged, 2u64, 6u64)
+    let hits = blood_search.sources.to_search_hits(rows)
+    assert hits.len() == 6u64
+    let text = blood_search.fetch.render_hits("search_web", "raft", hits, Vec.new())
+    assert text.starts_with("## search_web: raft")
+    assert text.contains("1. **Raft** (wikipedia)")
+    assert text.lines().len() <= 2u64 * 6u64 + 1u64
+    let numbered = 0u64
+    for line in text.lines() {
+        if line.trim().starts_with("https://") { numbered = numbered + 1u64 }
+    }
+    assert numbered == 6u64
+}
+

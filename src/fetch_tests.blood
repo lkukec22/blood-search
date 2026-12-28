@@ -1,0 +1,525 @@
+namespace blood_search.fetch_tests
+
+// Fixtures are trimmed real API envelopes; parsers and the SSRF guard are pure, so every
+// upstream shape is pinned here without touching the network.
+
+test "ssrf guard refuses loopback, private, link-local, metadata and non-http URLs" {
+    assert blood_search.fetch.url_problem("file:///etc/passwd").is_some()
+    assert blood_search.fetch.url_problem("ftp://example.com/x").is_some()
+    assert blood_search.fetch.url_problem("gopher://example.com/").is_some()
+    assert blood_search.fetch.url_problem("http://localhost:8888/search").is_some()
+    assert blood_search.fetch.url_problem("http://LOCALHOST/").is_some()
+    assert blood_search.fetch.url_problem("http://api.localhost/x").is_some()
+    assert blood_search.fetch.url_problem("http://127.0.0.1:3002/v2/scrape").is_some()
+    assert blood_search.fetch.url_problem("http://10.1.2.3/").is_some()
+    assert blood_search.fetch.url_problem("http://192.168.0.10/").is_some()
+    assert blood_search.fetch.url_problem("http://172.16.4.4/").is_some()
+    assert blood_search.fetch.url_problem("http://172.31.255.1/").is_some()
+    assert blood_search.fetch.url_problem("http://169.254.169.254/latest/meta-data/").is_some()
+    assert blood_search.fetch.url_problem("http://[::1]/").is_some()
+    assert blood_search.fetch.url_problem("http://0.0.0.0/").is_some()
+    assert blood_search.fetch.url_problem("http://100.64.0.1/").is_some()
+    assert blood_search.fetch.url_problem("http://intranet/").is_some()
+    assert blood_search.fetch.url_problem("http://metadata.google.internal/").is_some()
+    assert blood_search.fetch.url_problem("http://user:pass@example.com/").is_some()
+    assert blood_search.fetch.url_problem("http://example.com@127.0.0.1/").is_some()
+    // Userinfo is refused even when the host itself is public: curl would obey the real host only.
+    assert blood_search.fetch.url_problem("http://127.0.0.1@example.com/").is_some()
+}
+
+test "ssrf guard allows ordinary public https and http sources" {
+    assert blood_search.fetch.url_problem("https://arxiv.org/abs/2401.12345").is_none()
+    assert blood_search.fetch.url_problem("https://export.arxiv.org/api/query?search_query=all:kv").is_none()
+    assert blood_search.fetch.url_problem("https://api.openalex.org/works?search=raft&per-page=8").is_none()
+    assert blood_search.fetch.url_problem("https://hn.algolia.com/api/v1/search?query=raft").is_none()
+    assert blood_search.fetch.url_problem("https://api.marginalia.nu/public/search/raft?count=8").is_none()
+    assert blood_search.fetch.url_problem("https://api.github.com/search/issues?q=raft").is_none()
+    assert blood_search.fetch.url_problem("http://news.ycombinator.com/item?id=1").is_none()
+    assert blood_search.fetch.url_problem("https://172.32.0.1/").is_none()
+    // A blocked URL says why, so the model can correct itself instead of retrying blindly.
+    let why = blood_search.fetch.url_problem("http://127.0.0.1:3002/v2/scrape") ?? ""
+    assert why.contains("private IPv4")
+    assert blood_search.fetch.url_problem("https://example.com/doc").is_none()
+}
+
+test "queries are percent-encoded as one safe URL token" {
+    assert blood_search.fetch.url_encode("raft consensus") == "raft%20consensus"
+    assert blood_search.fetch.url_encode("a&b=c?d#e") == "a%26b%3Dc%3Fd%23e"
+    assert blood_search.fetch.url_encode("café") == "caf%C3%A9"
+    assert blood_search.fetch.url_encode("evil\"quote`tick") == "evil%22quote%60tick"
+}
+
+test "limits are clamped to the documented defaults and caps" {
+    assert blood_search.fetch.clamp_limit(0u64) == 8u64
+    assert blood_search.fetch.clamp_limit(5u64) == 5u64
+    assert blood_search.fetch.clamp_limit(99u64) == 15u64
+    assert blood_search.fetch.clamp_max_chars(0u64) == 12000u64
+    assert blood_search.fetch.clamp_max_chars(500u64) == 500u64
+    assert blood_search.fetch.clamp_max_chars(99_999u64) == 24000u64
+}
+
+test "openalex works become title, year, citations, authors and exact URLs" {
+    let json = r#"
+{"meta":{"count":2},"results":[
+ {"id":"https://openalex.org/W1","doi":"https://doi.org/10.1145/abc","display_name":"Raft  Revisited",
+  "publication_year":2019,"cited_by_count":42,"type":"article",
+  "authorships":[{"author":{"display_name":"Ada Lovelace"}},{"author":{"display_name":"Alan Turing"}},{"author":{"display_name":"Grace Hopper"}},{"author":{"display_name":"Fourth Author"}}],
+  "primary_location":{"landing_page_url":"https://dl.acm.org/doi/10.1145/abc","pdf_url":"https://dl.acm.org/doi/pdf/10.1145/abc","source":{"display_name":"SOSP"}}},
+ {"id":"https://openalex.org/W2","display_name":"Uncited Note","publication_year":2001,"cited_by_count":0,
+  "authorships":[],"primary_location":null}
+]}
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_openalex(json, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "openalex"
+    assert hits[0u64].title == "Raft Revisited"
+    assert hits[0u64].meta.contains("2019")
+    assert hits[0u64].meta.contains("42 citations")
+    assert hits[0u64].meta.contains("Ada Lovelace")
+    assert !hits[0u64].meta.contains("Fourth Author")
+    assert hits[0u64].snippet.contains("SOSP")
+    assert hits[0u64].urls.contains("https://doi.org/10.1145/abc")
+    assert hits[0u64].urls.contains("https://dl.acm.org/doi/pdf/10.1145/abc")
+    assert hits[0u64].urls.contains("https://openalex.org/W1")
+    // No citation count is stated when upstream reports zero.
+    assert !hits[1u64].meta.contains("citations")
+    assert hits[1u64].meta.contains("2001")
+    // The limit caps how many works are kept.
+    let few: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_openalex(json, 1u64, mut few)
+    assert few.len() == 1u64
+}
+
+test "garbage upstream bodies never panic and never yield hits" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_openalex("not json at all", 8u64, mut hits)
+    blood_search.fetch.parse_arxiv("<html>502 Bad Gateway</html>", 8u64, mut hits)
+    blood_search.fetch.parse_hn("{\"hits\":\"nope\"}", 8u64, mut hits)
+    blood_search.fetch.parse_marginalia("", 8u64, mut hits)
+    blood_search.fetch.parse_github_issues("{}", 8u64, mut hits)
+    blood_search.fetch.parse_github_repos("[]", 8u64, mut hits)
+    blood_search.fetch.parse_stackoverflow("{\"items\":[]}", 8u64, mut hits)
+    blood_search.fetch.parse_wikipedia("{\"query\":{\"search\":[]}}", 8u64, mut hits)
+    assert hits.is_empty()
+    assert blood_search.fetch.parse_firecrawl("nope", "https://example.com").is_none()
+}
+
+test "arxiv atom entries become abs, html and pdf URLs" {
+    let xml = r#"
+<feed xmlns="http://www.w3.org/2005/Atom">
+ <title type="html">ArXiv Query</title>
+ <entry>
+  <id>http://arxiv.org/abs/2401.12345v2</id>
+  <published>2024-01-22T18:00:00Z</published>
+  <title>Consensus
+   Without Leaders</title>
+  <summary>  We study leader election
+   under partitions.  </summary>
+  <author><name>Ada Lovelace</name></author>
+  <author><name>Alan Turing</name></author>
+ </entry>
+ <entry>
+  <id>http://arxiv.org/abs/cs/0701001v1</id>
+  <published>2007-01-01T00:00:00Z</published>
+  <title>Old Paper</title>
+  <summary>Legacy numbering.</summary>
+  <author><name>Grace Hopper</name></author>
+ </entry>
+</feed>
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_arxiv(xml, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "arxiv"
+    assert hits[0u64].title == "Consensus Without Leaders"
+    assert hits[0u64].meta.contains("2024")
+    assert hits[0u64].meta.contains("Ada Lovelace")
+    assert hits[0u64].snippet == "We study leader election under partitions."
+    assert hits[0u64].urls.contains("https://arxiv.org/abs/2401.12345v2")
+    assert hits[0u64].urls.contains("https://arxiv.org/html/2401.12345v2")
+    assert hits[0u64].urls.contains("https://arxiv.org/pdf/2401.12345v2")
+    assert hits[1u64].meta.contains("2007")
+    assert hits[1u64].urls.contains("https://arxiv.org/abs/cs/0701001v1")
+
+    // An id that is already a plain URL is passed through once.
+    let direct = blood_search.fetch.arxiv_urls("https://example.org/paper")
+    assert direct.len() == 1u64
+    assert blood_search.fetch.arxiv_urls("").is_empty()
+}
+
+test "hacker news hits keep the external story URL and fall back to the discussion" {
+    let json = r#"
+{"hits":[
+ {"objectID":"12345","title":"Why Raft is hard","url":"https://blog.example.com/raft",
+  "points":311,"num_comments":88,"created_at":"2019-03-05T10:00:00Z","story_text":null},
+ {"objectID":"999","title":"Ask HN: consensus?","url":null,"points":3,"num_comments":1,
+  "created_at":"2021-11-02T00:00:00Z","story_text":"What do you use?"}
+]}
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_hn(json, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "hn"
+    assert hits[0u64].meta.contains("2019")
+    assert hits[0u64].meta.contains("311 points")
+    // The external article is the hit, not the discussion page: that is where the open-web
+    // diversity of a fan-out comes from.
+    assert hits[0u64].urls.len() == 1u64
+    assert hits[0u64].urls[0u64] == "https://blog.example.com/raft"
+    assert !hits[0u64].urls.contains("https://news.ycombinator.com/item?id=12345")
+    // A self-post has no story URL, so only the discussion link is offered.
+    assert hits[1u64].urls.len() == 1u64
+    assert hits[1u64].urls[0u64] == "https://news.ycombinator.com/item?id=999"
+    assert hits[1u64].snippet.contains("What do you use?")
+}
+
+test "hacker news falls back to the discussion for empty, relative and schemeless urls" {
+    let json = r#"
+{"hits":[
+ {"objectID":"1","title":"Empty url","url":""},
+ {"objectID":"2","title":"Relative url","url":"/blog/post"},
+ {"objectID":"3","title":"Schemeless url","url":"blog.example.com/post"},
+ {"title":"No id at all","url":""}
+]}
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_hn(json, 8u64, mut hits)
+    // The last story has neither an external URL nor an id, so it cannot be cited.
+    assert hits.len() == 3u64
+    assert hits[0u64].urls[0u64] == "https://news.ycombinator.com/item?id=1"
+    assert hits[1u64].urls[0u64] == "https://news.ycombinator.com/item?id=2"
+    assert hits[2u64].urls[0u64] == "https://news.ycombinator.com/item?id=3"
+}
+
+test "lobsters html stories become external article hits" {
+    let html = r#"
+<ol class="stories">
+ <li><div class="story">
+  <a class="u-url" href="https://notes.eatonphil.com/minimal-key-value-store-with-hashicorp-raft.html" rel="ugc noreferrer">A minimal distributed key-value database with Hashicorp&#39;s Raft library</a>
+ </div></li>
+ <li><div class="story">
+  <a class="u-url" href="http://colin-scott.github.io/blog/2015/10/07/fuzzing-raft-for-fun-and-profit" rel="ugc">Fuzzing Raft for fun &amp; profit</a>
+ </div></li>
+ <li><div class="story">
+  <a class="u-url" href="/s/thk3gt/ask_lobsters_raft" rel="ugc">Ask Lobsters: raft</a>
+ </div></li>
+ <li><div class="story">
+  <a class="u-url" href="javascript:void(0)" rel="ugc">Not a link</a>
+ </div></li>
+</ol>
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_lobsters(html, 8u64, mut hits)
+    // The non-http anchor is skipped rather than emitted as a dead row.
+    assert hits.len() == 3u64
+    assert hits[0u64].source == "lobsters"
+    assert hits[0u64].urls[0u64]
+        == "https://notes.eatonphil.com/minimal-key-value-store-with-hashicorp-raft.html"
+    assert hits[0u64].title == "A minimal distributed key-value database with Hashicorp's Raft library"
+    assert hits[1u64].urls[0u64]
+        == "http://colin-scott.github.io/blog/2015/10/07/fuzzing-raft-for-fun-and-profit"
+    // Entities are decoded once, in the right order.
+    assert hits[1u64].title == "Fuzzing Raft for fun & profit"
+    // A self-post resolves onto lobste.rs instead of dangling as a relative path.
+    assert hits[2u64].urls[0u64] == "https://lobste.rs/s/thk3gt/ask_lobsters_raft"
+    for i in 0..hits.len() {
+        assert blood_search.sources.is_http_url(hits[i].urls[0u64].clone())
+    }
+    // The row cap holds, and junk input is silent.
+    let few: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_lobsters(html, 1u64, mut few)
+    assert few.len() == 1u64
+    let none: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_lobsters("<html><body>no stories</body></html>", 8u64, mut none)
+    blood_search.fetch.parse_lobsters("", 8u64, mut none)
+    assert none.is_empty()
+}
+
+test "search upstreams introduce themselves with a descriptive user agent" {
+    // Wikipedia answers 429 to a generic agent and 200 in ~175 ms to this one.
+    assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.1 (+https://github.com/lkukec22/blood-search)"
+    assert blood_search.fetch.DEFAULT_USER_AGENT.starts_with("blood-search/")
+}
+
+test "fast and scholarly search budgets are pinned" {
+    assert blood_search.fetch.FAST_SEARCH_MAX_MS == 2500u64
+    assert blood_search.fetch.SEARCH_CONNECT_MS == 1500u64
+    assert blood_search.fetch.FAST_SEARCH_TIMEOUT_S == 3u64
+    assert blood_search.fetch.SCIENCE_SEARCH_TIMEOUT_S == 4u64
+    assert blood_search.fetch.SEARCH_MAX_MS == 3500u64
+    assert blood_search.fetch.secs_text(blood_search.fetch.SEARCH_CONNECT_MS) == "1.5"
+    assert blood_search.fetch.secs_text(blood_search.fetch.FAST_SEARCH_MAX_MS) == "2.5"
+}
+
+test "marginalia results become personal blog hits with exact URLs" {
+    let json = r#"
+{"results":[
+ {"url":"https://danluu.com/raft/","title":"Notes on consensus","description":"A devlog about consensus protocols and latency.","index":"blog"},
+ {"url":"https://tiny.example.org/post","title":"","description":"","index":"smallweb"}
+]}
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_marginalia(json, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "marginalia"
+    assert hits[0u64].title == "Notes on consensus"
+    assert hits[0u64].urls.contains("https://danluu.com/raft/")
+    assert hits[0u64].snippet.contains("consensus protocols")
+    // An untitled hit falls back to its URL as the label.
+    assert hits[1u64].title == "https://tiny.example.org/post"
+    let capped: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_marginalia(json, 1u64, mut capped)
+    assert capped.len() == 1u64
+}
+
+test "github issue, pull request and repository hits keep exact html URLs" {
+    let issues = r#"
+{"total_count":2,"items":[
+ {"html_url":"https://github.com/etcd-io/etcd/issues/7","title":"Leader election flapping",
+  "state":"closed","created_at":"2016-05-01T00:00:00Z","body":"Steps to reproduce: ...","number":7},
+ {"html_url":"https://github.com/etcd-io/etcd/pull/8","title":"Fix lease expiry",
+  "state":"open","created_at":"2017-01-01T00:00:00Z","body":null,"number":8,
+  "pull_request":{"url":"https://api.github.com/repos/etcd-io/etcd/pulls/8"}}
+]}
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_github_issues(issues, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].meta.contains("issue")
+    assert hits[0u64].meta.contains("closed")
+    assert hits[0u64].meta.contains("2016")
+    assert hits[0u64].snippet.contains("Steps to reproduce")
+    assert hits[0u64].urls.contains("https://github.com/etcd-io/etcd/issues/7")
+    assert hits[1u64].meta.contains("PR")
+    assert hits[1u64].urls.contains("https://github.com/etcd-io/etcd/pull/8")
+
+    let repos = r#"
+{"items":[{"full_name":"etcd-io/raft","html_url":"https://github.com/etcd-io/raft",
+ "description":"Raft library","stargazers_count":1200,"language":"Go","created_at":"2020-02-02T00:00:00Z"}]}
+"#
+    let rhits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_github_repos(repos, 8u64, mut rhits)
+    assert rhits.len() == 1u64
+    assert rhits[0u64].title == "etcd-io/raft"
+    assert rhits[0u64].meta.contains("1200 stars")
+    assert rhits[0u64].meta.contains("Go")
+    assert rhits[0u64].meta.contains("2020")
+    assert rhits[0u64].urls.contains("https://github.com/etcd-io/raft")
+}
+
+test "firecrawl envelope yields markdown plus the final URL it settled on" {
+    let ok = r#"
+{"success":true,"data":{"markdown":"Title here. Body text.","metadata":{"sourceURL":"https://example.com/final","statusCode":200}}}
+"#
+    let Some(page) = blood_search.fetch.parse_firecrawl(ok, "https://example.com/start") else {
+        assert false
+        return
+    }
+    assert page.text.contains("Title here.")
+    assert page.final_url == "https://example.com/final"
+
+    // Without a sourceURL the requested URL is reported instead.
+    let bare = r#"{"success":true,"data":{"markdown":"plain"}}"#
+    let Some(page2) = blood_search.fetch.parse_firecrawl(bare, "https://example.com/start") else {
+        assert false
+        return
+    }
+    assert page2.final_url == "https://example.com/start"
+
+    // An explicit failure or an empty body is a miss, so the caller falls back to curl.
+    assert blood_search.fetch.parse_firecrawl(
+        r#"{"success":false,"error":"scrape failed"}"#, "https://example.com"
+    ).is_none()
+    assert blood_search.fetch.parse_firecrawl(
+        r#"{"success":true,"data":{"markdown":"   "}}"#, "https://example.com"
+    ).is_none()
+}
+
+test "rendered hits keep every exact URL on its own line" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    let urls: Vec<str> = ["https://arxiv.org/abs/2401.12345", "https://arxiv.org/pdf/2401.12345"]
+    hits.push(blood_search.fetch.SearchHit {
+        source: "arxiv",
+        title: "A Paper",
+        meta: "2024 · Ada Lovelace",
+        snippet: "Short abstract.",
+        urls,
+    })
+    let notes: Vec<str> = ["OpenAlex unavailable"]
+    let text = blood_search.fetch.render_hits("search_papers", "raft", hits, notes)
+    assert text.contains("search_papers")
+    assert text.contains("**A Paper**")
+    assert text.contains("   https://arxiv.org/abs/2401.12345 https://arxiv.org/pdf/2401.12345")
+    // Two lines per hit: the bolded title with its source, then the exact URLs on one line.
+    assert text.contains("1. **A Paper** (arxiv · 2024 · Ada Lovelace) — Short abstract.")
+    assert text.contains("OpenAlex unavailable")
+    assert text.contains("https://arxiv.org/pdf/2401.12345")
+
+    let none = blood_search.fetch.render_hits("search_blogs", "raft", Vec.new(), Vec.new())
+    assert none.contains("No results.")
+}
+
+test "search server answers initialize, tools/list, ping and tool validation" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let init = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#
+        ) ?? ""
+        assert init.contains("\"blood_search\"")
+        assert init.contains("2024-11-05")
+        assert init.contains("\"tools\":{}")
+
+        let list = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+        ) ?? ""
+        assert list.contains("\"search_papers\"")
+        assert list.contains("\"search_blogs\"")
+        assert list.contains("\"search_code\"")
+        // The fifth tool is advertised with its category knob.
+        assert list.contains("\"search_web\"")
+        assert list.contains("\"categories\"")
+        assert list.contains("\"science\"")
+        assert list.contains("\"fetch_smart\"")
+        assert list.contains("\"max_chars\"")
+        assert list.contains("\"maximum\":24000")
+
+        let ping = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#
+        ) ?? ""
+        assert ping.contains("\"result\":{}")
+
+        // Blank and non-JSON lines are ignored rather than answered with garbage.
+        assert blood_search.rpc.handle_rpc_line("   ").is_none()
+        assert blood_search.rpc.handle_rpc_line("not json").is_none()
+        // A notification (no id) needs no reply.
+        assert blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        ).is_none()
+
+        let unknown_method = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#
+        ) ?? ""
+        assert unknown_method.contains("Unknown method: resources/list")
+    }
+}
+
+test "search tool calls validate arguments before any upstream request" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let missing_query = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"search_papers","arguments":{}}}"#
+        ) ?? ""
+        assert missing_query.contains("\"isError\":true")
+        assert missing_query.contains("query is required")
+
+        // search_web validates its query too, before any upstream is asked.
+        let web_missing = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"search_web","arguments":{}}}"#
+        ) ?? ""
+        assert web_missing.contains("\"isError\":true")
+        assert web_missing.contains("query is required")
+
+        let missing_url = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"fetch_smart","arguments":{}}}"#
+        ) ?? ""
+        assert missing_url.contains("\"isError\":true")
+        assert missing_url.contains("url is required")
+
+        // SSRF: a private target is refused inside the tool, before curl ever runs.
+        let private = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"http://169.254.169.254/latest/meta-data/"}}}"#
+        ) ?? ""
+        assert private.contains("\"isError\":true")
+        assert private.contains("link-local address")
+
+        let file_url = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"file:///etc/passwd"}}}"#
+        ) ?? ""
+        assert file_url.contains("\"isError\":true")
+        assert file_url.contains("only public http:// or https:// URLs are allowed")
+
+        let unknown = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"rm_rf","arguments":{}}}"#
+        ) ?? ""
+        assert unknown.contains("Unknown tool: rm_rf")
+        assert unknown.contains("\"error\"")
+    }
+}
+
+test "stackoverflow answers become votes, answer counts, tags and the question URL" {
+    let json = r#"{"items":[
+        {"title":"How to implement   Raft in Rust?","link":"https://stackoverflow.com/questions/1/raft","score":42,"answer_count":3,"is_answered":true,"tags":["rust","raft"]},
+        {"title":"","link":"https://stackoverflow.com/questions/2/empty","score":1,"is_answered":false,"tags":[]},
+        {"title":"Leader election tricks","link":"","score":7,"answer_count":0,"is_answered":false,"tags":["consensus"]}
+    ]}"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_stackoverflow(json, 8u64, mut hits)
+    // A blank title and a blank link are both dropped.
+    assert hits.len() == 1u64
+    assert hits[0u64].source == "stackoverflow"
+    assert hits[0u64].title == "How to implement Raft in Rust?"
+    assert hits[0u64].meta.contains("42 votes")
+    assert hits[0u64].meta.contains("3 answers (accepted)")
+    assert hits[0u64].snippet == "rust, raft"
+    assert hits[0u64].urls[0u64] == "https://stackoverflow.com/questions/1/raft"
+    // A malformed body is a miss, never a failure.
+    let broken: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_stackoverflow("not json", 8u64, mut broken)
+    assert broken.is_empty()
+}
+
+test "wikipedia hits get prose snippets, word counts and article URLs" {
+    let json = r#"{"query":{"search":[
+        {"title":"Raft (algorithm)","snippet":"<span class=\"searchmatch\">Raft</span> is a consensus algorithm","timestamp":"2020-01-02T03:04:05Z","wordcount":1234},
+        {"snippet":"no title at all","timestamp":"2021-05-06T00:00:00Z","wordcount":9}
+    ]}}"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_wikipedia(json, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].source == "wikipedia"
+    assert hits[0u64].title == "Raft (algorithm)"
+    assert hits[0u64].snippet == "Raft is a consensus algorithm"
+    assert hits[0u64].meta.contains("2020")
+    assert hits[0u64].meta.contains("1234 words")
+    assert hits[0u64].urls[0u64] == "https://en.wikipedia.org/wiki/Raft_(algorithm)"
+}
+
+test "strip_tags keeps every non-tag byte" {
+    assert blood_search.fetch.strip_tags("<b>bold</b> plain") == "bold plain"
+    // Everything between `<` and the next `>` is markup, even if it is not a real tag.
+    assert blood_search.fetch.strip_tags("a < b and c > d") == "a  d"
+    assert blood_search.fetch.strip_tags("unclosed <b") == "unclosed "
+    assert blood_search.fetch.strip_tags("") == ""
+    assert blood_search.fetch.strip_tags("no markup") == "no markup"
+}
+
+test "search_papers answers from the disk cache without any upstream call" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-cache")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
+        } {
+            let canned = "## search_papers: raft\n\ncached body\n"
+            blood_search.cache.put("search_papers", "raft", canned.clone())
+            // The cached text comes back verbatim; a live fan-out would take seconds and differ.
+            assert blood_search.rpc.search_papers("raft", 3u64) == canned
+            // The cache key is the trimmed query, so surrounding space is the same query.
+            assert blood_search.rpc.search_papers("  raft  ", 3u64) == canned
+        }
+    }
+}
+
+test "search_wire_json_in serves a cached searxng body without any fan-out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-wire")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        let key = blood_search.cache.variant_key("search_all", "raft", "general", 20u64, false)
+        let body = "{\"query\":\"raft\",\"results\":[],\"unresponsive_engines\":[]}"
+        blood_search.cache.store_in(dir.clone(), key.clone(), body.clone(), blood_search.util.now_epoch_s())
+        // A cache hit costs no network at all and returns the stored envelope unchanged.
+        assert blood_search.rpc.search_wire_json_in("raft", 20u64, "general", false, dir.clone()) == body
+        assert blood_search.cache.lookup_in(dir, key, blood_search.util.now_epoch_s()) == .Some(body)
+    }
+}

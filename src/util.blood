@@ -1,0 +1,101 @@
+namespace blood_search.util
+
+// The small helpers every other module needs and nothing else: lowercase, environment lookup,
+// epoch seconds, random hex, UTF-8-safe truncation, URL normalization and JSON string helpers.
+
+pub fn ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// A `BLOOD_SEARCH_*` setting: the trimmed value, or `fallback` when unset or empty.
+pub fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => {
+            let t = v.trim().clone()
+            if t.is_empty() { fallback.clone() } else { t }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn now_epoch_s() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { return 0u64 }
+    (ns / 1_000_000_000i64).to_u64()
+}
+
+pub fn rand_hex(bytes_len: u64) -> str needs { std.sys.Random } {
+    let hex = "0123456789abcdef"
+    let buf: Vec<u8> = std.sys.Random.bytes(bytes_len) ?? Vec.filled(bytes_len, 0u8)
+    let out = std.bytes.Bytes.with_capacity(bytes_len * 2u64)
+    for i in 0..buf.len() {
+        let b = buf[i].to_u64()
+        out.push_byte(hex.byte((b >> 4u64) & 15u64))
+        out.push_byte(hex.byte(b & 15u64))
+    }
+    out.to_str() ?? "00000000"
+}
+
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
+/// Normalize a URL for deduplication (strip scheme, www., fragment, trailing slash, lowercase).
+pub fn norm_url(raw: str) -> str {
+    let s = raw.trim()
+    let after = if s.starts_with("https://") {
+        s[8u64..].clone()
+    } else if s.starts_with("http://") {
+        s[7u64..].clone()
+    } else {
+        s.clone()
+    }
+    let no_www = if ascii_lower(after).starts_with("www.") {
+        after[4u64..].clone()
+    } else {
+        after
+    }
+    let no_frag = match try no_www.find("#") {
+        .Ok(idx) => no_www[0u64..idx].clone(),
+        .Err(_) => no_www,
+    }
+    let end = no_frag.len()
+    while end > 0u64 && no_frag.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    ascii_lower(no_frag[0u64..end].clone())
+}
+
+pub fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+/// The string at `key`, or "" when the key is missing or is not a JSON string.
+pub fn json_str_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? "",
+        .None => "",
+    }
+}
+
+pub fn json_str(s: str) -> str {
+    std.json.encode<str>(s)
+}

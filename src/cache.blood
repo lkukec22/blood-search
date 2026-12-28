@@ -1,0 +1,240 @@
+namespace blood_search.cache
+
+// Tiny disk-backed TTL cache shared by every search path and by `blood-search serve`.
+// One small file per (tool, query) pair under ~/.cache/blood-search, so concurrent callers asking
+// the same question pay one network round trip and every other call reads a few hundred bytes.
+
+pub const TTL_S: u64 = 600u64
+pub const MAX_FILES: u64 = 256u64
+/// The in-memory tier: 128 pre-serialized responses, ten minutes each, no disk I/O at all.
+pub const MEM_MAX: u64 = 128u64
+const SUFFIX: str = ".cache"
+
+/// One hot response held in RAM: the key, when it was stored, and its ready-to-send body.
+pub struct MemEntry {
+    pub key: str,
+    pub stamp_s: u64,
+    pub body: str,
+}
+
+/// A bounded, insertion-ordered in-memory cache. Cheap to clone, so `serve` keeps one
+/// behind a `std.sync.Mutex` and every worker reads the same hot entries.
+pub struct MemCache {
+    pub entries: Vec<MemEntry>,
+}
+
+/// 64-bit FNV-1a: cheap, dependency-free and stable across runs (a hash, not a security claim).
+pub fn fnv1a64(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let hash: u64 = 0xcbf2_9ce4_8422_2325u64
+    for i in 0..bytes.len() {
+        hash = std.u64.wrapping_mul(hash ^ bytes[i].to_u64(), 0x100_0000_01b3u64)
+    }
+    hash
+}
+
+/// 16 lowercase hex chars, the file-name-safe form of the hash.
+pub fn hex64(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift = 60u64 - i * 4u64
+        out.push_byte(digits.byte((n >> shift) & 15u64))
+        i = i + 1u64
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+/// Cache key for one tool and its query (or URL).
+pub fn key_of(tool: str, target: str) -> str {
+    hex64(fnv1a64("${tool}\n${target}"))
+}
+
+/// Cache key that also covers what changes the answer: category, result count and compactness.
+pub fn variant_key(tool: str, target: str, category: str, limit: u64, compact: bool) -> str {
+    key_of(tool, "${target}\n${category}\n${limit}\n${compact}")
+}
+
+// ---------------------------------------------------------------- in-memory tier
+
+pub fn mem_new() -> MemCache {
+    MemCache { entries: Vec.new() }
+}
+
+/// The stored body for `key`, while it is younger than `ttl_s`; a stale row is dropped on sight.
+pub fn mem_get(mut mem: MemCache, key: str, now_s: u64, ttl_s: u64) -> Option<str> {
+    let i: u64 = 0u64
+    while i < mem.entries.len() {
+        if mem.entries[i].key == key {
+            if !fresh(mem.entries[i].stamp_s, now_s, ttl_s) {
+                let _ = std.Vec.remove(mut mem.entries, i) ?? MemEntry { key: "".clone(), stamp_s: 0u64, body: "".clone() }
+                return .None
+            }
+            return .Some(mem.entries[i].body.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Store one body: an existing key is refreshed in place, a new one replaces the oldest row once
+/// the cache is full, so RAM stays bounded at `MEM_MAX` entries no matter how many queries arrive.
+pub fn mem_put(mut mem: MemCache, key: str, body: str, now_s: u64) {
+    let at = mem_index(mem, key.clone())
+    match at {
+        .Some(i) => {
+            let _ = try { std.Vec.set(mut mem.entries, i, MemEntry { key: key.clone(), stamp_s: now_s, body: body.clone() })? } catch {
+                std.NotFound { .. } => (),
+            }
+        },
+        .None => {
+            if mem.entries.len() >= MEM_MAX {
+                let old = oldest_index(mem)
+                let _ = std.Vec.remove(mut mem.entries, old) ?? MemEntry { key: "".clone(), stamp_s: 0u64, body: "".clone() }
+            }
+            mem.entries.push(MemEntry { key: key.clone(), stamp_s: now_s, body: body.clone() })
+        },
+    }
+}
+
+fn mem_index(mem: view MemCache, key: str) -> Option<u64> {
+    for i in 0..mem.entries.len() {
+        if mem.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+fn oldest_index(mem: view MemCache) -> u64 {
+    let best: u64 = 0u64
+    for i in 0..mem.entries.len() {
+        if mem.entries[i].stamp_s < mem.entries[best].stamp_s { best = i }
+    }
+    best
+}
+
+/// True when `BLOOD_SEARCH_NO_CACHE=1` asks for a cold, network-only run.
+pub fn disabled() -> bool needs { std.sys.Env } {
+    let v = blood_search.util.env_or("BLOOD_SEARCH_NO_CACHE", "0")
+    v == "1" || v == "true"
+}
+
+/// Directory of the disk cache; `None` when caching is disabled or no writable base is known.
+/// `BLOOD_SEARCH_CACHE_DIR` overrides `~/.cache/blood-search`.
+pub fn dir_path() -> Option<str> needs { std.sys.Env } {
+    if disabled() { return .None }
+    let custom = blood_search.util.env_or("BLOOD_SEARCH_CACHE_DIR", "")
+    if !custom.is_empty() {
+        return .Some(custom)
+    }
+    let home = blood_search.util.env_or("HOME", "")
+    if home.is_empty() { return .None }
+    .Some("${home}/.cache/blood-search")
+}
+
+/// Path of one entry; the tests use it to plant corrupt files.
+pub fn entry_path(dir: str, key: str) -> str {
+    "${dir}/${key}${SUFFIX}"
+}
+
+/// `${stored_at_epoch_s}\n${body}`: one header line, then the payload untouched.
+pub fn encode_entry(stored_s: u64, body: str) -> str {
+    "${stored_s}\n${body}"
+}
+
+/// Split a cache file back into `(stored_s, body)`; `None` when the header is not a timestamp.
+pub fn decode_entry(raw: str) -> Option<(u64, str)> {
+    let nl = match try raw.find("\n") {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    let head = raw[0u64..nl].trim().clone()
+    if !blood_search.util.is_digits(head.clone()) { return .None }
+    let stamp = std.num.parse_u64(head) ?? return .None
+    .Some((stamp, raw[(nl + 1u64)..].clone()))
+}
+
+/// A stored entry is fresh while `now_s - stamp_s <= ttl`; a stamp from the future is treated as
+/// fresh for one ttl window (clock moves) and stale beyond that.
+pub fn fresh(stamp_s: u64, now_s: u64, ttl_s: u64) -> bool {
+    if stamp_s <= now_s { return now_s - stamp_s <= ttl_s }
+    stamp_s - now_s <= ttl_s
+}
+
+/// Read one entry; `None` when missing, stale or corrupt (a corrupt file is removed).
+pub fn lookup_in(dir: str, key: str, now_s: u64) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() || key.is_empty() { return .None }
+    let path = entry_path(dir, key)
+    let raw = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let Some((stamp, body)) = decode_entry(raw) else {
+        remove_quiet(path)
+        return .None
+    }
+    if !fresh(stamp, now_s, TTL_S) {
+        remove_quiet(path)
+        return .None
+    }
+    if body.is_empty() { return .None }
+    .Some(body)
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Write one entry atomically (temp file in the same directory, then rename).
+pub fn store_in(dir: str, key: str, body: str, now_s: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if dir.is_empty() || key.is_empty() || body.is_empty() { return }
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => () }
+    let tmp = "${dir}/.${key}.${std.sys.Process.pid()}-${blood_search.util.rand_hex(4u64)}.tmp"
+    let target = entry_path(dir, key)
+    let wrote = try {
+        std.sys.Fs.write(tmp.clone(), std.bytes.of_str(encode_entry(now_s, body)))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if wrote {
+        let moved = try {
+            std.sys.Fs.rename(tmp.clone(), target)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !moved { remove_quiet(tmp) }
+    } else {
+        remove_quiet(tmp)
+    }
+    evict(dir, MAX_FILES)
+}
+
+/// Lazy eviction: keep at most `cap` cache files, dropping the extras the directory lists first,
+/// so a long-lived cache directory stays small (well under 2 MB).
+pub fn evict(dir: str, cap: u64) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = Vec.new()
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if name.ends_with(SUFFIX) { names.push(name) }
+    }
+    if names.len() <= cap { return }
+    let extra = names.len() - cap
+    for i in 0..extra {
+        remove_quiet("${dir}/${names[i]}")
+    }
+}
+
+/// Look a value up through the configured directory; `None` when caching is off or missed.
+pub fn get(tool: str, target: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let Some(dir) = dir_path() else { return .None }
+    lookup_in(dir, key_of(tool, target), blood_search.util.now_epoch_s())
+}
+
+/// Store a value in the configured directory; a no-op when caching is off.
+pub fn put(tool: str, target: str, body: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let Some(dir) = dir_path() else { return }
+    store_in(dir, key_of(tool, target), body, blood_search.util.now_epoch_s())
+}

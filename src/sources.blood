@@ -1,0 +1,800 @@
+namespace blood_search.sources
+
+// The zero-key JSON sources behind `blood-search serve` and the MCP tools, plus the ranking layer that
+// turns many engine answers into a few dozen *distinct sites*: URL canonicalization, cross-engine
+// merging, per-host diversity and a compact SearXNG-compatible wire format.
+//
+// Everything here is free, key-less and fast: one bounded `curl` per source, all in parallel.
+
+pub const WIRE_DEFAULT_LIMIT: u64 = 20u64
+pub const WIRE_MAX_LIMIT: u64 = 40u64
+pub const WIRE_CONTENT_MAX: u64 = 140u64
+pub const WIRE_CONTENT_COMPACT: u64 = 80u64
+/// Default cap on results from one host, so 20 results span many sites, not 15 GitHub links.
+pub const HOST_CAP: u64 = 2u64
+const CONVERGE_BOOST: u64 = 6u64
+const PER_ENGINE_MIN: u64 = 4u64
+const PER_ENGINE_MAX: u64 = 12u64
+const RANK_SPAN: u64 = 8u64
+
+/// One unified result: a canonical URL, every engine that returned it, and its ranking weight.
+pub struct Merged {
+    pub title: str,
+    pub url: str,
+    pub content: str,
+    pub engine: str,
+    pub engines: Vec<str>,
+    pub score: u64,
+    pub category: str,
+    pub order: u64,
+}
+
+// ---------------------------------------------------------------- request shaping
+
+/// `/search?limit=N` accepts 1..40 and defaults to 20.
+pub fn clamp_wire_limit(n: u64) -> u64 {
+    if n == 0u64 { return WIRE_DEFAULT_LIMIT }
+    std.num.min(n, WIRE_MAX_LIMIT)
+}
+
+/// One of `science`, `it`, `blogs` or `general`; anything else is the default fan-out.
+pub fn normalize_category(raw: str) -> str {
+    let c = blood_search.util.ascii_lower(raw.trim().clone())
+    if c == "science" { return "science" }
+    if c == "it" { return "it" }
+    if c == "blogs" { return "blogs" }
+    if c == "facts" { return "facts" }
+    "general"
+}
+
+/// How many rows to ask each engine for: enough breadth to fill a diverse page, never a flood.
+pub fn per_engine(limit: u64) -> u64 {
+    std.num.clamp(limit, PER_ENGINE_MIN, PER_ENGINE_MAX)
+}
+
+// ---------------------------------------------------------------- source URLs
+
+fn github_repos_url(q: str, n: u64) -> str {
+    "https://api.github.com/search/repositories?per_page=${n}&q=${q}"
+}
+
+fn github_issues_url(q: str, n: u64) -> str {
+    "https://api.github.com/search/issues?per_page=${n}&q=${q}"
+}
+
+fn stackoverflow_url(q: str, n: u64) -> str {
+    "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&pagesize=${n}&site=stackoverflow&q=${q}"
+}
+
+fn hackernews_url(q: str, n: u64) -> str {
+    "https://hn.algolia.com/api/v1/search?query=${q}&tags=story&hitsPerPage=${n}"
+}
+
+fn arxiv_url(q: str, n: u64) -> str {
+    "https://export.arxiv.org/api/query?search_query=all:${q}&start=0&max_results=${n}"
+}
+
+fn wikipedia_url(q: str, n: u64) -> str {
+    "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=${n}&srsearch=${q}"
+}
+
+fn openalex_url(q: str, n: u64) -> str {
+    "https://api.openalex.org/works?search=${q}&per-page=${n}"
+}
+
+fn marginalia_url(q: str, n: u64) -> str {
+    "https://api.marginalia.nu/public/search/${q}?count=${n}"
+}
+
+/// Lobsters story search: an HTML page, so it is parsed by anchor instead of by JSON field.
+pub fn lobsters_url(q: str) -> str {
+    "https://lobste.rs/search?q=${q}&what=stories&order=relevance"
+}
+
+/// Peer-reviewed journals (ACM, IEEE, Nature, Springer...) beyond what arXiv carries.
+pub fn crossref_url(q: str, n: u64) -> str {
+    "https://api.crossref.org/works?query=${q}&rows=${n}&select=DOI,title,author,published,URL,is-referenced-by-count"
+}
+
+/// Biomedical and clinical literature as well as physics and preprints.
+pub fn europepmc_url(q: str, n: u64) -> str {
+    "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${q}&format=json&pageSize=${n}&resultType=lite"
+}
+
+/// MDN: web platform, JavaScript, CSS and HTTP reference pages.
+pub fn mdn_url(q: str, n: u64) -> str {
+    "https://developer.mozilla.org/api/v1/search?q=${q}&size=${n}"
+}
+
+/// Rust crates.
+pub fn crates_url(q: str, n: u64) -> str {
+    "https://crates.io/api/v1/crates?q=${q}&per_page=${n}"
+}
+
+/// npm packages.
+pub fn npm_url(q: str, n: u64) -> str {
+    "https://registry.npmjs.org/-/v1/search?text=${q}&size=${n}"
+}
+
+/// Wikidata entities: the cleanest zero-key general-knowledge API of the candidates.
+pub fn wikidata_url(q: str, n: u64) -> str {
+    "https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&language=en&limit=${n}&search=${q}"
+}
+
+fn up(engine: str, url: str, accept: str, budget_ms: u64) -> blood_search.fetch.Upstream {
+    blood_search.fetch.Upstream {
+        engine: engine.clone(),
+        url: url.clone(),
+        accept: accept.clone(),
+        budget_ms,
+    }
+}
+
+fn json_up(engine: str, url: str) -> blood_search.fetch.Upstream {
+    up(engine, url, "application/json", blood_search.fetch.SEARCH_MAX_MS)
+}
+
+fn atom_up(engine: str, url: str) -> blood_search.fetch.Upstream {
+    up(engine, url, "application/atom+xml", blood_search.fetch.SEARCH_MAX_MS)
+}
+
+/// One fast engine: 2.5 s end to end, the budget every `general`/`it` source is held to.
+fn fast_up(engine: str, url: str, accept: str) -> blood_search.fetch.Upstream {
+    up(engine, url, accept.clone(), blood_search.fetch.FAST_SEARCH_MAX_MS)
+}
+
+fn fast_json_up(engine: str, url: str) -> blood_search.fetch.Upstream {
+    fast_up(engine, url, "application/json")
+}
+
+/// arXiv + OpenAlex + Crossref + EuropePMC: papers, preprints, journals and clinical trials.
+pub fn science_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+    [
+        json_up("openalex", openalex_url(q.clone(), n)),
+        atom_up("arxiv", arxiv_url(q.clone(), n)),
+        json_up("crossref", crossref_url(q.clone(), n)),
+        json_up("europepmc", europepmc_url(q, n)),
+    ]
+}
+
+/// GitHub repositories, GitHub issues/PRs, StackOverflow, MDN, crates.io and npm.
+pub fn it_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+    [
+        fast_up("github-repos", github_repos_url(q.clone(), n), "application/vnd.github+json"),
+        fast_up("github-issues", github_issues_url(q.clone(), n), "application/vnd.github+json"),
+        fast_json_up("stackoverflow", stackoverflow_url(q.clone(), n)),
+        fast_json_up("mdn", mdn_url(q.clone(), n)),
+        fast_json_up("crates", crates_url(q.clone(), n)),
+        fast_json_up("npm", npm_url(q, n)),
+    ]
+}
+
+/// Wikipedia + Wikidata: encyclopedic background and entity facts.
+pub fn facts_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+    [
+        fast_json_up("wikipedia", wikipedia_url(q.clone(), n)),
+        fast_json_up("wikidata", wikidata_url(q, n)),
+    ]
+}
+
+/// Hacker News + Marginalia: the blog/discussion fan-out.
+pub fn blog_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+    [
+        fast_json_up("hn", hackernews_url(q.clone(), n)),
+        up("marginalia", marginalia_url(q, n), "application/json", blood_search.fetch.MARGINALIA_MAX_MS),
+    ]
+}
+
+/// Seven fast engines in one parallel wave. Hacker News and Lobsters contribute *external*
+/// open-web articles (blogs, docs, papers, repos), the rest reference pages, repos and Q&A; no
+/// single host can then dominate the page.
+///
+/// Crossref is deliberately absent: it stalls past its budget on this host, and one slow engine
+/// would hold the whole fan-out at the 2.5 s ceiling. It stays in `science`, where its journals
+/// are the point and the 3.5 s ceiling applies.
+pub fn general_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+    [
+        fast_json_up("hn", hackernews_url(q.clone(), n)),
+        fast_up("lobsters", lobsters_url(q.clone()), "text/html"),
+        fast_up("github-repos", github_repos_url(q.clone(), n), "application/vnd.github+json"),
+        fast_json_up("stackoverflow", stackoverflow_url(q.clone(), n)),
+        fast_up("arxiv", arxiv_url(q.clone(), n), "application/atom+xml"),
+        fast_json_up("wikipedia", wikipedia_url(q.clone(), n)),
+        fast_json_up("mdn", mdn_url(q, n)),
+    ]
+}
+
+/// The upstreams of one category; an unknown category gets the diverse general wave.
+pub fn upstreams_for(category: str, q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+    let cat = normalize_category(category)
+    if cat == "science" { return science_upstreams(q, n) }
+    if cat == "it" { return it_upstreams(q, n) }
+    if cat == "blogs" { return blog_upstreams(q, n) }
+    if cat == "facts" { return facts_upstreams(q, n) }
+    general_upstreams(q, n)
+}
+
+/// The end-to-end budget a category is promised, for the `serve` banner: science waits a
+/// second longer for journal APIs, every other category is capped at the fast three seconds.
+pub fn timeout_s_for(category: str) -> u64 {
+    if normalize_category(category) == "science" {
+        return blood_search.fetch.SCIENCE_SEARCH_TIMEOUT_S
+    }
+    blood_search.fetch.FAST_SEARCH_TIMEOUT_S
+}
+
+// ---------------------------------------------------------------- HTML-free text
+
+/// Strip tags, collapse whitespace, then cut to `cap` bytes on a character boundary.
+pub fn wire_text(raw: str, cap: u64) -> str {
+    let flat = blood_search.fetch.collapse_ws(blood_search.fetch.strip_tags(raw))
+    if flat.len() <= cap { return flat }
+    blood_search.util.truncate_utf8(flat, cap)
+}
+
+// ---------------------------------------------------------------- URL canonicalization
+
+fn trim_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Lowercase the authority only: paths and query keys keep their case.
+fn lower_host(s: str) -> str {
+    let cut = match try s.find("/") {
+        .Ok(i) => i,
+        .Err(_) => s.len(),
+    }
+    "${blood_search.util.ascii_lower(s[0u64..cut].clone())}${s[cut..].clone()}"
+}
+
+fn tracking_param(pair: str) -> bool {
+    let name = match try pair.find("=") {
+        .Ok(i) => pair[0u64..i].clone(),
+        .Err(_) => pair.clone(),
+    }
+    let low = blood_search.util.ascii_lower(name)
+    if low == "ref" || low == "fbclid" || low == "gclid" || low == "mc_cid" || low == "mc_eid" {
+        return true
+    }
+    low.starts_with("utm_")
+}
+
+/// Drop `utm_*`, `ref`, `fbclid`, `gclid` and `mc_*` from a query string; keep the rest in order.
+pub fn keep_query(raw: str) -> str {
+    let parts = raw.split("&")
+    let kept: Vec<str> = Vec.new()
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if p.is_empty() || tracking_param(p.clone()) { continue }
+        kept.push(p)
+    }
+    std.text.join(kept, "&")
+}
+
+/// A stable, shareable form of one URL: `https`, no fragment, no tracking parameters and no
+/// trailing slash. Two engines citing the same page converge on one string.
+pub fn canon_url(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.is_empty() { return "".clone() }
+    let Some(rest) = blood_search.fetch.strip_scheme(s.clone()) else { return s }
+    let no_frag = match try rest.find("#") {
+        .Ok(i) => rest[0u64..i].clone(),
+        .Err(_) => rest.clone(),
+    }
+    let q_at: Option<u64> = match try no_frag.find("?") {
+        .Ok(i) => .Some(i),
+        .Err(_) => .None,
+    }
+    let path = match q_at {
+        .Some(i) => no_frag[0u64..i].clone(),
+        .None => no_frag.clone(),
+    }
+    let query = match q_at {
+        .Some(i) => no_frag[(i + 1u64)..].clone(),
+        .None => "".clone(),
+    }
+    let base = "https://${trim_slashes(lower_host(path))}"
+    let kept = keep_query(query)
+    if kept.is_empty() { return base }
+    "${base}?${kept}"
+}
+
+/// Host of a URL, lowercased and without `www.`, for the per-site diversity cap.
+pub fn host_of(raw: str) -> str {
+    let s = raw.trim().clone()
+    let rest = blood_search.fetch.strip_scheme(s.clone()) ?? s
+    let host = blood_search.util.ascii_lower(blood_search.fetch.authority_of(rest))
+    if host.starts_with("www.") { return host[4u64..].clone() }
+    host
+}
+
+/// A URL a client can actually open (see `fetch.is_http_url`). Every result is filtered
+/// through this, so a relative or schemeless upstream value never reaches a page of links.
+pub fn is_http_url(raw: str) -> bool {
+    blood_search.fetch.is_http_url(raw)
+}
+
+// ---------------------------------------------------------------- new parsers
+
+fn crossref_year(item: std.json.Value) -> str {
+    let .Some(pub) = item.get_view("published") else { return "".clone() }
+    let .Some(parts) = pub.get_view("date-parts") else { return "".clone() }
+    let Some(first) = parts.at_view(0u64) else { return "".clone() }
+    let Some(year) = first.at_view(0u64) else { return "".clone() }
+    match year.as_u64() {
+        .Some(y) => "${y}".clone(),
+        .None => "".clone(),
+    }
+}
+
+fn crossref_authors(item: std.json.Value) -> str {
+    let .Some(list) = item.get_view("author") else { return "".clone() }
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < list.len() && names.len() < 3u64 {
+        let Some(a) = list.at_view(i) else { break }
+        i = i + 1u64
+        let family = blood_search.util.json_str_at(a, "family")
+        let given = blood_search.util.json_str_at(a, "given")
+        let line = if family.is_empty() { given } else { "${given} ${family}" }
+        if !line.trim().is_empty() { names.push(line) }
+    }
+    blood_search.fetch.join_authors(names, 3u64)
+}
+
+/// Crossref `message.items`: peer-reviewed journals plus a DOI link and a citation count.
+pub fn parse_crossref(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(msg) = v.get_view("message") else { return }
+    let .Some(items) = msg.get_view("items") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < items.len() && out.len() < stop_at {
+        let Some(item) = items.at_view(i) else { break }
+        i = i + 1u64
+        let title = blood_search.fetch.json_str_list(item, "title")
+        if title.trim().is_empty() { continue }
+        let doi = blood_search.util.json_str_at(item, "DOI")
+        let refs = blood_search.fetch.u64_field(item, "is-referenced-by-count")
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        if !doi.trim().is_empty() {
+            blood_search.fetch.add_url(mut urls, mut seen, "https://doi.org/${doi.trim().clone()}")
+        }
+        blood_search.fetch.add_url(mut urls, mut seen, blood_search.util.json_str_at(item, "URL"))
+        let cited = if refs > 0u64 { "${refs} citations" } else { "".clone() }
+        out.push(blood_search.fetch.SearchHit {
+            source: "crossref",
+            title: blood_search.fetch.collapse_ws(title),
+            meta: blood_search.fetch.meta_line([crossref_year(item), cited, crossref_authors(item)]),
+            snippet: blood_search.fetch.clip(doi, blood_search.fetch.SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+/// EuropePMC `resultList.result`: biomedical/clinical literature, DOI or PubMed landing page.
+pub fn parse_europepmc(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(list) = v.get_view("resultList") else { return }
+    let .Some(items) = list.get_view("result") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < items.len() && out.len() < stop_at {
+        let Some(item) = items.at_view(i) else { break }
+        i = i + 1u64
+        let title = blood_search.fetch.collapse_ws(blood_search.util.json_str_at(item, "title"))
+        if title.is_empty() { continue }
+        let urls = epmc_urls(item)
+        if urls.is_empty() { continue }
+        out.push(blood_search.fetch.SearchHit {
+            source: "europepmc",
+            title,
+            meta: blood_search.fetch.meta_line([
+                blood_search.util.json_str_at(item, "pubYear"),
+                blood_search.util.json_str_at(item, "journalTitle"),
+                blood_search.util.json_str_at(item, "authorString"),
+            ]),
+            snippet: blood_search.fetch.clip(blood_search.util.json_str_at(item, "abstractText"), blood_search.fetch.SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+fn epmc_urls(item: std.json.Value) -> Vec<str> {
+    let urls: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let doi = blood_search.util.json_str_at(item, "doi")
+    if !doi.trim().is_empty() {
+        blood_search.fetch.add_url(mut urls, mut seen, "https://doi.org/${doi.trim().clone()}")
+    }
+    let pmid = blood_search.util.json_str_at(item, "pmid")
+    if !pmid.trim().is_empty() {
+        blood_search.fetch.add_url(mut urls, mut seen, "https://pubmed.ncbi.nlm.nih.gov/${pmid.trim().clone()}/")
+    }
+    let source = blood_search.util.json_str_at(item, "source")
+    let id = blood_search.util.json_str_at(item, "id")
+    if !source.is_empty() && !id.is_empty() {
+        blood_search.fetch.add_url(mut urls, mut seen, "https://europepmc.org/article/${source}/${id}")
+    }
+    urls
+}
+
+/// MDN `/api/v1/search`: web-platform docs with a `mdn_url` (or one built from the slug).
+pub fn parse_mdn(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(docs) = v.get_view("documents") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < docs.len() && out.len() < stop_at {
+        let Some(doc) = docs.at_view(i) else { break }
+        i = i + 1u64
+        let title = blood_search.fetch.collapse_ws(blood_search.util.json_str_at(doc, "title"))
+        if title.is_empty() { continue }
+        let page = mdn_page(doc)
+        if page.is_empty() { continue }
+        let urls: Vec<str> = [page]
+        let up = blood_search.util.json_str_at(doc, "slug")
+        out.push(blood_search.fetch.SearchHit {
+            source: "mdn",
+            title,
+            meta: blood_search.fetch.meta_line([up, "MDN"]),
+            snippet: blood_search.fetch.clip(blood_search.fetch.strip_tags(blood_search.util.json_str_at(doc, "summary")), blood_search.fetch.SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+fn mdn_page(doc: std.json.Value) -> str {
+    let direct = blood_search.util.json_str_at(doc, "mdn_url")
+    if !direct.trim().is_empty() { return mdn_absolute(direct) }
+    let slug = blood_search.util.json_str_at(doc, "slug")
+    if slug.trim().is_empty() { return "".clone() }
+    "https://developer.mozilla.org/en-US/docs/${slug}"
+}
+
+/// `/api/v1/search` answers with a root-relative `mdn_url` (`/en-US/docs/...`); anchored on the
+/// origin it becomes the clickable page, which is what every other engine already returns.
+pub fn mdn_absolute(raw: str) -> str {
+    let p = raw.trim().clone()
+    if p.is_empty() { return "".clone() }
+    if p.starts_with("http://") || p.starts_with("https://") { return p }
+    if p.starts_with("/") { return "https://developer.mozilla.org${p}" }
+    "https://developer.mozilla.org/en-US/docs/${p}"
+}
+
+/// crates.io `crates`: name, version, downloads and the crate page.
+pub fn parse_crates(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(items) = v.get_view("crates") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < items.len() && out.len() < stop_at {
+        let Some(item) = items.at_view(i) else { break }
+        i = i + 1u64
+        let name = blood_search.util.json_str_at(item, "name")
+        if name.trim().is_empty() { continue }
+        let version = blood_search.util.json_str_at(item, "max_version")
+        let downloads = blood_search.fetch.u64_field(item, "downloads")
+        let urls: Vec<str> = ["https://crates.io/crates/${name.trim().clone()}"]
+        out.push(blood_search.fetch.SearchHit {
+            source: "crates",
+            title: "@${name.trim().clone()}",
+            meta: blood_search.fetch.meta_line(["crate".clone(), version, "${downloads} downloads"]),
+            snippet: blood_search.fetch.clip(blood_search.util.json_str_at(item, "description"), blood_search.fetch.SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+/// npm `objects`: package name, version, weekly-ish score and the npmjs.com page.
+pub fn parse_npm(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(items) = v.get_view("objects") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < items.len() && out.len() < stop_at {
+        let Some(row) = items.at_view(i) else { break }
+        i = i + 1u64
+        let .Some(pkg) = row.get_view("package") else { continue }
+        let name = blood_search.util.json_str_at(pkg, "name")
+        if name.trim().is_empty() { continue }
+        let urls: Vec<str> = [npm_page(pkg, name.clone())]
+        out.push(blood_search.fetch.SearchHit {
+            source: "npm",
+            title: "${name.trim().clone()}",
+            meta: blood_search.fetch.meta_line(["npm".clone(), blood_search.util.json_str_at(pkg, "version")]),
+            snippet: blood_search.fetch.clip(blood_search.util.json_str_at(pkg, "description"), blood_search.fetch.SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+fn npm_page(pkg: std.json.Value, name: str) -> str {
+    let .Some(links) = pkg.get_view("links") else { return "https://www.npmjs.com/package/${name}" }
+    let direct = blood_search.util.json_str_at(links, "npm")
+    if direct.trim().is_empty() { return "https://www.npmjs.com/package/${name}" }
+    direct
+}
+
+/// Wikidata `search`: entity label, one-line description and the entity page.
+pub fn parse_wikidata(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(items) = v.get_view("search") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < items.len() && out.len() < stop_at {
+        let Some(item) = items.at_view(i) else { break }
+        i = i + 1u64
+        let id = blood_search.util.json_str_at(item, "id")
+        if id.trim().is_empty() { continue }
+        let label = blood_search.util.json_str_at(item, "label")
+        let title = if label.trim().is_empty() { id.trim().clone() } else { blood_search.fetch.collapse_ws(label) }
+        let urls: Vec<str> = ["https://www.wikidata.org/wiki/${id.trim().clone()}"]
+        out.push(blood_search.fetch.SearchHit {
+            source: "wikidata",
+            title,
+            meta: "wikidata".clone(),
+            snippet: blood_search.fetch.clip(blood_search.util.json_str_at(item, "description"), blood_search.fetch.SNIPPET_MAX),
+            urls,
+        })
+    }
+}
+
+/// One engine name to its parser; an unknown name (a future upstream) is skipped, not a failure.
+fn parse_body(engine: str, body: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    if engine == "openalex" { blood_search.fetch.parse_openalex(body, max, mut out) }
+    else if engine == "arxiv" { blood_search.fetch.parse_arxiv(body, max, mut out) }
+    else if engine == "crossref" { parse_crossref(body, max, mut out) }
+    else if engine == "europepmc" { parse_europepmc(body, max, mut out) }
+    else if engine == "github" { blood_search.fetch.parse_github_repos(body, max, mut out) }
+    else if engine == "github-repos" { blood_search.fetch.parse_github_repos(body, max, mut out) }
+    else if engine == "github-issues" { blood_search.fetch.parse_github_issues(body, max, mut out) }
+    else if engine == "stackoverflow" { blood_search.fetch.parse_stackoverflow(body, max, mut out) }
+    else if engine == "hn" { blood_search.fetch.parse_hn(body, max, mut out) }
+    else if engine == "lobsters" { blood_search.fetch.parse_lobsters(body, max, mut out) }
+    else if engine == "wikipedia" { blood_search.fetch.parse_wikipedia(body, max, mut out) }
+    else if engine == "marginalia" { blood_search.fetch.parse_marginalia(body, max, mut out) }
+    else if engine == "mdn" { parse_mdn(body, max, mut out) }
+    else if engine == "crates" { parse_crates(body, max, mut out) }
+    else if engine == "npm" { parse_npm(body, max, mut out) }
+    else if engine == "wikidata" { parse_wikidata(body, max, mut out) }
+}
+
+/// Every source of one category, asked at once; a dead upstream is simply absent.
+pub fn collect_for(category: str, query: str, limit: u64, ua: str) -> Vec<blood_search.fetch.SearchHit>
+    needs { std.sys.Process, std.tasks.Tasks } {
+    let n = per_engine(limit)
+    let q = blood_search.fetch.url_encode(query.trim().clone())
+    let ups = upstreams_for(category, q, n)
+    let bodies = blood_search.fetch.fan_out(ups.clone(), ua)
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    for i in 0..ups.len() {
+        let engine = ups[i].engine.clone()
+        match bodies.get(i) ?? .None {
+            .Some(body) => parse_body(engine, body, n, mut hits),
+            .None => (),
+        }
+    }
+    hits
+}
+
+// ---------------------------------------------------------------- ranking
+
+/// Static quality of one engine: reference sources outrank chatty aggregators.
+pub fn engine_weight(engine: str) -> u64 {
+    if engine == "wikipedia" { return 30u64 }
+    if engine == "openalex" { return 29u64 }
+    if engine == "arxiv" { return 28u64 }
+    if engine == "crossref" { return 27u64 }
+    if engine == "europepmc" { return 26u64 }
+    if engine == "stackoverflow" { return 25u64 }
+    if engine == "mdn" { return 24u64 }
+    if engine == "crates" { return 23u64 }
+    if engine == "npm" { return 22u64 }
+    if engine == "github" { return 21u64 }
+    if engine == "wikidata" { return 20u64 }
+    if engine == "hn" || engine == "hackernews" { return 19u64 }
+    if engine == "lobsters" { return 18u64 }
+    if engine == "github-issues" { return 17u64 }
+    if engine == "marginalia" { return 15u64 }
+    10u64
+}
+
+/// Earlier answers of one engine rank slightly higher than later ones.
+fn rank_bonus(pos: u64) -> u64 {
+    if pos >= RANK_SPAN { return 0u64 }
+    RANK_SPAN - pos
+}
+
+/// Merge every engine's rows into one row per canonical URL, boosting pages several engines agree
+/// on: convergence is the strongest relevance signal a free multi-engine search has.
+pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, category: str) -> Vec<Merged> {
+    let first_at: std.Map<str, u64> = std.Map.new()
+    let engines_of: std.Map<str, Vec<str>> = std.Map.new()
+    let score_of: std.Map<str, u64> = std.Map.new()
+    let ranks: std.Map<str, u64> = std.Map.new()
+    let order: Vec<str> = Vec.new()
+    for i in 0..hits.len() {
+        let h = hits[i].clone()
+        if h.urls.is_empty() { continue }
+        let canon = canon_url(h.urls[0u64].clone())
+        // The output filter: a relative or schemeless URL is not a citation, so it is dropped here —
+        // the one funnel both the wire format and the Markdown renderer go through.
+        if !is_http_url(canon.clone()) { continue }
+        let key = blood_search.util.norm_url(canon)
+        let engine = h.source.clone()
+        let pos = ranks.lookup(engine.clone()) ?? 0u64
+        ranks.insert(engine.clone(), pos + 1u64)
+        absorb(mut first_at, mut engines_of, mut score_of, mut order, key, i, engine, pos)
+    }
+    materialize(hits, first_at, engines_of, score_of, order, category)
+}
+
+/// Fold one hit into the accumulator maps, merging rows that share a canonical URL.
+fn absorb(
+    mut first_at: std.Map<str, u64>,
+    mut engines_of: std.Map<str, Vec<str>>,
+    mut score_of: std.Map<str, u64>,
+    mut order: Vec<str>,
+    key: str,
+    at: u64,
+    engine: str,
+    pos: u64,
+) {
+    match first_at.lookup(key.clone()) {
+        .Some(_) => {
+            let many: Vec<str> = engines_of.lookup(key.clone()) ?? Vec.new()
+            if many.contains(engine.clone()) { return }
+            let more = many
+            more.push(engine.clone())
+            engines_of.insert(key.clone(), move more)
+            let base = score_of.lookup(key.clone()) ?? 0u64
+            score_of.insert(key.clone(), base + CONVERGE_BOOST)
+        },
+        .None => {
+            first_at.insert(key.clone(), at)
+            let one: Vec<str> = [engine.clone()]
+            engines_of.insert(key.clone(), move one)
+            score_of.insert(key.clone(), engine_weight(engine.clone()) + rank_bonus(pos))
+            order.push(key.clone())
+        },
+    }
+}
+
+fn materialize(
+    hits: Vec<blood_search.fetch.SearchHit>,
+    first_at: std.Map<str, u64>,
+    engines_of: std.Map<str, Vec<str>>,
+    score_of: std.Map<str, u64>,
+    order: Vec<str>,
+    category: str,
+) -> Vec<Merged> {
+    let out: Vec<Merged> = Vec.new()
+    for k in 0..order.len() {
+        let key = order[k].clone()
+        let Some(at) = first_at.lookup(key.clone()) else { continue }
+        let h = hits.get_cloned(at) ?? continue
+        out.push(Merged {
+            title: h.title.clone(),
+            url: canon_url(h.urls[0u64].clone()),
+            content: if h.snippet.is_empty() { h.meta.clone() } else { h.snippet.clone() },
+            engine: h.source.clone(),
+            engines: engines_of.lookup(key.clone()) ?? Vec.new(),
+            score: score_of.lookup(key) ?? 0u64,
+            category: category.clone(),
+            order: k,
+        })
+    }
+    out
+}
+
+/// `sort_by` puts `.Less` first, so the best row (highest score, then earliest) sorts first.
+fn rank_order(a: Merged, b: Merged) -> std.Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.order < b.order { return .Less }
+    if a.order > b.order { return .Greater }
+    .Equal
+}
+
+/// Sort by rank, then walk the list admitting at most `per_host` rows per host; overflow rows are
+/// appended behind the unique-domain ones, so a page of 20 spans 20 different sites where possible.
+pub fn diversify(mut rows: Vec<Merged>, per_host: u64, cap: u64) -> Vec<Merged> {
+    rows.sort_unstable_by(|a: Merged, b: Merged| -> std.Ordering { rank_order(a, b) })
+    let out: Vec<Merged> = Vec.new()
+    let overflow: Vec<Merged> = Vec.new()
+    let hosts: std.Map<str, u64> = std.Map.new()
+    for i in 0..rows.len() {
+        if cap > 0u64 && out.len() >= cap { break }
+        let row = rows[i].clone()
+        let host = host_of(row.url.clone())
+        let seen = hosts.lookup(host.clone()) ?? 0u64
+        if seen >= per_host {
+            overflow.push(move row)
+            continue
+        }
+        hosts.insert(host, seen + 1u64)
+        out.push(move row)
+    }
+    // Overflow spreads evenly: one more row per host per round, so no site hogs the tail either.
+    let claimed: Set<u64> = Set.new()
+    let extra: u64 = 1u64
+    let growing = true
+    while growing && (cap == 0u64 || out.len() < cap) {
+        let before = out.len()
+        for j in 0..overflow.len() {
+            if cap > 0u64 && out.len() >= cap { break }
+            let row = overflow[j].clone()
+            if claimed.contains(row.order) { continue }
+            let host = host_of(row.url.clone())
+            let seen = hosts.lookup(host.clone()) ?? 0u64
+            if seen >= per_host + extra { continue }
+            claimed.insert(row.order)
+            hosts.insert(host, seen + 1u64)
+            out.push(move row)
+        }
+        growing = out.len() > before
+        extra = extra + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------- wire format
+
+fn wire_entry(row: Merged, compact: bool) -> str {
+    let cap = if compact { WIRE_CONTENT_COMPACT } else { WIRE_CONTENT_MAX }
+    let content = wire_text(row.content.clone(), cap)
+    let joined = std.text.join(row.engines.clone(), "\",\"")
+    let list = "[\"${joined}\"]"
+    "{\"title\":${blood_search.util.json_str(row.title)},\"url\":${blood_search.util.json_str(row.url)},\"content\":${blood_search.util.json_str(content)},\"engine\":${blood_search.util.json_str(row.engine)},\"engines\":${list},\"score\":${row.score},\"category\":${blood_search.util.json_str(row.category)}}"
+}
+
+/// Lean SearXNG-compatible JSON: only the seven fields a client uses, no `parsed_url` bloat, no
+/// empty `img_src`/`thumbnail`, content capped and HTML-free. 20 diverse sites in a few KB.
+pub fn render_wire_json(query: str, hits: Vec<blood_search.fetch.SearchHit>, category: str, limit: u64, compact: bool) -> str {
+    let cat = normalize_category(category)
+    let n = clamp_wire_limit(limit)
+    let rows = merge_hits(hits, cat.clone())
+    let picked = diversify(mut rows, HOST_CAP, n)
+    let parts: Vec<str> = Vec.new()
+    for i in 0..picked.len() {
+        parts.push(wire_entry(picked[i].clone(), compact))
+    }
+    "{\"query\":${blood_search.util.json_str(query)},\"results\":[${std.text.join(parts, ",")}],\"unresponsive_engines\":[]}"
+}
+
+/// Render merged rows as the shared two-line Markdown (one numbered block per hit).
+pub fn to_search_hits(rows: Vec<Merged>) -> Vec<blood_search.fetch.SearchHit> {
+    let out: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let meta = if row.engines.len() > 1u64 { std.text.join(row.engines, "+") } else { "".clone() }
+        out.push(blood_search.fetch.SearchHit {
+            source: row.engine.clone(),
+            title: row.title.clone(),
+            meta,
+            snippet: row.content.clone(),
+            urls: [row.url.clone()],
+        })
+    }
+    out
+}
+
+/// One MCP tool: category fan-out, merge, diversify, render, then cache the rendered text.
+pub fn search_tool(name: str, query: str, limit: u64, category: str) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let key = query.trim().clone()
+    if blood_search.cache.get(name, key.clone()) is .Some(hit) { return hit }
+    let n = blood_search.fetch.clamp_limit(limit)
+    let cat = normalize_category(category)
+    let merged = merge_hits(collect_for(cat.clone(), key.clone(), n, blood_search.fetch.user_agent()), cat.clone())
+    let rows = diversify(mut merged, HOST_CAP, n)
+    let out = blood_search.fetch.render_hits(name, query, to_search_hits(rows), Vec.new())
+    blood_search.cache.put(name, key, out.clone())
+    out
+}
