@@ -84,6 +84,7 @@ jobs:
       - name: Generate SHA256SUMS and upload to release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           TAG: ${{ inputs.release_tag || github.ref_name }}
         shell: bash
         run: |
@@ -92,10 +93,11 @@ jobs:
           chmod +x blood-search-*
           sha256sum blood-search-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" blood-search-* SHA256SUMS.txt --clobber
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" blood-search-* SHA256SUMS.txt --repo "$REPO" --clobber
           else
             gh release create "$TAG" blood-search-* SHA256SUMS.txt \
+              --repo "$REPO" \
               --title "$TAG — blood-search" \
               --generate-notes
           fi
