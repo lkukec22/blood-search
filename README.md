@@ -28,21 +28,32 @@ blood-search mcp
 
 ## Quickstart
 
-**Requirements:** [Blood toolchain](https://github.com/anomalyco/blood) (zero package dependencies), `curl`, `getent` (Linux, for `fetch` DNS checks), and optional `pdftotext` (`poppler-utils`) for PDFs.
+**Requirements:** `curl`, `getent` (Linux, for `fetch` DNS checks), and optional `pdftotext` (`poppler-utils`) for PDFs.
+
+**Download prebuilt binary (Linux `x86_64` / `aarch64`):**
+
+```sh
+curl -fsSL "https://github.com/lkukec22/blood-search/releases/latest/download/blood-search-linux-$(uname -m)" -o ~/.local/bin/blood-search
+chmod +x ~/.local/bin/blood-search
+```
+
+Or build from source with the [Blood toolchain](https://github.com/anomalyco/blood) (zero package dependencies):
 
 ```sh
 blood build -o blood-search
+```
 
+```sh
 # Search (Markdown by default, or --json / --compact)
-./blood-search "postgres advisory locks"
-./blood-search --cat=it "rust tokio select"
-./blood-search --cat=science "flashattention"
-./blood-search --cat=blogs "lmax disruptor"
-./blood-search --json --limit=20 "sqlite fts5"
+blood-search "postgres advisory locks"
+blood-search --cat=it "rust tokio select"
+blood-search --cat=science "flashattention"
+blood-search --cat=blogs "lmax disruptor"
+blood-search --json --limit=20 "sqlite fts5"
 
 # Fetch one page as clean Markdown (or jump straight to a term)
-./blood-search fetch https://example.com/docs --max-chars=4000
-./blood-search fetch https://man.archlinux.org/man/core/curl/curl.1.en --find=--proto
+blood-search fetch https://example.com/docs --max-chars=4000
+blood-search fetch https://man.archlinux.org/man/core/curl/curl.1.en --find=--proto
 ```
 
 ### Run as an MCP server
