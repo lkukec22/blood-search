@@ -1,8 +1,8 @@
 namespace blood_search.sources_tests
 
 // Fixtures are trimmed real API envelopes (Crossref, EuropePMC, MDN, crates.io, npm, Wikidata),
-// and every ranking rule — canonicalization, cross-engine merge, host diversity, compact wire
-// format — is pinned here without touching the network.
+// and every ranking rule (canonicalization, cross-engine merge, host diversity, compact wire
+// format) is pinned here without touching the network.
 
 fn hit(engine: str, title: str, url: str, snippet: str) -> blood_search.fetch.SearchHit {
     blood_search.fetch.SearchHit {

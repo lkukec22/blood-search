@@ -25,10 +25,10 @@ pub const MARGINALIA_MAX_MS: u64 = 3500u64
 const FETCH_CONNECT_MS: u64 = 3000u64
 const FETCH_MAX_MS: u64 = 10000u64
 pub const SERVER_NAME: str = "blood_search"
-pub const SERVER_VERSION: str = "0.1.0"
+pub const SERVER_VERSION: str = "0.2.0"
 /// Wikipedia answers `429` to a generic or missing agent and `200` in ~175 ms to a descriptive
 /// one, so every search upstream introduces itself honestly instead of hiding behind a token.
-pub const DEFAULT_USER_AGENT: str = "blood-search/0.1 (+https://github.com/lkukec22/blood-search)"
+pub const DEFAULT_USER_AGENT: str = "blood-search/0.2 (+https://github.com/lkukec22/blood-search)"
 /// Firecrawl is strictly opt-in: empty means skip it and go straight to the direct fetch path.
 const DEFAULT_FIRECRAWL_URL: str = ""
 pub const SNIPPET_MAX: u64 = 240u64
@@ -1376,7 +1376,7 @@ fn wayback_lookup(raw: str) -> str needs { std.sys.Process, std.sys.Env } {
 }
 
 /// Hacker News (Algolia) stories: the external article is the hit, points, year and comments are
-/// the meta. Only a text-only post (Ask HN, a self-post) falls back to its discussion page — so one
+/// the meta. Only a text-only post (Ask HN, a self-post) falls back to its discussion page, so one
 /// `hn` engine yields a dozen distinct open-web sites instead of a single host.
 pub fn parse_hn(json: str, max: u64, mut out: Vec<SearchHit>) {
     let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
@@ -2638,7 +2638,7 @@ fn exa_sse_payloads(body: str, mut payloads: Vec<str>) -> i64 {
 
 /// Parse an Exa MCP `tools/call` reply (SSE `data:` frames or plain JSON). Returns `false` only
 /// for a real JSON-RPC error, `result.isError`, `result._meta["ai.exa/rateLimited"]`, or
-/// rate-limit prose with zero `Title:`/`URL:` blocks — never for a valid hit whose snippet merely
+/// rate-limit prose with zero `Title:`/`URL:` blocks, never for a valid hit whose snippet merely
 /// mentions "rate limit".
 pub fn parse_exa_mcp(body: str, max: u64, mut out: Vec<SearchHit>) -> bool {
     let payloads: Vec<str> = Vec.new()
@@ -2706,7 +2706,7 @@ fn render_query_tokens(query: str) -> Vec<str> {
     out
 }
 
-/// Two crisp lines per hit: `N. **Title** (src · meta) — snippet` then the exact URLs on one
+/// Two crisp lines per hit: `N. **Title** (src · meta) - snippet` then the exact URLs on one
 /// line, so URI grounding can copy them verbatim and an agent sees twice the sites per token.
 pub fn render_hits(tool: str, query: str, hits: Vec<SearchHit>, notes: Vec<str>) -> str {
     let lines: Vec<str> = Vec.new()
@@ -2728,7 +2728,7 @@ pub fn render_hits(tool: str, query: str, hits: Vec<SearchHit>, notes: Vec<str>)
         if snippet.is_empty() {
             lines.push(head)
         } else {
-            lines.push("${head} — ${snippet}")
+            lines.push("${head} - ${snippet}")
         }
         if !h.urls.is_empty() { lines.push("   ${std.text.join(h.urls, " ")}") }
     }

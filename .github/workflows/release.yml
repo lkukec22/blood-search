@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 env:
-  BLOOD_VERSION: "v0.0.25"
+  BLOOD_VERSION: "v0.0.26"
 
 jobs:
   build:
@@ -27,13 +27,13 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux-x86_64
-            blood_archive: blood-0.0.25-linux-x86_64.tar.gz
+            blood_archive: blood-0.0.26-linux-x86_64.tar.gz
           - os: ubuntu-24.04-arm
             target: linux-aarch64
-            blood_archive: blood-0.0.25-linux-arm64.tar.gz
+            blood_archive: blood-0.0.26-linux-arm64.tar.gz
           - os: macos-15
             target: macos-arm64
-            blood_archive: blood-0.0.25-macos-arm64.tar.gz
+            blood_archive: blood-0.0.26-macos-arm64.tar.gz
 
     steps:
       - uses: actions/checkout@v4

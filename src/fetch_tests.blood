@@ -240,9 +240,9 @@ test "lobsters html stories become external article hits" {
 
 test "search upstreams introduce themselves with a descriptive user agent" {
     // Wikipedia answers 429 to a generic agent and 200 in ~175 ms to this one.
-    assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.1 (+https://github.com/lkukec22/blood-search)"
+    assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.2 (+https://github.com/lkukec22/blood-search)"
     assert blood_search.fetch.DEFAULT_USER_AGENT.starts_with("blood-search/")
-    assert blood_search.fetch.SERVER_VERSION == "0.1.0"
+    assert blood_search.fetch.SERVER_VERSION == "0.2.0"
 }
 
 test "fast and scholarly search budgets are pinned" {
@@ -357,7 +357,7 @@ test "rendered hits keep every exact URL on its own line" {
     assert text.contains("**A Paper**")
     assert text.contains("   https://arxiv.org/abs/2401.12345 https://arxiv.org/pdf/2401.12345")
     // Two lines per hit: the bolded title with its source, then the exact URLs on one line.
-    assert text.contains("1. **A Paper** (arxiv · 2024 · Ada Lovelace) — Short abstract.")
+    assert text.contains("1. **A Paper** (arxiv · 2024 · Ada Lovelace) - Short abstract.")
     assert text.contains("OpenAlex unavailable")
     assert text.contains("https://arxiv.org/pdf/2401.12345")
 
