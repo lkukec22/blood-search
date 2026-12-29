@@ -221,22 +221,22 @@ fn strip_known_prefix(raw: str, low: str, prefix: str) -> Option<str> {
 
 fn boilerplate_line(raw: str) -> Option<str> {
     let low = blood_search.util.ascii_lower(raw.clone())
-    if snippet_is_checkbox(low.clone()) { return .Some("".clone()) }
+    if snippet_is_checkbox(low.clone()) { return .Some("") }
     if low.starts_with("### pre-submission checklist") {
-        return .Some("".clone())
+        return .Some("")
     }
     if low.starts_with("## summary") {
-        return .Some(strip_known_prefix(raw, low, "## summary".clone()) ?? "".clone())
+        return .Some(strip_known_prefix(raw, low, "## summary") ?? "")
     }
     if low.starts_with("[!note]") {
-        return .Some(strip_known_prefix(raw, low, "[!note]".clone()) ?? "".clone())
+        return .Some(strip_known_prefix(raw, low, "[!note]") ?? "")
     }
     if low.starts_with("[!important]") {
-        return .Some(strip_known_prefix(raw, low, "[!important]".clone()) ?? "".clone())
+        return .Some(strip_known_prefix(raw, low, "[!important]") ?? "")
     }
     if low.starts_with("[!warning]") || low.starts_with("[!tip]") {
         let prefix = if low.starts_with("[!warning]") { "[!warning]" } else { "[!tip]" }
-        return .Some(strip_known_prefix(raw, low, prefix.clone()) ?? "".clone())
+        return .Some(strip_known_prefix(raw, low, prefix.clone()) ?? "")
     }
     .None
 }
@@ -297,7 +297,7 @@ fn snippet_token_hit(low: str, tok: str) -> bool {
     let last = hay_len - tok_len
     let at: u64 = 0u64
     while at <= last {
-        let found = match try low[at..].find(tok.clone()) {
+        let found = match try low[at..].find(tok) {
             .Ok(off) => at + off,
             .Err(_) => break,
         }
@@ -339,7 +339,7 @@ fn snippet_score(sentence: str, tokens: Vec<str>, idx: u64) -> (u64, bool) {
     let matched = false
     for i in 0..tokens.len() {
         let tok = tokens[i].clone()
-        if snippet_token_hit(low.clone(), tok.clone()) {
+        if snippet_token_hit(low, tok.clone()) {
             matched = true
             let w = if tok.len() < 2u64 { 2u64 } else { tok.len() }
             score = score + w
@@ -374,7 +374,7 @@ fn pick_top_sentences(scores: Vec<u64>, hits: Vec<bool>) -> Vec<u64> {
             first = .Some(i)
             continue
         }
-        if better_sentence(i, fi, scores.clone()) {
+        if better_sentence(i, fi, scores) {
             second = first
             first = .Some(i)
             continue
@@ -382,7 +382,7 @@ fn pick_top_sentences(scores: Vec<u64>, hits: Vec<bool>) -> Vec<u64> {
         match second {
             .None => { second = .Some(i) },
             .Some(si) => {
-                if better_sentence(i, si, scores.clone()) { second = .Some(i) }
+                if better_sentence(i, si, scores) { second = .Some(i) }
             },
         }
     }
@@ -391,8 +391,8 @@ fn pick_top_sentences(scores: Vec<u64>, hits: Vec<bool>) -> Vec<u64> {
     out.push(fi)
     if second is .Some(si) { out.push(si) }
     if out.len() == 2u64 && out[0u64] > out[1u64] {
-        let tmp = out[0u64].clone()
-        out[0u64] = out[1u64].clone()
+        let tmp = out[0u64]
+        out[0u64] = out[1u64]
         out[1u64] = tmp
     }
     out
@@ -403,13 +403,13 @@ fn pick_top_sentences(scores: Vec<u64>, hits: Vec<bool>) -> Vec<u64> {
 /// bonuses, penalize URL/table/checkbox noise, then join the top 1-2 sentences with ` // ` and
 /// clip safely to `max_bytes`. Falls back to the clean text start when nothing matches.
 pub fn best_snippet(text: str, query_tokens: Vec<str>, max_bytes: u64) -> str {
-    if max_bytes == 0u64 { return "".clone() }
+    if max_bytes == 0u64 { return "" }
     let cleaned = strip_issue_boilerplate(sanitize_multiline(text))
     let sentences = snippet_sentences(cleaned.clone())
     let scores: Vec<u64> = Vec.new()
     let hits: Vec<bool> = Vec.new()
     for i in 0..sentences.len() {
-        let (s, m) = snippet_score(sentences[i].clone(), query_tokens.clone(), i)
+        let (s, m) = snippet_score(sentences[i].clone(), query_tokens, i)
         scores.push(s)
         hits.push(m)
     }
@@ -423,7 +423,7 @@ pub fn best_snippet(text: str, query_tokens: Vec<str>, max_bytes: u64) -> str {
         let s = sentences[top[i]].clone()
         let dup = false
         for j in 0..chosen.len() {
-            if same_snippet_sentence(chosen[j].clone(), s.clone()) { dup = true }
+            if same_snippet_sentence(chosen[j].clone(), s) { dup = true }
         }
         if !dup { chosen.push(s) }
     }
@@ -436,7 +436,7 @@ pub fn year_of(s: str) -> str {
     if t.len() < 4u64 { return "" }
     let head = blood_search.util.truncate_utf8(t, 4u64)
     if head.len() == 4u64 && blood_search.util.is_digits(head.clone()) { return head }
-    "".clone()
+    ""
 }
 
 /// Raw text between the first `open` and the next `close`.
@@ -457,14 +457,14 @@ pub fn texts_between(hay: str, open: str, close: str, max: u64) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     let rest = hay.clone()
     while out.len() < max {
-        let Some(chunk) = text_between(rest.clone(), open.clone(), close.clone()) else { return out }
+        let Some(chunk) = text_between(rest.clone(), open, close) else { return out }
         out.push(chunk)
-        let open_at = match try rest.find(open.clone()) {
+        let open_at = match try rest.find(open) {
             .Ok(i) => i,
             .Err(_) => return out,
         }
         let after = rest[(open_at + open.len())..].clone()
-        let close_at = match try after.find(close.clone()) {
+        let close_at = match try after.find(close) {
             .Ok(j) => j,
             .Err(_) => return out,
         }
@@ -873,7 +873,7 @@ pub fn curl_post_json_budget_args(
 }
 
 fn remove_file_quiet(path: str) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.remove(path.clone())? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Fs.remove(path.clone())?; true } catch { std.sys.IoError { .. } => false }
 }
 
 fn cleanup_curl_config(path: str) needs { std.sys.Fs } {
@@ -885,7 +885,7 @@ fn cleanup_curl_config(path: str) needs { std.sys.Fs } {
 /// by the entry point); the caller removes it via `defer`.
 fn curl_key_config_write(key: str, tmp_dir: str) -> Option<str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
-    let base = if tmp_dir.is_empty() { "/tmp".clone() } else { tmp_dir }
+    let base = if tmp_dir.is_empty() { "/tmp" } else { tmp_dir }
     let path = "${base}/blood-search-curl-${std.sys.Process.pid()}-${blood_search.util.rand_hex(8u64)}"
     let fd = match try std.sys.Fs.open_mode_os(
         std.path.OsPath.from_str(path.clone()),
@@ -910,7 +910,7 @@ pub fn curl_post_json_budget(
     tmp_dir: str
 ) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
     let config_path = if api_key.trim().is_empty() {
-        "".clone()
+        ""
     } else {
         match curl_key_config_write(api_key.clone(), tmp_dir) {
             .Some(p) => p,
@@ -964,7 +964,7 @@ pub fn parse_dscacheutil_ips(stdout: str) -> Vec<str> {
         } else if line.starts_with("ipv6_address:") {
             line[13u64..].trim().clone()
         } else {
-            "".clone()
+            ""
         }
         if val.is_empty() || seen.contains(val.clone()) { continue }
         seen.insert(val.clone())
@@ -1007,8 +1007,8 @@ fn resolve_host_ips(host: str) -> Result<Vec<str>, str> needs { std.sys.Process 
 fn resolve_public_ip(host: str) -> Result<str, str> needs { std.sys.Process } {
     let ips = resolve_host_ips(host.clone())?
     if ips.is_empty() { return .Err("could not resolve ${host}") }
-    let chosen_v4 = "".clone()
-    let chosen_any = "".clone()
+    let chosen_v4 = ""
+    let chosen_any = ""
     for i in 0..ips.len() {
         let ip = ips[i].clone()
         if ip_problem(ip.clone()) is .Some(why) {
@@ -1065,16 +1065,16 @@ fn host_port_of(url: str) -> Option<(str, u64)> {
 
 fn scheme_of(url: str) -> str {
     let low = blood_search.util.ascii_lower(url.trim().clone())
-    if low.starts_with("https://") { return "https".clone() }
-    if low.starts_with("http://") { return "http".clone() }
-    "".clone()
+    if low.starts_with("https://") { return "https" }
+    if low.starts_with("http://") { return "http" }
+    ""
 }
 
 fn origin_of(base: str) -> str {
-    let Some(rest) = strip_scheme(base.clone()) else { return "".clone() }
+    let Some(rest) = strip_scheme(base.clone()) else { return "" }
     let authority = authority_of(rest)
     let scheme = scheme_of(base)
-    if scheme.is_empty() || authority.is_empty() { return "".clone() }
+    if scheme.is_empty() || authority.is_empty() { return "" }
     "${scheme}://${authority}"
 }
 
@@ -1101,7 +1101,7 @@ fn split_path_suffix(s: str) -> (str, str) {
             return (s[0u64..i].clone(), s[i..].clone())
         }
     }
-    (s.clone(), "".clone())
+    (s.clone(), "")
 }
 
 fn last_slash(s: str) -> Option<u64> {
@@ -1128,7 +1128,7 @@ fn normalize_url_path(path: str) -> str {
             out.push(seg)
         }
     }
-    if out.is_empty() { return "/".clone() }
+    if out.is_empty() { return "/" }
     "/${std.text.join(out, "/")}"
 }
 
@@ -1154,7 +1154,7 @@ pub fn resolve_url(base: str, location: str) -> str {
     let path_part = rest[(authority.len())..].clone()
     let dir = match last_slash(path_part) {
         .Some(i) => path_part[0u64..(i + 1u64)].clone(),
-        .None => "/".clone(),
+        .None => "/",
     }
     let (loc_path, suffix) = split_path_suffix(loc)
     "${origin}${normalize_url_path("${dir}${loc_path}")}${suffix}"
@@ -1364,7 +1364,7 @@ fn hn_primary_url(h: std.json.Value) -> str {
     let external = blood_search.util.json_str_at(h, "url")
     if is_http_url(external.clone()) { return external.trim().clone() }
     let object_id = blood_search.util.json_str_at(h, "objectID")
-    if object_id.trim().is_empty() { return "".clone() }
+    if object_id.trim().is_empty() { return "" }
     "https://news.ycombinator.com/item?id=${object_id.trim().clone()}"
 }
 
@@ -1376,7 +1376,7 @@ fn last_index_of(s: str, needle: str) -> Option<u64> {
     let found: Option<u64> = .None
     let at: u64 = 0u64
     while at < s.len() {
-        match try s.find_from(needle.clone(), at) {
+        match try s.find_from(needle, at) {
             .Ok(i) => {
                 found = .Some(i)
                 at = i + needle.len()
@@ -1398,26 +1398,26 @@ fn last_upvoter_score(head: str) -> u64 {
 }
 
 fn text_after_anchor_marker(seg: str, marker: str) -> str {
-    let at = match try seg.find(marker.clone()) { .Ok(i) => i, .Err(_) => return "".clone() }
+    let at = match try seg.find(marker.clone()) { .Ok(i) => i, .Err(_) => return "" }
     let rest = seg[(at + marker.len())..].clone()
-    let gt = match try rest.find(">") { .Ok(i) => i, .Err(_) => return "".clone() }
+    let gt = match try rest.find(">") { .Ok(i) => i, .Err(_) => return "" }
     let body = rest[(gt + 1u64)..].clone()
-    let end = match try body.find("</a>") { .Ok(i) => i, .Err(_) => return "".clone() }
+    let end = match try body.find("</a>") { .Ok(i) => i, .Err(_) => return "" }
     clean_html_snippet(body[0u64..end].clone())
 }
 
 fn lobsters_tags(seg: str) -> str {
-    let ul_at = match try seg.find("<ul class=\"tags\"") { .Ok(i) => i, .Err(_) => return "".clone() }
+    let ul_at = match try seg.find("<ul class=\"tags\"") { .Ok(i) => i, .Err(_) => return "" }
     let ul = seg[ul_at..].clone()
-    let ul_end = match try ul.find("</ul>") { .Ok(i) => i, .Err(_) => return "".clone() }
-    let ul_open = match try ul.find(">") { .Ok(i) => i + 1u64, .Err(_) => return "".clone() }
-    if ul_open >= ul_end { return "".clone() }
+    let ul_end = match try ul.find("</ul>") { .Ok(i) => i, .Err(_) => return "" }
+    let ul_open = match try ul.find(">") { .Ok(i) => i + 1u64, .Err(_) => return "" }
+    if ul_open >= ul_end { return "" }
     let block = ul[ul_open..ul_end].clone()
     let tags: Vec<str> = Vec.new()
-    let rest = block.clone()
+    let rest = block
     let marker = "class=\"tag"
     while true {
-        let at = match try rest.find(marker.clone()) {
+        let at = match try rest.find(marker) {
             .Ok(i) => i,
             .Err(_) => break,
         }
@@ -1455,7 +1455,7 @@ pub fn parse_lobsters(html: str, max: u64, mut out: Vec<SearchHit>) {
             .Err(_) => break,
         }
         let before = rest[0u64..at].clone()
-        let head_start = last_index_of(before.clone(), "<li".clone()) ?? 0u64
+        let head_start = last_index_of(before.clone(), "<li") ?? 0u64
         let head = before[head_start..].clone()
         let body = rest[(at + LOBSTERS_ANCHOR.len())..].clone()
         let href_end = match try body.find("\"") {
@@ -1491,9 +1491,9 @@ pub fn parse_lobsters(html: str, max: u64, mut out: Vec<SearchHit>) {
         } else {
             author.clone()
         }
-        let score_meta = if score > 0u64 { "${score} points" } else { "".clone() }
+        let score_meta = if score > 0u64 { "${score} points" } else { "" }
         let meta = meta_line([score_meta, domain, author])
-        let final_meta = if meta.is_empty() { "lobsters".clone() } else { meta }
+        let final_meta = if meta.is_empty() { "lobsters" } else { meta }
         out.push(SearchHit {
             source: "lobsters",
             title,
@@ -1511,7 +1511,7 @@ fn lobsters_link(href: str) -> str {
     let h = href.trim().clone()
     if h.starts_with("https://") || h.starts_with("http://") { return h }
     if h.starts_with("/") { return "https://lobste.rs${h}" }
-    "".clone()
+    ""
 }
 
 fn push_codepoint(mut out: std.bytes.Bytes, cp: u64) {
@@ -1828,7 +1828,7 @@ fn skip_html_element(low: str, name: str, from: u64) -> u64 {
     let pos = from
     let len = low.len()
     while pos < len {
-        let at = match try low.find_from(needle.clone(), pos) {
+        let at = match try low.find_from(needle, pos) {
             .Ok(i) => i,
             .Err(_) => return len,
         }
@@ -1855,7 +1855,7 @@ fn normalize_html_lines(raw: str) -> str {
         let line = collapse_ws(lines[i].clone())
         if line.is_empty() {
             if !kept.is_empty() && !blank {
-                kept.push("".clone())
+                kept.push("")
                 blank = true
             }
         } else {
@@ -1934,7 +1934,7 @@ pub fn html_to_text(html: str) -> str {
         let name = tag_name_of(name_part)
         if name.is_empty() { continue }
         if !closing && is_skipped_html_tag(name.clone()) {
-            i = skip_html_element(low.clone(), name.clone(), i)
+            i = skip_html_element(low, name.clone(), i)
             out.push_byte(10u8)
             continue
         }
@@ -1978,7 +1978,7 @@ fn parse_se_excerpt(it: std.json.Value, site: str) -> Option<SearchHit> {
     let qid = u64_field(it, "question_id")
     let aid = u64_field(it, "answer_id")
     let link = blood_search.util.json_str_at(it, "link")
-    let url = if !link.trim().is_empty() { link } else if qid > 0u64 { se_question_url(site, qid, aid) } else { "".clone() }
+    let url = if !link.trim().is_empty() { link } else if qid > 0u64 { se_question_url(site, qid, aid) } else { "" }
     if url.trim().is_empty() { return .None }
     let raw_title = clean_html_snippet(blood_search.util.json_str_at(it, "title"))
     let title = if raw_title.is_empty() { clip(rich.clone(), 80u64) } else { raw_title }
@@ -1990,7 +1990,7 @@ fn parse_se_excerpt(it: std.json.Value, site: str) -> Option<SearchHit> {
     let votes = if score > 0u64 { score } else { qscore }
     let accepted = bool_field(it, "is_accepted") || bool_field(it, "has_accepted_answer")
     let meta = if accepted {
-        meta_line(["accepted".clone(), "${votes} votes"])
+        meta_line(["accepted", "${votes} votes"])
     } else {
         "${votes} votes"
     };
@@ -2039,7 +2039,7 @@ pub fn parse_stackexchange(json: str, max: u64, site: str, mut out: Vec<SearchHi
     while i < items.len() && out.len() < stop_at {
         let Some(it) = items.at_view(i) else { break }
         i = i + 1u64
-        let hit = if se_is_excerpt(it) { parse_se_excerpt(it, site.clone()) } else { parse_se_legacy(it) }
+        let hit = if se_is_excerpt(it) { parse_se_excerpt(it, site) } else { parse_se_legacy(it) }
         if hit is .Some(h) { out.push(h) }
     }
 }
@@ -2053,7 +2053,7 @@ fn man_arch_url_of(href: str) -> str {
     let h = href.trim().clone()
     if h.starts_with("http://") || h.starts_with("https://") { return h }
     if h.starts_with("/") { return "https://man.archlinux.org${h}" }
-    "".clone()
+    ""
 }
 
 fn out_has_url(out: Vec<SearchHit>, url: str) -> bool {
@@ -2092,7 +2092,7 @@ fn man_arch_next(rest: str) -> Option<ManEntry> {
     let url = man_arch_url_of(href)
     let desc = match text_between(seg, "<dd>", "</dd>") {
         .Some(d) => clean_html_snippet(d),
-        .None => "".clone(),
+        .None => "",
     }
     .Some(ManEntry { url, title, desc, next })
 }
@@ -2128,7 +2128,7 @@ pub fn man_arch_english(url: str) -> bool {
     let file = path[(slash + 1u64)..].clone()
     if file.is_empty() { return false }
     if blood_search.util.ascii_lower(file.clone()).ends_with(".en") { return true }
-    let Some(dot) = last_index_of(file.clone(), ".".clone()) else { return true }
+    let Some(dot) = last_index_of(file.clone(), ".") else { return true }
     let ext = file[(dot + 1u64)..].clone()
     if blood_search.util.ascii_lower(ext.clone()) == "en" { return true }
     !man_arch_lang_suffix(ext)
@@ -2150,12 +2150,12 @@ pub fn parse_man_archlinux(html: str, max: u64, mut out: Vec<SearchHit>) {
         if out_has_url(out.clone(), e.url.clone()) { continue }
         let desc = match descs.lookup(e.url.clone()) {
             .Some(d) => d,
-            .None => "Arch Linux manual page".clone(),
+            .None => "Arch Linux manual page",
         }
         out.push(SearchHit {
             source: "man-arch",
             title: e.title,
-            meta: "man page".clone(),
+            meta: "man page",
             snippet: clip(desc, SNIPPET_MAX),
             urls: [e.url],
             popularity: 0u64,
@@ -2178,7 +2178,7 @@ fn docsrs_until_div(content: str, from: u64) -> str {
     let rest = content[from..].clone()
     match try rest.find("</div>") {
         .Ok(e) => rest[0u64..e].trim().clone(),
-        .Err(_) => "".clone(),
+        .Err(_) => "",
     }
 }
 
@@ -2191,22 +2191,22 @@ fn docsrs_name_text(content: str) -> str {
     let m2 = "class=\"name\">"
     match try content.find(m2.clone()) {
         .Ok(at) => return docsrs_until_div(content, at + m2.len()),
-        .Err(_) => return "".clone(),
+        .Err(_) => return "",
     }
 }
 
 fn docsrs_version(name_text: str, crate_name: str) -> str {
     let prefix = "${crate_name}-"
-    if !name_text.starts_with(prefix.clone()) { return "".clone() }
+    if !name_text.starts_with(prefix.clone()) { return "" }
     let v = name_text[prefix.len()..].clone()
-    if v.is_empty() { "".clone() } else { v }
+    if v.is_empty() { "" } else { v }
 }
 
 fn docsrs_description_at(content: str, from: u64) -> str {
     let rest = content[from..].clone()
-    let gt = match try rest.find(">") { .Ok(i) => i, .Err(_) => return "".clone() }
+    let gt = match try rest.find(">") { .Ok(i) => i, .Err(_) => return "" }
     let body = rest[(gt + 1u64)..].clone()
-    let end = match try body.find("</div>") { .Ok(i) => i, .Err(_) => return "".clone() }
+    let end = match try body.find("</div>") { .Ok(i) => i, .Err(_) => return "" }
     clean_html_snippet(body[0u64..end].clone())
 }
 
@@ -2219,7 +2219,7 @@ fn docsrs_description(content: str) -> str {
     let m2 = "class=\"description\""
     match try content.find(m2.clone()) {
         .Ok(at) => return docsrs_description_at(content, at + m2.len()),
-        .Err(_) => return "".clone(),
+        .Err(_) => return "",
     }
 }
 
@@ -2252,7 +2252,7 @@ pub fn parse_docsrs(html: str, max: u64, mut out: Vec<SearchHit>) {
         out.push(SearchHit {
             source: "docs-rs",
             title: crate_name,
-            meta: meta_line(["docs.rs".clone(), "v${version}"]),
+            meta: meta_line(["docs.rs", "v${version}"]),
             snippet: clip(desc, SNIPPET_MAX),
             urls: [url],
             popularity: 0u64,
@@ -2276,7 +2276,7 @@ pub fn parse_hf_papers(json: str, max: u64, mut out: Vec<SearchHit>) {
         let summary = clean_html_snippet(blood_search.util.json_str_at(paper, "summary"))
         let upvotes = u64_field(paper, "upvotes")
         let published = blood_search.util.json_str_at(paper, "publishedAt")
-        let up_meta = if upvotes > 0u64 { "${upvotes} upvotes" } else { "".clone() }
+        let up_meta = if upvotes > 0u64 { "${upvotes} upvotes" } else { "" }
         out.push(SearchHit {
             source: "hf-papers",
             title,
@@ -2397,7 +2397,7 @@ pub fn exa_payload_with(raw_q: str, site: str) -> str {
 
 /// Legacy Exa cooldown helpers delegate to the generalized per-engine breaker for `"exa"`.
 pub fn exa_cooldown_path(cache_dir: str) -> str {
-    if cache_dir.is_empty() { return "".clone() }
+    if cache_dir.is_empty() { return "" }
     blood_search.cache.breaker_path(cache_dir, "exa")
 }
 
@@ -2448,7 +2448,7 @@ fn exa_texts_from_value(v: std.json.Value) -> Vec<str> {
 
 fn exa_author_meta(author: str, date: str) -> str {
     let a = sanitize_text(author.clone())
-    let short = if a.len() <= 40u64 { a } else { "".clone() }
+    let short = if a.len() <= 40u64 { a } else { "" }
     meta_line([year_of(date), short])
 }
 
@@ -2461,7 +2461,7 @@ fn exa_push_block(
     if t.is_empty() || !is_http_url(u.clone()) { return }
     let clean = clean_snippet_source(text.clone())
     out.push(SearchHit {
-        source: "exa".clone(),
+        source: "exa",
         title: t,
         meta: exa_author_meta(author, date),
         snippet: clean,
@@ -2483,10 +2483,10 @@ struct ExaBlock {
 fn exa_block_new(title: str) -> ExaBlock {
     ExaBlock {
         title: title.clone(),
-        author: "".clone(),
-        date: "".clone(),
-        url: "".clone(),
-        text: "".clone(),
+        author: "",
+        date: "",
+        url: "",
+        text: "",
         active: true,
     }
 }
@@ -2497,27 +2497,27 @@ fn exa_block_field(line: str, prefix: str) -> Option<str> {
 }
 
 fn exa_block_apply(mut b: ExaBlock, line: str) {
-    if exa_block_field(line.clone(), "Author:".clone()) is .Some(v) {
+    if exa_block_field(line.clone(), "Author:") is .Some(v) {
         b.author = v
         return
     }
-    if exa_block_field(line.clone(), "Published Date:".clone()) is .Some(v) {
+    if exa_block_field(line.clone(), "Published Date:") is .Some(v) {
         if v != "N/A" { b.date = v }
         return
     }
-    if exa_block_field(line.clone(), "Published:".clone()) is .Some(v) {
+    if exa_block_field(line.clone(), "Published:") is .Some(v) {
         if v != "N/A" { b.date = v }
         return
     }
-    if exa_block_field(line.clone(), "URL:".clone()) is .Some(v) {
+    if exa_block_field(line.clone(), "URL:") is .Some(v) {
         b.url = v
         return
     }
-    if exa_block_field(line.clone(), "Text:".clone()) is .Some(v) {
+    if exa_block_field(line.clone(), "Text:") is .Some(v) {
         b.text = v
         return
     }
-    if exa_block_field(line.clone(), "Highlights:".clone()) is .Some(v) {
+    if exa_block_field(line.clone(), "Highlights:") is .Some(v) {
         if !v.is_empty() { b.text = v }
         return
     }
@@ -2539,17 +2539,17 @@ fn parse_exa_blocks(text: str, max: u64, mut out: Vec<SearchHit>) {
     let stop_at = out.len() + max
     let lines = text.split("\n")
     let block = ExaBlock {
-        title: "".clone(),
-        author: "".clone(),
-        date: "".clone(),
-        url: "".clone(),
-        text: "".clone(),
+        title: "",
+        author: "",
+        date: "",
+        url: "",
+        text: "",
         active: false,
     }
     for i in 0..lines.len() {
         let line = lines[i].trim().clone()
         if line.is_empty() { continue }
-        if exa_block_field(line.clone(), "Title:".clone()) is .Some(title) {
+        if exa_block_field(line.clone(), "Title:") is .Some(title) {
             exa_block_flush(block.clone(), stop_at, mut out)
             block = exa_block_new(title)
             continue
@@ -2675,7 +2675,7 @@ pub fn render_hits(tool: str, query: str, hits: Vec<SearchHit>, notes: Vec<str>)
         let raw_meta = if h.meta.is_empty() { h.source.clone() } else { "${h.source} · ${h.meta}" }
         let title = sanitize_text(h.title.clone())
         let meta = sanitize_text(raw_meta)
-        let snippet = sanitize_text(best_snippet(h.snippet.clone(), qtokens.clone(), SNIPPET_MAX))
+        let snippet = sanitize_text(best_snippet(h.snippet.clone(), qtokens, SNIPPET_MAX))
         let head = "${i + 1u64}. **${title}** (${meta})"
         if snippet.is_empty() {
             lines.push(head)
@@ -2750,7 +2750,7 @@ pub fn fetch_smart_query(url: str, max_chars: u64, offset: u64, find: str) -> st
         return "error: ${why}"
     }
     let target = url.trim().clone()
-    let text = "".clone()
+    let text = ""
     let final_url = target.clone()
     match blood_search.cache.get("fetch_smart", target.clone()) {
         .Some(cached) => {
@@ -2793,7 +2793,7 @@ fn slice_with_note(text: str, cap: u64, offset: u64, note: str) -> str {
             "\n\n[truncated: showing ${cap} chars from offset ${start} of ${total}]".clone()
         }
     } else {
-        "".clone()
+        ""
     }
     "${note}${body}${truncated}"
 }
@@ -2809,7 +2809,7 @@ fn find_needle_in(hay_low: str, needle_low: str, from: u64) -> Option<u64> {
 /// The longest whitespace-separated word of a multi-word `find`, lowercased.
 fn longest_find_token(find: str) -> str {
     let parts = find.trim().split(" ")
-    let best = "".clone()
+    let best = ""
     for i in 0..parts.len() {
         let p = parts[i].trim().clone()
         if p.len() > best.len() { best = p }
@@ -2821,12 +2821,12 @@ fn longest_find_token(find: str) -> str {
 /// phrase misses on a multi-word request; "" when nothing matches.
 fn resolve_needle(find: str, hay_low: str) -> str {
     let exact = blood_search.util.ascii_lower(find.trim().clone())
-    if exact.is_empty() { return "".clone() }
+    if exact.is_empty() { return "" }
     if find_needle_in(hay_low.clone(), exact.clone(), 0u64) is .Some(_) { return exact }
     let token = longest_find_token(find.clone())
-    if token.is_empty() || token == exact { return "".clone() }
+    if token.is_empty() || token == exact { return "" }
     if find_needle_in(hay_low, token.clone(), 0u64) is .Some(_) { return token }
-    "".clone()
+    ""
 }
 
 fn match_positions(hay_low: str, needle: str, max_matches: u64) -> Vec<u64> {
@@ -2834,7 +2834,7 @@ fn match_positions(hay_low: str, needle: str, max_matches: u64) -> Vec<u64> {
     let at: u64 = 0u64
     let step = if needle.len() < 1u64 { 1u64 } else { needle.len() }
     while out.len() < max_matches && at < hay_low.len() {
-        let Some(pos) = find_needle_in(hay_low.clone(), needle.clone(), at) else { break }
+        let Some(pos) = find_needle_in(hay_low, needle, at) else { break }
         out.push(pos)
         at = pos + step
     }
@@ -2860,7 +2860,7 @@ fn match_window(text: str, pos: u64, needle_len: u64, per: u64) -> (u64, u64) {
 
 fn render_match_windows(text: str, positions: Vec<u64>, needle_len: u64, cap: u64) -> str {
     let total = text.len()
-    if positions.is_empty() { return "".clone() }
+    if positions.is_empty() { return "" }
     let k = std.num.min(3u64, positions.len())
     let per = std.num.max(80u64, cap / k)
     let parts: Vec<str> = Vec.new()
@@ -2868,7 +2868,7 @@ fn render_match_windows(text: str, positions: Vec<u64>, needle_len: u64, cap: u6
     for i in 0..positions.len() {
         if parts.len() >= 3u64 { break }
         let pos = positions[i]
-        let bounds = match_window(text.clone(), pos, needle_len, per)
+        let bounds = match_window(text, pos, needle_len, per)
         let start0 = bounds.0
         let end0 = bounds.1
         let start = start0
@@ -2954,16 +2954,16 @@ fn split_fetch_meta(meta: str) -> (str, str, str) {
                     let tail = rest[(j + 1u64)..].clone()
                     (meta[0u64..i].clone(), head, tail)
                 },
-                .Err(_) => (meta[0u64..i].clone(), rest, "".clone()),
+                .Err(_) => (meta[0u64..i].clone(), rest, ""),
             }
         },
-        .Err(_) => (meta.clone(), "".clone(), "".clone()),
+        .Err(_) => (meta.clone(), "", ""),
     }
 }
 
 fn parse_location(headers: str) -> str {
     let lines = headers.lines()
-    let loc = "".clone()
+    let loc = ""
     for i in 0..lines.len() {
         let line = lines[i].trim().clone()
         match try line.find(":") {
@@ -3113,7 +3113,7 @@ fn fetch_one_hop(url: str, host: str, port: u64, ip: str) -> Result<FetchHop, st
     let (code_s, ctype, effective) = split_fetch_meta(meta)
     let status = std.num.parse_u64(code_s.trim().clone()) ?? 0u64
     let location = parse_location(read_text_capped(headers, HEADER_READ_CAP))
-    let text = "".clone()
+    let text = ""
     if status >= 200u64 && status < 300u64 {
         let low_ct = blood_search.util.ascii_lower(ctype.clone())
         if low_ct.contains("pdf") {

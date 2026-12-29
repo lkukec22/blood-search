@@ -8,7 +8,7 @@ fn hit(engine: str, title: str, url: str, snippet: str) -> blood_search.fetch.Se
     blood_search.fetch.SearchHit {
         source: engine.clone(),
         title: title.clone(),
-        meta: "".clone(),
+        meta: "",
         snippet: snippet.clone(),
         urls: [url.clone()],
         popularity: 0u64,
@@ -22,7 +22,7 @@ fn count_of(hay: str, needle: str) -> u64 {
     let rest = hay.clone()
     let going = true
     while going {
-        let at = match try rest.find(needle.clone()) {
+        let at = match try rest.find(needle) {
             .Ok(i) => i,
             .Err(_) => break,
         }
@@ -390,7 +390,7 @@ test "one canonical URL from two engines merges into one boosted row" {
     // A hit without a URL cannot be cited and never becomes a row.
     let bare: Vec<blood_search.fetch.SearchHit> = Vec.new()
     bare.push(blood_search.fetch.SearchHit {
-        source: "wikipedia".clone(), title: "No URL".clone(), meta: "".clone(), snippet: "".clone(), urls: Vec.new(),
+        source: "wikipedia", title: "No URL", meta: "", snippet: "", urls: Vec.new(),
         popularity: 0u64, is_accepted: false,
     })
     assert blood_search.sources.merge_hits(bare, "raft", "general").is_empty()
@@ -444,7 +444,7 @@ fn twenty() -> Vec<blood_search.fetch.SearchHit> {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     let body = "Consensus protocols replicate a log across machines; this page walks through leader election, log replication and the safety argument in enough detail to fill a snippet."
     for i in 0..20u64 {
-        hits.push(hit("arxiv", "Raft part ${i}", "https://site${i}.example.org/raft-consensus", body.clone()))
+        hits.push(hit("arxiv", "Raft part ${i}", "https://site${i}.example.org/raft-consensus", body))
     }
     hits
 }
@@ -840,9 +840,9 @@ test "search_tool cache keys separate category and limit" {
             let kg = blood_search.cache.variant_key("search_web", "raft", "general", 5u64, false)
             let ki = blood_search.cache.variant_key("search_web", "raft", "it", 5u64, false)
             let kl = blood_search.cache.variant_key("search_web", "raft", "general", 8u64, false)
-            blood_search.cache.store_in(dir.clone(), kg, "general-5".clone(), now)
-            blood_search.cache.store_in(dir.clone(), ki, "it-5".clone(), now)
-            blood_search.cache.store_in(dir.clone(), kl, "general-8".clone(), now)
+            blood_search.cache.store_in(dir.clone(), kg, "general-5", now)
+            blood_search.cache.store_in(dir.clone(), ki, "it-5", now)
+            blood_search.cache.store_in(dir.clone(), kl, "general-8", now)
             assert blood_search.sources.search_tool("search_web", "raft", 5u64, "general") == "general-5"
             assert blood_search.sources.search_tool("search_web", "raft", 5u64, "it") == "it-5"
             assert blood_search.sources.search_tool("search_web", "raft", 8u64, "general") == "general-8"
@@ -854,13 +854,13 @@ test "wire JSON reports unresponsive engines and WireResult tracks failure" {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(hit("arxiv", "Raft", "https://arxiv.org/abs/2401.1", "consensus"))
     let json = blood_search.sources.render_wire_json_with(
-        "raft", hits, "general", 20u64, false, ["wiby".clone(), "crossref".clone()])
+        "raft", hits, "general", 20u64, false, ["wiby", "crossref"])
     assert json.ends_with("],\"unresponsive_engines\":[\"wiby\",\"crossref\"]}")
     let wr = blood_search.sources.WireResult {
         json: json.clone(),
         failed_all: false,
         degraded: false,
-        unresponsive: ["wiby".clone()],
+        unresponsive: ["wiby"],
     }
     assert !wr.failed_all
     assert !wr.degraded
@@ -890,13 +890,13 @@ test "compact wire output trims category and single-engine engines, and titles a
 
 test "collect_tracked_bodies only flags .None as unresponsive, not 0-hit 200s" {
     let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
-    ups.push(blood_search.fetch.Upstream { engine: "crossref", url: "https://api.crossref.org/works?query=raft", accept: "application/json", budget_ms: 2500u64, post_body: "".clone() })
-    ups.push(blood_search.fetch.Upstream { engine: "wikipedia", url: "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=4&srsearch=raft", accept: "application/json", budget_ms: 2500u64, post_body: "".clone() })
-    ups.push(blood_search.fetch.Upstream { engine: "ddg-instant", url: "https://api.duckduckgo.com/?q=raft&format=json", accept: "application/json", budget_ms: 2500u64, post_body: "".clone() })
+    ups.push(blood_search.fetch.Upstream { engine: "crossref", url: "https://api.crossref.org/works?query=raft", accept: "application/json", budget_ms: 2500u64, post_body: "" })
+    ups.push(blood_search.fetch.Upstream { engine: "wikipedia", url: "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=4&srsearch=raft", accept: "application/json", budget_ms: 2500u64, post_body: "" })
+    ups.push(blood_search.fetch.Upstream { engine: "ddg-instant", url: "https://api.duckduckgo.com/?q=raft&format=json", accept: "application/json", budget_ms: 2500u64, post_body: "" })
     let bodies: Vec<Option<str>> = Vec.new()
     // Healthy HTTP 200 bodies that legitimately contain zero hits.
-    bodies.push(.Some("[]".clone()))
-    bodies.push(.Some("{\"query\":{\"search\":[]}}".clone()))
+    bodies.push(.Some("[]"))
+    bodies.push(.Some("{\"query\":{\"search\":[]}}"))
     // Network error / timeout / non-200 is the only unresponsive signal.
     bodies.push(.None)
     let (hits, unresponsive) = blood_search.sources.collect_tracked_bodies(ups, bodies, 4u64)
@@ -1031,7 +1031,7 @@ fn ranked_hit(
     blood_search.fetch.SearchHit {
         source: engine.clone(),
         title: title.clone(),
-        meta: "".clone(),
+        meta: "",
         snippet: snippet.clone(),
         urls: [url.clone()],
         popularity,
@@ -1368,11 +1368,11 @@ test "open per-engine breaker skips upstreams and reports them as suspended" {
         let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
         ups.push(blood_search.fetch.Upstream {
             engine: "crossref", url: "https://api.crossref.org/works?query=raft",
-            accept: "application/json", budget_ms: 1400u64, post_body: "".clone(),
+            accept: "application/json", budget_ms: 1400u64, post_body: "",
         })
         ups.push(blood_search.fetch.Upstream {
             engine: "wikipedia", url: "https://en.wikipedia.org/w/api.php?action=query",
-            accept: "application/json", budget_ms: 2500u64, post_body: "".clone(),
+            accept: "application/json", budget_ms: 2500u64, post_body: "",
         })
         blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
         let (active, suspended) = blood_search.sources.filter_suspended(ups.clone(), dir.clone(), now + 5u64)
@@ -1390,7 +1390,7 @@ test "open per-engine breaker skips upstreams and reports them as suspended" {
         assert active3.len() == 2u64
         assert suspended3.is_empty()
         // Cache disabled (empty dir) never suppresses an engine.
-        let (active4, suspended4) = blood_search.sources.filter_suspended(ups, "".clone(), now + 5u64)
+        let (active4, suspended4) = blood_search.sources.filter_suspended(ups, "", now + 5u64)
         assert active4.len() == 2u64
         assert suspended4.is_empty()
     }
@@ -1500,24 +1500,24 @@ test "site: operator parses GitHub repo, Exa site query, URL filtering and relax
 
 test "parse_query_spec never traps on multi-byte UTF-8 at token boundaries" {
     let samples = [
-        "日本語".clone(),
-        "東京".clone(),
-        "čćžš".clone(),
-        "C++ “move semantics”".clone(),
-        "site:docs.turso.tech 日本語".clone(),
-        "\"東京 タワー\" 日本語".clone(),
+        "日本語",
+        "東京",
+        "čćžš",
+        "C++ “move semantics”",
+        "site:docs.turso.tech 日本語",
+        "\"東京 タワー\" 日本語",
     ]
     for i in 0..samples.len() {
         let spec = blood_search.sources.parse_query_spec(samples[i].clone())
         assert !spec.raw.is_empty()
         assert !spec.clean_query.is_empty()
     }
-    let plain = blood_search.sources.parse_query_spec("日本語".clone())
+    let plain = blood_search.sources.parse_query_spec("日本語")
     assert plain.clean_query == "日本語"
     assert plain.site_host.is_empty()
-    let mixed = blood_search.sources.parse_query_spec("C++ “move semantics”".clone())
+    let mixed = blood_search.sources.parse_query_spec("C++ “move semantics”")
     assert mixed.clean_query == "C++ “move semantics”"
-    let with_site = blood_search.sources.parse_query_spec("site:docs.turso.tech 東京".clone())
+    let with_site = blood_search.sources.parse_query_spec("site:docs.turso.tech 東京")
     assert with_site.site_host == "docs.turso.tech"
     assert with_site.clean_query == "東京"
 }

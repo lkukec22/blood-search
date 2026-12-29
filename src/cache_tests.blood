@@ -132,8 +132,8 @@ test "a stored key mismatch is rejected instead of poisoning another key" {
         defer root.close()?
         let dir = "${root.path()}/search"
         std.sys.Fs.make_dir_all(dir.clone())?
-        let key_a = "aaaaaaaaaaaaaaaa".clone()
-        let key_b = "bbbbbbbbbbbbbbbb".clone()
+        let key_a = "aaaaaaaaaaaaaaaa"
+        let key_b = "bbbbbbbbbbbbbbbb"
         let path_b = blood_search.cache.entry_path(dir.clone(), key_b.clone())
         // Simulate a hash collision: key_b's file holds an entry stamped with key_a.
         std.sys.Fs.write(path_b.clone(), std.bytes.of_str(blood_search.cache.encode_entry_key(1000u64, key_a.clone(), "wrong body")))?
@@ -174,7 +174,7 @@ test "lazy eviction keeps at most the cap and never touches foreign files" {
         std.sys.Fs.write("${dir}/other.cache", std.bytes.of_str("foreign"))?
         for i in 0..10u64 {
             let key = blood_search.cache.key_of("search_code", "q${i}")
-            blood_search.cache.store_in(dir.clone(), key, "body", 1000u64)
+            blood_search.cache.store_in(dir, key, "body", 1000u64)
         }
         assert cache_file_count(dir.clone()) == 10u64
         blood_search.cache.evict(dir.clone(), 4u64)
@@ -194,15 +194,15 @@ test "disk eviction is amortized rather than scanning on every write" {
         let dir = "${root.path()}/search"
         std.sys.Fs.make_dir_all(dir.clone())?
         for i in 0..260u64 {
-            let p = blood_search.cache.entry_path(dir.clone(), "seed${i}")
+            let p = blood_search.cache.entry_path(dir, "seed${i}")
             std.sys.Fs.write(p, std.bytes.of_str("1000\n"))?
         }
         // First write only advances the counter: no directory scan, so 261 entries remain.
-        blood_search.cache.store_in(dir.clone(), "first".clone(), "body", 1000u64)
+        blood_search.cache.store_in(dir.clone(), "first", "body", 1000u64)
         assert cache_file_count(dir.clone()) == 261u64
         // By the 16th write eviction has run and bounded the directory at MAX_FILES.
         for i in 0..15u64 {
-            blood_search.cache.store_in(dir.clone(), "later${i}".clone(), "body", 1000u64)
+            blood_search.cache.store_in(dir, "later${i}".clone(), "body", 1000u64)
         }
         assert cache_file_count(dir.clone()) <= blood_search.cache.MAX_FILES
     }
@@ -334,7 +334,7 @@ priv fn coalesce_worker(
     leaders: view std.sync.Shared<std.sync.Mutex<u64>>,
     got: view std.sync.Shared<std.sync.Mutex<u64>>,
 ) needs { std.sys.Clock } {
-    let key = "coalesce-key".clone()
+    let key = "coalesce-key"
     let ticket = std.sync.Shared.with_mutex(mem, |mut cache| {
         blood_search.cache.inflight_enter(mut cache.inflight, key.clone())
     })
@@ -354,7 +354,7 @@ priv fn coalesce_worker(
         }
         std.sys.Clock.sleep(std.time.millis(5i64))
         std.sync.Shared.with_mutex(mem, |mut cache| {
-            blood_search.cache.inflight_finish(mut cache.inflight, key.clone(), "shared".clone())
+            blood_search.cache.inflight_finish(mut cache.inflight, key.clone(), "shared")
         })
     } else if ticket.role == 2u8 {
         if ticket.body == "shared" { std.sync.Shared.with_mutex(got, |mut n| { n += 1u64 }) }
@@ -445,7 +445,7 @@ test "eviction drops the oldest cache files first" {
         let keys: Vec<str> = Vec.new()
         for i in 0..5u64 {
             let key = blood_search.cache.key_of("search_code", "old${i}")
-            let path = blood_search.cache.entry_path(dir.clone(), key.clone())
+            let path = blood_search.cache.entry_path(dir, key.clone())
             std.sys.Fs.write(path.clone(), std.bytes.of_str(blood_search.cache.encode_entry_key(1000u64, key.clone(), "body")))?
             let when = std.sys.FileTime.At {
                 value: std.time.Timestamp { ns: 1_000_000_000i64 + i.to_i64() * 1_000_000_000i64 }
@@ -456,10 +456,10 @@ test "eviction drops the oldest cache files first" {
         blood_search.cache.evict(dir.clone(), 2u64)
         assert cache_file_count(dir.clone()) == 2u64
         for i in 0..3u64 {
-            assert !std.sys.Fs.exists(blood_search.cache.entry_path(dir.clone(), keys[i].clone()))?
+            assert !std.sys.Fs.exists(blood_search.cache.entry_path(dir, keys[i].clone()))?
         }
         for i in 3..5u64 {
-            assert std.sys.Fs.exists(blood_search.cache.entry_path(dir.clone(), keys[i].clone()))?
+            assert std.sys.Fs.exists(blood_search.cache.entry_path(dir, keys[i].clone()))?
         }
     }
 }
@@ -472,11 +472,11 @@ test "ensure_dir refuses a symlinked or regular-file cache path" {
         std.sys.Fs.make_dir_all(real.clone())?
         let link = "${root.path()}/link"
         std.sys.Fs.symlink(real.clone(), link.clone())?
-        blood_search.cache.store_in(link.clone(), "key1".clone(), "body", 1000u64)
-        assert !std.sys.Fs.exists(blood_search.cache.entry_path(real.clone(), "key1".clone()))?
+        blood_search.cache.store_in(link.clone(), "key1", "body", 1000u64)
+        assert !std.sys.Fs.exists(blood_search.cache.entry_path(real.clone(), "key1"))?
         let file_dir = "${root.path()}/file-dir"
         std.sys.Fs.write(file_dir.clone(), std.bytes.of_str("keep"))?
-        blood_search.cache.store_in(file_dir.clone(), "key2".clone(), "body", 1000u64)
+        blood_search.cache.store_in(file_dir.clone(), "key2", "body", 1000u64)
         assert std.sys.Fs.read_text(file_dir.clone())? == "keep"
     }
 }

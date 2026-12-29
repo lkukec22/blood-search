@@ -16,8 +16,8 @@ fn serve_two(move arg: ServerArg) -> u64
     let cfg = blood_search.serve.ServeCfg {
         workers: 1u64,
         max_conns: arg.max_conns,
-        cache_dir: "".clone(),
-        user_agent: "blood-search-test".clone(),
+        cache_dir: "",
+        user_agent: "blood-search-test",
         canned_json: arg.canned.clone(),
         limit: 8u64,
         io_timeout_s: arg.timeout_s,
@@ -37,8 +37,8 @@ fn send_raw(port: u16, raw: str) -> str
     let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout)? } catch {
         std.sys.IoError { .. } => std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout) ?? return "",
     }
-    let _ = try { std.sys.Net.send(fd, std.bytes.of_str(raw))? } catch {
-        std.sys.IoError { .. } => (),
+    let _ = try { std.sys.Net.send(fd, std.bytes.of_str(raw))?; true } catch {
+        std.sys.IoError { .. } => false,
     }
     let rx = std.bytes.Bytes.with_capacity(4096u64)
     let _ = try { std.sys.Net.recv_upto(fd, mut rx, 65536u64)? } catch { std.sys.IoError { .. } => 0u64 }
@@ -59,8 +59,8 @@ fn send_half_closed(port: u16, raw: str) -> str
     let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout)? } catch {
         std.sys.IoError { .. } => std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout) ?? return "",
     }
-    let _ = try { std.sys.Net.send(fd, std.bytes.of_str(raw))? } catch { std.sys.IoError { .. } => () }
-    let _ = try { std.sys.Net.shutdown_write(fd)? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Net.send(fd, std.bytes.of_str(raw))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
     let rx = std.bytes.Bytes.with_capacity(4096u64)
     let _ = try { std.sys.Net.recv_upto(fd, mut rx, 65536u64)? } catch { std.sys.IoError { .. } => 0u64 }
     let text = rx.to_str() ?? ""
@@ -192,10 +192,10 @@ test "named query parameters are found and decoded" {
     assert blood_search.serve.query_param(q.clone(), "engines") == .Some("github")
     assert blood_search.serve.query_param(q.clone(), "categories").is_none()
     // A bare flag and a malformed pair never crash the lookup.
-    assert blood_search.serve.query_param("nokey&q=".clone(), "q") == .Some("")
-    assert blood_search.serve.query_param("".clone(), "q").is_none()
+    assert blood_search.serve.query_param("nokey&q=", "q") == .Some("")
+    assert blood_search.serve.query_param("", "q").is_none()
     // `xq` must not be mistaken for `q`.
-    assert blood_search.serve.query_param("xq=1".clone(), "q").is_none()
+    assert blood_search.serve.query_param("xq=1", "q").is_none()
 }
 
 test "the request line is parsed into method, path, query and Host" {
@@ -244,7 +244,7 @@ test "responses are framed with an exact content length, nosniff and Connection:
 test "the router answers healthz and search and rejects bad hosts, methods and long queries" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let cfg = blood_search.serve.ServeCfg {
-            workers: 1u64, max_conns: 0u64, cache_dir: "".clone(), user_agent: "blood-search-test".clone(),
+            workers: 1u64, max_conns: 0u64, cache_dir: "", user_agent: "blood-search-test",
             canned_json: CANNED.clone(), limit: 8u64,
         }
         let mem = blood_search.serve.new_mem()
@@ -336,10 +336,10 @@ test "the router answers healthz and search and rejects bad hosts, methods and l
 
         // Multi-byte UTF-8 queries must survive parse_query_spec and routing without trapping.
         let utf8_queries = [
-            "日本語".clone(),
-            "東京".clone(),
-            "čćžš".clone(),
-            "C++ “move semantics”".clone(),
+            "日本語",
+            "東京",
+            "čćžš",
+            "C++ “move semantics”",
         ]
         for i in 0..utf8_queries.len() {
             let query = "format=json&q=${utf8_queries[i]}"
@@ -482,7 +482,6 @@ test "an idle slowloris client times out and the next /healthz still answers" {
                 return
             },
         }
-        std.sys.Clock.sleep(std.time.millis(50i64))
         let start = std.sys.Clock.now()
         let health = get(port, "/healthz")
         let elapsed = std.sys.Clock.now() - start
@@ -495,11 +494,11 @@ test "an idle slowloris client times out and the next /healthz still answers" {
 }
 
 test "compact, true and yes all switch the short content form on" {
-    assert blood_search.serve.is_on(.Some("1".clone()))
-    assert blood_search.serve.is_on(.Some("true".clone()))
-    assert blood_search.serve.is_on(.Some(" YES ".clone()))
-    assert !blood_search.serve.is_on(.Some("0".clone()))
-    assert !blood_search.serve.is_on(.Some("".clone()))
+    assert blood_search.serve.is_on(.Some("1"))
+    assert blood_search.serve.is_on(.Some("true"))
+    assert blood_search.serve.is_on(.Some(" YES "))
+    assert !blood_search.serve.is_on(.Some("0"))
+    assert !blood_search.serve.is_on(.Some(""))
     assert !blood_search.serve.is_on(.None)
 }
 
@@ -510,11 +509,11 @@ test "a hot entry answers /search from RAM before any disk or network" {
         let key = blood_search.cache.variant_key("search_all", "raft", "science", 5u64, true)
         let now_s = blood_search.util.now_epoch_s()
         assert blood_search.serve.mem_hit(mem, key.clone(), now_s).is_none()
-        blood_search.serve.mem_store(mem, key.clone(), "HOT".clone(), now_s)
+        blood_search.serve.mem_store(mem, key.clone(), "HOT", now_s)
         assert blood_search.serve.mem_hit(mem, key.clone(), now_s) == .Some("HOT")
         // The answer path rebuilds the same key from the request, so the hot body wins before any
         // disk read or upstream call (caching is enabled by a non-empty cache_dir).
-        assert blood_search.serve.answer(mem, "raft", "SCIENCE", 5u64, true, "/nonexistent-blood-search-cache".clone(), "ua".clone(), true, "".clone(), "/tmp".clone()) == "HOT"
+        assert blood_search.serve.answer(mem, "raft", "SCIENCE", 5u64, true, "/nonexistent-blood-search-cache", "ua", true, "", "/tmp") == "HOT"
         // The same question without --compact is a different key and a different answer.
         assert blood_search.serve.mem_hit(mem, key, now_s + 601u64).is_none()
     }
@@ -526,12 +525,12 @@ test "BLOOD_SEARCH_NO_CACHE skips both the RAM and disk tiers" {
         defer std.sync.Shared.release_mutex(move mem)
         let key = blood_search.cache.variant_key("search_all", "raft", "general", 8u64, false)
         let now_s = blood_search.util.now_epoch_s()
-        blood_search.serve.mem_store(mem, key.clone(), "HOT".clone(), now_s)
+        blood_search.serve.mem_store(mem, key.clone(), "HOT", now_s)
 
         // With caching enabled the RAM hit still wins, even over canned_json.
         let cfg_on = blood_search.serve.ServeCfg {
-            workers: 1u64, max_conns: 0u64, cache_dir: "/nonexistent-blood-search-cache".clone(),
-            user_agent: "ua".clone(), canned_json: CANNED.clone(), limit: 8u64,
+            workers: 1u64, max_conns: 0u64, cache_dir: "/nonexistent-blood-search-cache",
+            user_agent: "ua", canned_json: CANNED.clone(), limit: 8u64,
         }
         let on = blood_search.serve.route(
             blood_search.serve.Request { method: "GET", path: "/search", query: "format=json&q=raft" }, cfg_on, mem
@@ -541,8 +540,8 @@ test "BLOOD_SEARCH_NO_CACHE skips both the RAM and disk tiers" {
 
         // With cache_dir empty (what run() sets under BLOOD_SEARCH_NO_CACHE=1) RAM is skipped.
         let cfg_off = blood_search.serve.ServeCfg {
-            workers: 1u64, max_conns: 0u64, cache_dir: "".clone(),
-            user_agent: "ua".clone(), canned_json: CANNED.clone(), limit: 8u64,
+            workers: 1u64, max_conns: 0u64, cache_dir: "",
+            user_agent: "ua", canned_json: CANNED.clone(), limit: 8u64,
         }
         let off = blood_search.serve.route(
             blood_search.serve.Request { method: "GET", path: "/search", query: "format=json&q=raft" }, cfg_off, mem
@@ -567,8 +566,8 @@ test "empty failed responses are not cached in RAM" {
         defer std.sync.Shared.release_mutex(move mem)
         let failed = "{\"query\":\"raft\",\"results\":[],\"unresponsive_engines\":[\"arxiv\"]}"
         let cfg = blood_search.serve.ServeCfg {
-            workers: 1u64, max_conns: 0u64, cache_dir: "/nonexistent-blood-search-cache".clone(),
-            user_agent: "ua".clone(), canned_json: failed.clone(), limit: 8u64,
+            workers: 1u64, max_conns: 0u64, cache_dir: "/nonexistent-blood-search-cache",
+            user_agent: "ua", canned_json: failed.clone(), limit: 8u64,
         }
         let res = blood_search.serve.route(
             blood_search.serve.Request { method: "GET", path: "/search", query: "format=json&q=raft" }, cfg, mem
@@ -585,7 +584,7 @@ test "empty failed responses are not cached in RAM" {
 test "the router ignores extra searxng knobs and still answers" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let cfg = blood_search.serve.ServeCfg {
-            workers: 1u64, max_conns: 0u64, cache_dir: "".clone(), user_agent: "blood-search-test".clone(),
+            workers: 1u64, max_conns: 0u64, cache_dir: "", user_agent: "blood-search-test",
             canned_json: CANNED.clone(),
             limit: blood_search.serve.DEFAULT_LIMIT,
         }
@@ -593,9 +592,9 @@ test "the router ignores extra searxng knobs and still answers" {
         defer std.sync.Shared.release_mutex(move mem)
         let res = blood_search.serve.route(
             blood_search.serve.Request {
-                method: "GET".clone(),
-                path: "/search".clone(),
-                query: "format=json&q=raft&categories=science&limit=40&compact=1&safesearch=1".clone(),
+                method: "GET",
+                path: "/search",
+                query: "format=json&q=raft&categories=science&limit=40&compact=1&safesearch=1",
             },
             cfg,
             mem,
@@ -616,7 +615,7 @@ test "parse_request requires an HTTP/1.x version and a single Host header" {
 test "HEAD /search validates q but never fans out" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let cfg = blood_search.serve.ServeCfg {
-            workers: 1u64, max_conns: 0u64, cache_dir: "".clone(), user_agent: "ua".clone(),
+            workers: 1u64, max_conns: 0u64, cache_dir: "", user_agent: "ua",
             canned_json: CANNED.clone(), limit: 8u64,
         }
         let mem = blood_search.serve.new_mem()

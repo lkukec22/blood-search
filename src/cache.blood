@@ -150,10 +150,10 @@ pub fn breaker_record_failure(
     } else {
         base
     }
-    let _ = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
     let body = "${now_s + backoff}\t${next}"
-    let _ = try { std.sys.Fs.write_atomic(breaker_path(dir, engine), std.bytes.of_str(body))? } catch {
-        std.sys.IoError { .. } => (),
+    let _ = try { std.sys.Fs.write_atomic(breaker_path(dir, engine), std.bytes.of_str(body))?; true } catch {
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -175,7 +175,7 @@ pub fn mem_get(mut mem: MemCache, key: str, now_s: u64, ttl_s: u64) -> Option<st
     while i < mem.entries.len() {
         if mem.entries[i].key == key {
             if !fresh(mem.entries[i].stamp_s, now_s, ttl_s) {
-                let _ = std.Vec.remove(mut mem.entries, i) ?? MemEntry { key: "".clone(), stamp_s: 0u64, body: "".clone() }
+                let _ = std.Vec.remove(mut mem.entries, i) ?? MemEntry { key: "", stamp_s: 0u64, body: "" }
                 return .None
             }
             return .Some(mem.entries[i].body.clone())
@@ -191,14 +191,14 @@ pub fn mem_put(mut mem: MemCache, key: str, body: str, now_s: u64) {
     let at = mem_index(mem, key.clone())
     match at {
         .Some(i) => {
-            let _ = try { std.Vec.set(mut mem.entries, i, MemEntry { key: key.clone(), stamp_s: now_s, body: body.clone() })? } catch {
-                std.NotFound { .. } => (),
+            let _ = try { std.Vec.set(mut mem.entries, i, MemEntry { key: key.clone(), stamp_s: now_s, body: body.clone() })?; true } catch {
+                std.NotFound { .. } => false,
             }
         },
         .None => {
             if mem.entries.len() >= MEM_MAX {
                 let old = oldest_index(mem)
-                let _ = std.Vec.remove(mut mem.entries, old) ?? MemEntry { key: "".clone(), stamp_s: 0u64, body: "".clone() }
+                let _ = std.Vec.remove(mut mem.entries, old) ?? MemEntry { key: "", stamp_s: 0u64, body: "" }
             }
             mem.entries.push(MemEntry { key: key.clone(), stamp_s: now_s, body: body.clone() })
         },
@@ -253,22 +253,22 @@ pub fn inflight_enter_at(mut f: InFlight, key: str, now_ns: u64) -> FlightTicket
                 // A dead or stuck leader must never pin followers forever: replace the zombie
                 // row and promote this caller to a fresh leader.
                 let fresh = FlightEntry {
-                    key: key.clone(), done: false, body: "".clone(), waiters: 0u64, started_ns: now_ns
+                    key: key.clone(), done: false, body: "", waiters: 0u64, started_ns: now_ns
                 }
-                let _ = try { std.Vec.set(mut f.entries, i, fresh)? } catch { std.NotFound { .. } => () }
-                return FlightTicket { role: 0u8, body: "".clone() }
+                let _ = try { std.Vec.set(mut f.entries, i, fresh)?; true } catch { std.NotFound { .. } => false }
+                return FlightTicket { role: 0u8, body: "" }
             }
             let updated = FlightEntry {
                 key: e.key.clone(), done: false, body: e.body.clone(), waiters: e.waiters + 1u64, started_ns: e.started_ns
             }
-            let _ = try { std.Vec.set(mut f.entries, i, updated)? } catch { std.NotFound { .. } => () }
-            FlightTicket { role: 1u8, body: "".clone() }
+            let _ = try { std.Vec.set(mut f.entries, i, updated)?; true } catch { std.NotFound { .. } => false }
+            FlightTicket { role: 1u8, body: "" }
         },
         .None => {
             f.entries.push(FlightEntry {
-                key: key.clone(), done: false, body: "".clone(), waiters: 0u64, started_ns: now_ns
+                key: key.clone(), done: false, body: "", waiters: 0u64, started_ns: now_ns
             })
-            FlightTicket { role: 0u8, body: "".clone() }
+            FlightTicket { role: 0u8, body: "" }
         },
     }
 }
@@ -289,12 +289,12 @@ pub fn inflight_finish(mut f: InFlight, key: str, body: str) {
         .Some(i) => {
             let e = f.entries[i].clone()
             if e.waiters == 0u64 {
-                let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "".clone(), done: false, body: "".clone(), waiters: 0u64 }
+                let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "", done: false, body: "", waiters: 0u64 }
             } else {
                 let updated = FlightEntry {
                     key: e.key.clone(), done: true, body: body.clone(), waiters: e.waiters, started_ns: e.started_ns
                 }
-                let _ = try { std.Vec.set(mut f.entries, i, updated)? } catch { std.NotFound { .. } => () }
+                let _ = try { std.Vec.set(mut f.entries, i, updated)?; true } catch { std.NotFound { .. } => false }
             }
         },
         .None => (),
@@ -305,7 +305,7 @@ pub fn inflight_finish(mut f: InFlight, key: str, body: str) {
 pub fn inflight_abort(mut f: InFlight, key: str) {
     match flight_index(f, key) {
         .Some(i) => {
-            let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "".clone(), done: false, body: "".clone(), waiters: 0u64 }
+            let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "", done: false, body: "", waiters: 0u64 }
         },
         .None => (),
     }
@@ -321,9 +321,9 @@ pub fn inflight_leave(mut f: InFlight, key: str) {
                 let updated = FlightEntry {
                     key: e.key.clone(), done: e.done, body: e.body.clone(), waiters: e.waiters - 1u64, started_ns: e.started_ns
                 }
-                let _ = try { std.Vec.set(mut f.entries, i, updated)? } catch { std.NotFound { .. } => () }
+                let _ = try { std.Vec.set(mut f.entries, i, updated)?; true } catch { std.NotFound { .. } => false }
             } else {
-                let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "".clone(), done: false, body: "".clone(), waiters: 0u64 }
+                let _ = std.Vec.remove(mut f.entries, i) ?? FlightEntry { key: "", done: false, body: "", waiters: 0u64 }
             }
         },
         .None => (),
@@ -490,7 +490,7 @@ pub fn lookup_in(dir: str, key: str, now_s: u64) -> Option<str> needs { std.sys.
 }
 
 fn remove_quiet(path: str) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 fn ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
@@ -514,7 +514,7 @@ fn ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
         std.sys.IoError { .. } => false,
     }
     if !made {
-        let _ = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
     }
     let after: Option<std.sys.FileKind> = try {
         .Some(std.sys.Fs.lstat(dir.clone())?.kind)
@@ -565,12 +565,12 @@ fn maybe_evict(dir: str) needs { std.sys.Fs } {
     }
     defer std.sys.Fs.Lock.release(move lock)
     let raw = try { std.sys.Fs.read_text(path.clone())? } catch {
-        std.sys.IoError { .. } => "0".clone(),
-        std.Malformed { .. } => "0".clone(),
+        std.sys.IoError { .. } => "0",
+        std.Malformed { .. } => "0",
     }
     let prev = std.num.parse_u64(raw.trim().clone()) ?? 0u64
     let next = prev + 1u64
-    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${next}"))? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${next}"))?; true } catch { std.sys.IoError { .. } => false }
     if next % EVICT_EVERY == 0u64 { evict(dir, MAX_FILES) }
 }
 

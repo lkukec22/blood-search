@@ -4,7 +4,7 @@ namespace blood_search.main_tests
 // non-zero exit instead of a stack trace.
 
 test "the search subcommand parses its query and flags" {
-    match blood_search.parse_search_args(["raft consensus".clone()]) {
+    match blood_search.parse_search_args(["raft consensus"]) {
         .Ok(p) => {
             assert p.query == "raft consensus"
             assert !p.json
@@ -14,7 +14,7 @@ test "the search subcommand parses its query and flags" {
         },
         .Err(_) => assert false,
     }
-    match blood_search.parse_search_args(["raft".clone(), "consensus".clone(), "--json".clone()]) {
+    match blood_search.parse_search_args(["raft", "consensus", "--json"]) {
         .Ok(p) => {
             assert p.query == "raft consensus"
             assert p.json
@@ -23,7 +23,7 @@ test "the search subcommand parses its query and flags" {
         .Err(_) => assert false,
     }
     // --compact implies the JSON body with 120-char snippets.
-    match blood_search.parse_search_args(["--compact".clone(), "raft".clone()]) {
+    match blood_search.parse_search_args(["--compact", "raft"]) {
         .Ok(p) => {
             assert p.json
             assert p.compact
@@ -31,7 +31,7 @@ test "the search subcommand parses its query and flags" {
         .Err(_) => assert false,
     }
     match blood_search.parse_search_args(
-        ["--cat=science".clone(), "raft".clone(), "--limit=7".clone()]
+        ["--cat=science", "raft", "--limit=7"]
     ) {
         .Ok(p) => {
             assert p.category == "science"
@@ -41,7 +41,7 @@ test "the search subcommand parses its query and flags" {
     }
     // The spaced forms work too, and a later flag wins.
     match blood_search.parse_search_args(
-        ["raft".clone(), "--cat".clone(), "it".clone(), "--limit".clone(), "40".clone()]
+        ["raft", "--cat", "it", "--limit", "40"]
     ) {
         .Ok(p) => {
             assert p.category == "it"
@@ -51,11 +51,11 @@ test "the search subcommand parses its query and flags" {
     }
     // Bad usage is refused before any network call.
     assert blood_search.parse_search_args(Vec.new()).is_err()
-    assert blood_search.parse_search_args(["--json".clone()]).is_err()
-    assert blood_search.parse_search_args(["--nope".clone(), "raft".clone()]).is_err()
-    assert blood_search.parse_search_args(["raft".clone(), "--limit=0".clone()]).is_err()
-    assert blood_search.parse_search_args(["raft".clone(), "--limit=abc".clone()]).is_err()
-    assert blood_search.parse_search_args(["raft".clone(), "--cat".clone()]).is_err()
+    assert blood_search.parse_search_args(["--json"]).is_err()
+    assert blood_search.parse_search_args(["--nope", "raft"]).is_err()
+    assert blood_search.parse_search_args(["raft", "--limit=0"]).is_err()
+    assert blood_search.parse_search_args(["raft", "--limit=abc"]).is_err()
+    assert blood_search.parse_search_args(["raft", "--cat"]).is_err()
 }
 
 test "the usage text documents every subcommand and every setting" {
@@ -95,40 +95,40 @@ test "the usage text documents every subcommand and every setting" {
 
 test "subcommand --help prints usage and exits 0" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        assert blood_search.dispatch(["search".clone(), "--help".clone()]) == 0u8
-        assert blood_search.dispatch(["search".clone(), "-h".clone()]) == 0u8
-        assert blood_search.dispatch(["serve".clone(), "--help".clone()]) == 0u8
-        assert blood_search.dispatch(["mcp".clone(), "--help".clone()]) == 0u8
-        assert blood_search.dispatch(["fetch".clone(), "--help".clone()]) == 0u8
-        assert blood_search.dispatch(["fetch".clone(), "-h".clone()]) == 0u8
-        assert blood_search.dispatch(["--help".clone()]) == 0u8
-        assert blood_search.dispatch(["--version".clone()]) == 0u8
+        assert blood_search.dispatch(["search", "--help"]) == 0u8
+        assert blood_search.dispatch(["search", "-h"]) == 0u8
+        assert blood_search.dispatch(["serve", "--help"]) == 0u8
+        assert blood_search.dispatch(["mcp", "--help"]) == 0u8
+        assert blood_search.dispatch(["fetch", "--help"]) == 0u8
+        assert blood_search.dispatch(["fetch", "-h"]) == 0u8
+        assert blood_search.dispatch(["--help"]) == 0u8
+        assert blood_search.dispatch(["--version"]) == 0u8
     }
 }
 
 test "serve rejects a missing --bind value and unknown flags with exit 2" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        assert blood_search.dispatch(["serve".clone(), "--bind".clone()]) == 2u8
-        assert blood_search.dispatch(["serve".clone(), "--bind=".clone()]) == 2u8
-        assert blood_search.dispatch(["serve".clone(), "--nope".clone()]) == 2u8
-        assert blood_search.dispatch(["serve".clone(), "--bind".clone(), "--nope".clone()]) == 2u8
+        assert blood_search.dispatch(["serve", "--bind"]) == 2u8
+        assert blood_search.dispatch(["serve", "--bind="]) == 2u8
+        assert blood_search.dispatch(["serve", "--nope"]) == 2u8
+        assert blood_search.dispatch(["serve", "--bind", "--nope"]) == 2u8
     }
-    assert blood_search.parse_serve_args(["--bind".clone()]).is_err()
-    assert blood_search.parse_serve_args(["--bind=".clone()]).is_err()
-    assert blood_search.parse_serve_args(["--nope".clone()]).is_err()
-    assert blood_search.parse_serve_args(["extra".clone()]).is_err()
-    match blood_search.parse_serve_args(["--bind".clone(), "127.0.0.1:9999".clone()]) {
+    assert blood_search.parse_serve_args(["--bind"]).is_err()
+    assert blood_search.parse_serve_args(["--bind="]).is_err()
+    assert blood_search.parse_serve_args(["--nope"]).is_err()
+    assert blood_search.parse_serve_args(["extra"]).is_err()
+    match blood_search.parse_serve_args(["--bind", "127.0.0.1:9999"]) {
         .Ok(spec) => assert spec == "127.0.0.1:9999",
         .Err(_) => assert false,
     }
-    match blood_search.parse_serve_args(["--bind=127.0.0.1:9999".clone()]) {
+    match blood_search.parse_serve_args(["--bind=127.0.0.1:9999"]) {
         .Ok(spec) => assert spec == "127.0.0.1:9999",
         .Err(_) => assert false,
     }
 }
 
 test "fetch parses its URL and --max-chars" {
-    match blood_search.parse_fetch_args(["https://example.com/page".clone()]) {
+    match blood_search.parse_fetch_args(["https://example.com/page"]) {
         .Ok(p) => {
             assert p.url == "https://example.com/page"
             assert p.max_chars == 12000u64
@@ -136,30 +136,30 @@ test "fetch parses its URL and --max-chars" {
         },
         .Err(_) => assert false,
     }
-    match blood_search.parse_fetch_args(["https://example.com".clone(), "--max-chars=500".clone()]) {
+    match blood_search.parse_fetch_args(["https://example.com", "--max-chars=500"]) {
         .Ok(p) => assert p.max_chars == 500u64,
         .Err(_) => assert false,
     }
-    match blood_search.parse_fetch_args(["--max-chars".clone(), "2000".clone(), "https://example.com".clone()]) {
+    match blood_search.parse_fetch_args(["--max-chars", "2000", "https://example.com"]) {
         .Ok(p) => {
             assert p.url == "https://example.com"
             assert p.max_chars == 2000u64
         },
         .Err(_) => assert false,
     }
-    match blood_search.parse_fetch_args(["https://example.com".clone(), "--find=--proto".clone()]) {
+    match blood_search.parse_fetch_args(["https://example.com", "--find=--proto"]) {
         .Ok(p) => assert p.find == "--proto",
         .Err(_) => assert false,
     }
-    match blood_search.parse_fetch_args(["--find".clone(), "select biased".clone(), "https://example.com".clone()]) {
+    match blood_search.parse_fetch_args(["--find", "select biased", "https://example.com"]) {
         .Ok(p) => assert p.find == "select biased",
         .Err(_) => assert false,
     }
-    assert blood_search.parse_fetch_args(["https://example.com".clone(), "--find".clone()]).is_err()
+    assert blood_search.parse_fetch_args(["https://example.com", "--find"]).is_err()
     assert blood_search.parse_fetch_args(Vec.new()).is_err()
-    assert blood_search.parse_fetch_args(["https://example.com".clone(), "--max-chars".clone()]).is_err()
-    assert blood_search.parse_fetch_args(["https://example.com".clone(), "--max-chars=0".clone()]).is_err()
-    assert blood_search.parse_fetch_args(["https://example.com".clone(), "--nope".clone()]).is_err()
+    assert blood_search.parse_fetch_args(["https://example.com", "--max-chars"]).is_err()
+    assert blood_search.parse_fetch_args(["https://example.com", "--max-chars=0"]).is_err()
+    assert blood_search.parse_fetch_args(["https://example.com", "--nope"]).is_err()
 }
 
 test "MCP returns JSON-RPC error codes and negotiates the protocol version" {
@@ -230,7 +230,7 @@ test "MCP fetch_smart forwards offset to fetch_smart_at" {
             std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
         } {
             let url = "https://example.org/long"
-            blood_search.cache.put("fetch_smart", url, "0123456789abcdefghij".clone())
+            blood_search.cache.put("fetch_smart", url, "0123456789abcdefghij")
             let call = blood_search.rpc.handle_rpc_line(
                 r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"https://example.org/long","offset":4}}}"#
             ) ?? ""
@@ -257,12 +257,12 @@ test "rpc wire finishing propagates unresponsive_engines and skips caching failu
         let now = blood_search.util.now_epoch_s()
         let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
         let json = blood_search.sources.render_wire_json_with(
-            "raft", hits, "general", 20u64, false, ["wiby".clone()])
+            "raft", hits, "general", 20u64, false, ["wiby"])
         let res = blood_search.sources.WireResult {
             json: json.clone(),
             failed_all: true,
             degraded: true,
-            unresponsive: ["wiby".clone()],
+            unresponsive: ["wiby"],
         }
         let key = blood_search.cache.variant_key("search_all", "raft", "general", 20u64, false)
         let out = blood_search.rpc.finish_wire_json(dir.clone(), key.clone(), now, res)
@@ -273,7 +273,7 @@ test "rpc wire finishing propagates unresponsive_engines and skips caching failu
             json: json.clone(),
             failed_all: false,
             degraded: false,
-            unresponsive: ["wiby".clone()],
+            unresponsive: ["wiby"],
         }
         let key2 = blood_search.cache.variant_key("search_all", "raft", "it", 20u64, false)
         let out2 = blood_search.rpc.finish_wire_json(dir.clone(), key2.clone(), now, empty)
@@ -285,7 +285,7 @@ test "rpc wire finishing propagates unresponsive_engines and skips caching failu
             json: degraded_json.clone(),
             failed_all: false,
             degraded: true,
-            unresponsive: ["a".clone(), "b".clone(), "c".clone()],
+            unresponsive: ["a", "b", "c"],
         }
         let key_deg = blood_search.cache.variant_key("search_all", "raft", "general", 20u64, false)
         let out_deg = blood_search.rpc.finish_wire_json(dir.clone(), key_deg.clone(), now, degraded)
@@ -294,21 +294,21 @@ test "rpc wire finishing propagates unresponsive_engines and skips caching failu
         // A non-empty healthy result is cached and still carries its engine list.
         let one: Vec<blood_search.fetch.SearchHit> = Vec.new()
         one.push(blood_search.fetch.SearchHit {
-            source: "arxiv".clone(),
-            title: "Raft".clone(),
-            meta: "".clone(),
-            snippet: "consensus".clone(),
-            urls: ["https://arxiv.org/abs/2401.1".clone()],
+            source: "arxiv",
+            title: "Raft",
+            meta: "",
+            snippet: "consensus",
+            urls: ["https://arxiv.org/abs/2401.1"],
             popularity: 0u64,
             is_accepted: false,
         })
         let good_json = blood_search.sources.render_wire_json_with(
-            "raft", one, "general", 20u64, false, ["wiby".clone()])
+            "raft", one, "general", 20u64, false, ["wiby"])
         let good = blood_search.sources.WireResult {
             json: good_json.clone(),
             failed_all: false,
             degraded: false,
-            unresponsive: ["wiby".clone()],
+            unresponsive: ["wiby"],
         }
         let key3 = blood_search.cache.variant_key("search_all", "raft", "blogs", 20u64, false)
         let out3 = blood_search.rpc.finish_wire_json(dir.clone(), key3.clone(), now, good)
@@ -329,28 +329,28 @@ test "search_is_cached uses the exact variant_key search_tool stores under" {
         } {
             let now = blood_search.util.now_epoch_s()
             let key = blood_search.cache.variant_key("search_web", "raft", "general", 15u64, false)
-            blood_search.cache.store_in(dir.clone(), key, "cached-markdown".clone(), now)
+            blood_search.cache.store_in(dir.clone(), key, "cached-markdown", now)
             let p = blood_search.SearchArgs {
-                query: "raft".clone(),
+                query: "raft",
                 json: false,
                 compact: false,
-                category: "general".clone(),
+                category: "general",
                 limit: 20u64,
             }
-            assert blood_search.search_is_cached(p.clone())
+            assert blood_search.search_is_cached(p)
             let other_cat = blood_search.SearchArgs {
-                query: "raft".clone(),
+                query: "raft",
                 json: false,
                 compact: false,
-                category: "it".clone(),
+                category: "it",
                 limit: 20u64,
             }
             assert !blood_search.search_is_cached(other_cat)
             let json_mode = blood_search.SearchArgs {
-                query: "raft".clone(),
+                query: "raft",
                 json: true,
                 compact: false,
-                category: "general".clone(),
+                category: "general",
                 limit: 20u64,
             }
             assert !blood_search.search_is_cached(json_mode)
@@ -379,7 +379,7 @@ test "MCP invalid UTF-8 line yields a parse error and keeps answering later line
             input.push_byte(10u8)
             input.push_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n")
             std.sys.Stdio.Capture.feed(input.view_of())
-            assert blood_search.dispatch(["mcp".clone()]) == 0u8
+            assert blood_search.dispatch(["mcp"]) == 0u8
             let output = std.sys.Stdio.Capture.stdout_text() ?? ""
             assert output.contains("\"id\":null")
             assert output.contains("\"code\":-32700")

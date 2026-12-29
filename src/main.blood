@@ -89,7 +89,7 @@ pub fn parse_search_args(args: Vec<str>) -> Result<SearchArgs, str> {
     let words: Vec<str> = Vec.new()
     let json: bool = false
     let compact: bool = false
-    let category: str = "general".clone()
+    let category: str = "general"
     let limit: u64 = blood_search.sources.WIRE_DEFAULT_LIMIT
     let i: u64 = 0u64
     while i < args.len() {
@@ -114,7 +114,7 @@ pub fn parse_search_args(args: Vec<str>) -> Result<SearchArgs, str> {
                 .None => return .Err("--limit takes a positive number"),
             }
         } else if a == "--limit" {
-            let Some(v) = args.get_cloned(i) else { return .Err("--limit needs a value") }
+            let Some(v) = args.get_view(i) else { return .Err("--limit needs a value") }
             i = i + 1u64
             match limit_from(v) {
                 .Some(n) => limit = n,
@@ -149,13 +149,13 @@ pub struct FetchArgs {
 pub fn parse_fetch_args(args: Vec<str>) -> Result<FetchArgs, str> {
     let words: Vec<str> = Vec.new()
     let max_chars: u64 = blood_search.fetch.DEFAULT_MAX_CHARS
-    let find: str = "".clone()
+    let find: str = ""
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i].clone()
         i = i + 1u64
         if a == "--max-chars" {
-            let Some(v) = args.get_cloned(i) else { return .Err("--max-chars needs a value") }
+            let Some(v) = args.get_view(i) else { return .Err("--max-chars needs a value") }
             i = i + 1u64
             match limit_from(v) {
                 .Some(n) => max_chars = n,
@@ -213,7 +213,7 @@ pub fn curl_in_path(path_env: str) -> bool needs { std.sys.Fs } {
     let dirs = path_env.split(":")
     for i in 0..dirs.len() {
         let dir = dirs[i].clone()
-        let base = if dir.is_empty() { ".".clone() } else { dir }
+        let base = if dir.is_empty() { "." } else { dir }
         let candidate = "${base}/curl"
         let found = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
         if found { return true }
@@ -264,7 +264,7 @@ pub fn search_text(p: SearchArgs) -> str
 }
 
 fn out(text: str) needs { std.sys.Stdio } {
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))?; true } catch { std.sys.IoError { .. } => false }
 }
 
 fn err(text: str) needs { std.sys.Stdio } {

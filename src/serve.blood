@@ -287,7 +287,7 @@ pub fn header_value(raw: str, want: str) -> str {
             .Err(_) => (),
         }
     }
-    "".clone()
+    ""
 }
 
 /// First request line of an HTTP/1.x exchange, or `None` when it is not one.
@@ -320,7 +320,7 @@ pub fn parse_request(raw: str) -> Option<Request> {
     // Duplicate Host headers are ambiguous and a smuggling/rebinding risk: reject the request.
     if count_header(raw.clone(), "host") > 1u64 { return .None }
     let path = target.clone()
-    let query = "".clone()
+    let query = ""
     match try target.clone().find("?") {
         .Ok(q) => {
             path = target[0u64..q].clone()
@@ -539,7 +539,7 @@ fn finish_head(res: Response, method: str) -> Response {
     Response {
         status: res.status,
         content_type: res.content_type.clone(),
-        body: "".clone(),
+        body: "",
         allow: res.allow.clone(),
         content_length: len,
     }
@@ -557,7 +557,7 @@ pub fn route(
     }
     if req.method != "GET" && req.method != "HEAD" {
         let res = json_response(405u16, "{\"error\":\"method not allowed\"}")
-        res.allow = "GET, HEAD".clone()
+        res.allow = "GET, HEAD"
         return finish_head(res, req.method)
     }
     if req.path == "/healthz" {
@@ -704,7 +704,7 @@ pub fn serve_conn(
         let s = rx.to_str() ?? ""
         if head_complete(s) { complete = true }
     }
-    let raw = if got == 0u64 { "".clone() } else { rx.to_str() ?? "" }
+    let raw = if got == 0u64 { "" } else { rx.to_str() ?? "" }
     let res = response_for_read(raw, complete, timed_out, got, cfg, mem)
     let text = render(res)
     let write_deadline = std.sys.Clock.now() + timeout_ns
@@ -748,7 +748,7 @@ pub fn serve(binds: Vec<str>, cfg: ServeCfg)
     defer std.sync.Shared.release_mutex(move mem)
     std.tasks.parallel_for(workers, |w| {
         let spec = binds[w % count].clone()
-        let Some((ip, port)) = parse_addr(spec.clone()) else { return }
+        let Some((ip, port)) = parse_addr(spec) else { return }
         let listening = try {
             std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), listen_options())?
         } catch {

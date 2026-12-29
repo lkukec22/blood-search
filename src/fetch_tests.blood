@@ -718,7 +718,7 @@ test "fetch_smart_at slices cached text from offset and clamps max_chars" {
         } {
             let url = "https://example.org/long"
             let body = "0123456789abcdefghij"
-            blood_search.cache.put("fetch_smart", url, body.clone())
+            blood_search.cache.put("fetch_smart", url, body)
             let out = blood_search.fetch.fetch_smart_at(url, 500u64, 4u64)
             assert out.contains("final_url: ${url}")
             assert out.contains("456789")
@@ -743,17 +743,17 @@ test "fetch_smart_query jumps into a large body and extracts find context" {
             let pad_y = "y".repeat(4000u64)
             let body = "INTRO_START ${pad_x} --proto =https context line ${pad_y} END_TAIL"
             blood_search.cache.put("fetch_smart", url, body.clone())
-            let out = blood_search.fetch.fetch_smart_query(url, 500u64, 0u64, "--proto".clone())
+            let out = blood_search.fetch.fetch_smart_query(url, 500u64, 0u64, "--proto")
             assert out.contains("... [match around offset ")
             assert out.contains("--proto =https context line")
             assert !out.contains("INTRO_START")
             assert !out.contains("END_TAIL")
             // A multi-word find that misses falls back to its longest token.
-            let multi = blood_search.fetch.fetch_smart_query(url, 500u64, 0u64, "curl --proto".clone())
+            let multi = blood_search.fetch.fetch_smart_query(url, 500u64, 0u64, "curl --proto")
             assert multi.contains("... [match around offset ")
             assert multi.contains("--proto =https")
             // An absent term falls back to the offset slice with a clear note.
-            let miss = blood_search.fetch.fetch_smart_query(url, 500u64, 0u64, "nonexistentzzz".clone())
+            let miss = blood_search.fetch.fetch_smart_query(url, 500u64, 0u64, "nonexistentzzz")
             assert miss.contains("[note: \"nonexistentzzz\" not found; showing from offset 0]")
             assert miss.contains("INTRO_START")
             // Up to three non-overlapping windows around repeated matches.
@@ -762,7 +762,7 @@ test "fetch_smart_query jumps into a large body and extracts find context" {
             let pad_c = "c".repeat(600u64)
             let repeated = "needle ${pad_a} needle ${pad_b} needle ${pad_c} needle"
             blood_search.cache.put("fetch_smart", url, repeated.clone())
-            let many = blood_search.fetch.fetch_smart_query(url, 900u64, 0u64, "needle".clone())
+            let many = blood_search.fetch.fetch_smart_query(url, 900u64, 0u64, "needle")
             let rest = many.clone()
             let markers: u64 = 0u64
             let going = true
@@ -842,7 +842,7 @@ test "curl argument vectors start with -q and isolate proxy and redirects" {
     assert post_args.contains("5242880")
 
     let budget_args = blood_search.fetch.curl_post_json_budget_args(
-        "https://example.com", "{}", "application/json", "ua", 1500u64, 2500u64, "".clone()
+        "https://example.com", "{}", "application/json", "ua", 1500u64, 2500u64, ""
     )
     assert budget_args[0u64] == "-q"
     assert budget_args.contains("--globoff")
@@ -1125,7 +1125,7 @@ test "Exa URL, key header config, payload, enable switch and 60-second cooldown 
     assert !cfg.contains("\r")
     assert !cfg.contains("\n")
     assert !cfg.contains("\"x-api-key: abc\"")
-    let payload = blood_search.fetch.exa_payload_with("raft \"consensus\"", "".clone())
+    let payload = blood_search.fetch.exa_payload_with("raft \"consensus\"", "")
     assert payload.contains("\"name\":\"web_search_exa\"")
     assert payload.contains("\"numResults\":5")
     assert payload.contains("\"query\":\"raft \\\"consensus\\\"\"")
@@ -1133,7 +1133,7 @@ test "Exa URL, key header config, payload, enable switch and 60-second cooldown 
     assert !payload.contains("includeDomains")
     assert !payload.contains("\"type\"")
     let site_payload = blood_search.fetch.exa_payload_with(
-        "embedded replica", "docs.turso.tech".clone()
+        "embedded replica", "docs.turso.tech"
     )
     assert site_payload.contains("\"query\":\"site:docs.turso.tech embedded replica\"")
     assert site_payload.contains("\"objective\":\"site:docs.turso.tech embedded replica\"")
@@ -1164,9 +1164,9 @@ test "Exa URL, key header config, payload, enable switch and 60-second cooldown 
 test "best_snippet skips GitHub checklist boilerplate and joins top matching sentences" {
     let text = "### Pre-submission checklist\n- [x] I have searched existing issues\n- [ ] I have read the docs\n[!NOTE] Please include logs\n## Summary\nRaft leader election stalls when the term changes.\nRaft leader election also retries after a partition.\nCooking sourdough is unrelated."
     let tokens: Vec<str> = Vec.new()
-    tokens.push("raft".clone())
-    tokens.push("leader".clone())
-    tokens.push("election".clone())
+    tokens.push("raft")
+    tokens.push("leader")
+    tokens.push("election")
     let snippet = blood_search.fetch.best_snippet(text, tokens, 240u64)
     assert !snippet.contains("Pre-submission")
     assert !snippet.contains("I have searched")
@@ -1178,13 +1178,13 @@ test "best_snippet skips GitHub checklist boilerplate and joins top matching sen
     assert snippet.contains("Raft leader election also")
     // No query match falls back to the clean clipped text start.
     let miss: Vec<str> = Vec.new()
-    miss.push("zzz".clone())
+    miss.push("zzz")
     assert blood_search.fetch.best_snippet("plain text only", miss, 100u64) == "plain text only"
     // URL-only lines are penalised below a real answer sentence.
     let mixed = "https://example.org/raft\nRaft leader election is explained here."
     let pair: Vec<str> = Vec.new()
-    pair.push("raft".clone())
-    pair.push("leader".clone())
+    pair.push("raft")
+    pair.push("leader")
     let picked = blood_search.fetch.best_snippet(mixed, pair, 200u64)
     assert picked.contains("Raft leader election is explained here.")
     // Clipping respects UTF-8 character boundaries.
