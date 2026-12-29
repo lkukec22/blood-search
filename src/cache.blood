@@ -132,10 +132,8 @@ fn parse_breaker(raw: str) -> (u64, u64) {
 /// The stored `(until_epoch_s, strikes)` for one engine; `(0, 0)` when missing or unreadable.
 pub fn breaker_state(dir: str, engine: str) -> (u64, u64) needs { std.sys.Fs } {
     if dir.is_empty() || engine.is_empty() { return (0u64, 0u64) }
-    let raw = try { std.sys.Fs.read_text(breaker_path(dir, engine))? } catch {
-        std.sys.IoError { .. } => return (0u64, 0u64),
-        std.Malformed { .. } => return (0u64, 0u64),
-    }
+    if !private_dir(dir) { return (0u64, 0u64) }
+    let Some(raw) = read_cache_text(breaker_path(dir, engine), 128u64) else { return (0u64, 0u64) }
     parse_breaker(raw)
 }
 
@@ -156,7 +154,7 @@ pub fn breaker_record_failure(
 ) needs { std.sys.Fs } {
     if dir.is_empty() || engine.is_empty() { return }
     let (_, strikes) = breaker_state(dir, engine)
-    let next: u64 = strikes + 1u64
+    let next: u64 = std.num.min(strikes, 1_000_000u64) + 1u64
     let backoff = if explicit_rate_limit {
         if next < BREAKER_MIN_STRIKES { next = BREAKER_MIN_STRIKES }
         BREAKER_BACKOFF_3
@@ -169,7 +167,7 @@ pub fn breaker_record_failure(
     } else {
         BREAKER_BACKOFF_3
     }
-    let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !ensure_dir(dir) { return }
     let until = if backoff == 0u64 { 0u64 } else { now_s + backoff }
     let body = "${until}\t${next}"
     let _ = try { std.sys.Fs.write_atomic(breaker_path(dir, engine), std.bytes.of_str(body))?; true } catch {
@@ -180,7 +178,7 @@ pub fn breaker_record_failure(
 /// Clear an engine's breaker after a healthy reply (`strikes = 0` by removing the state file).
 pub fn breaker_clear(dir: str, engine: str) needs { std.sys.Fs } {
     if dir.is_empty() || engine.is_empty() { return }
-    remove_quiet(breaker_path(dir, engine))
+    if private_dir(dir) { remove_quiet(breaker_path(dir, engine)) }
 }
 
 // ---------------------------------------------------------------- in-memory tier
@@ -362,7 +360,10 @@ pub fn dir_path() -> Option<str> needs { std.sys.Env } {
     if disabled() { return .None }
     let custom = blood_search.util.env_or("BLOOD_SEARCH_CACHE_DIR", "")
     if !custom.is_empty() {
-        return .Some(custom)
+        let end = custom.len()
+        while end > 0u64 && custom.byte(end - 1u64) == 47u8 { end -= 1u64 }
+        if end == 0u64 { return .None }
+        return .Some(custom[0u64..end].clone())
     }
     let home = blood_search.util.env_or("HOME", "")
     if home.is_empty() { return .None }
@@ -486,16 +487,9 @@ pub fn fresh(stamp_s: u64, now_s: u64, ttl_s: u64) -> bool {
 /// The stored key must match `key` exactly, so a hash collision can never return another query's body.
 pub fn lookup_in(dir: str, key: str, now_s: u64) -> Option<str> needs { std.sys.Fs } {
     if dir.is_empty() || key.is_empty() { return .None }
+    if !private_dir(dir) { return .None }
     let path = entry_path(dir, key)
-    let st = try { std.sys.Fs.lstat(path.clone())? } catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    if st.kind is .Symlink { return .None }
-    if !(st.kind is .File) { return .None }
-    let raw = try { std.sys.Fs.read_text(path.clone())? } catch {
-        std.sys.IoError { .. } => return .None,
-        std.Malformed { .. } => return .None,
-    }
+    let Some(raw) = read_cache_text(path.clone(), 16777216u64) else { return .None }
     let Some((stamp, stored_key, body)) = decode_entry_key(raw) else {
         remove_quiet(path)
         return .None
@@ -513,38 +507,27 @@ fn remove_quiet(path: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
+/// Open without following links and check the same descriptor used for the bounded read.
+fn read_cache_text(path: str, cap: u64) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(path, cap) else { return .None }
+    let .Ok(text) = try data.to_str() else { return .None }
+    .Some(text)
+}
+
+fn private_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.ends_with("/") || dir.ends_with("/.") || dir.ends_with("/..") { return false }
+    let .Ok(st) = try std.sys.Fs.lstat(dir) else { return false }
+    if !(st.kind is .Dir) { return false }
+    (st.mode & 511u16) == 448u16
+}
+
 fn ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
-    let existing: Option<std.sys.FileKind> = try {
-        .Some(std.sys.Fs.lstat(dir.clone())?.kind)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    match existing {
-        .Some(kind) => {
-            // Use an existing directory only when it is a real directory: a symlink or regular
-            // file at the cache path is refused instead of followed or overwritten.
-            return kind is .Dir
-        },
-        .None => (),
-    }
-    let made = try {
-        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !made {
-        let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
-    }
-    let after: Option<std.sys.FileKind> = try {
-        .Some(std.sys.Fs.lstat(dir.clone())?.kind)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    match after {
-        .Some(kind) => kind is .Dir,
-        .None => false,
-    }
+    let existing = try std.sys.Fs.lstat(dir)
+    if existing is .Ok(_) { return private_dir(dir) }
+    let parent = std.path.parent(dir.clone()) ?? ""
+    if !parent.is_empty() { let _ = try std.sys.Fs.make_dir_all(parent) }
+    let _ = try std.sys.Fs.create_dir_mode(dir.clone(), 448u32)
+    private_dir(dir)
 }
 
 /// Write one entry atomically (temp file in the same directory, then rename).
@@ -591,12 +574,9 @@ fn maybe_evict(dir: str) needs { std.sys.Fs } {
         std.sys.IoError { .. } => return,
     }
     defer std.sys.Fs.Lock.release(move lock)
-    let raw = try { std.sys.Fs.read_text(path.clone())? } catch {
-        std.sys.IoError { .. } => "0",
-        std.Malformed { .. } => "0",
-    }
+    let raw = read_cache_text(path.clone(), 32u64) ?? "0"
     let prev = std.num.parse_u64(raw.trim().clone()) ?? 0u64
-    let next = prev + 1u64
+    let next = (prev % EVICT_EVERY) + 1u64
     let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("${next}"))?; true } catch { std.sys.IoError { .. } => false }
     if next % EVICT_EVERY == 0u64 { evict(dir, MAX_FILES) }
 }
@@ -604,6 +584,7 @@ fn maybe_evict(dir: str) needs { std.sys.Fs } {
 /// Lazy eviction: keep at most `cap` of our own `bs-*.cache` files, dropping the oldest
 /// (mtime-first) extras; foreign files in a shared directory are never touched.
 pub fn evict(dir: str, cap: u64) needs { std.sys.Fs } {
+    if !private_dir(dir) { return }
     let entries = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => return }
     let items: Vec<EvictItem> = Vec.new()
     for i in 0..entries.len() {
@@ -611,7 +592,7 @@ pub fn evict(dir: str, cap: u64) needs { std.sys.Fs } {
         if name.starts_with(PREFIX) && name.ends_with(SUFFIX) {
             let path = "${dir}/${name}"
             let mtime_ns = try {
-                std.sys.Fs.stat(path.clone())?.modified.ns
+                std.sys.Fs.lstat(path.clone())?.modified.ns
             } catch {
                 std.sys.IoError { .. } => 0i64,
             }

@@ -37,7 +37,7 @@ blood-search mcp
 
 **Requirements:** `curl` (required), `getent` (Linux) or `dscacheutil` (macOS, built-in) for `fetch` DNS checks, and optional `pdftotext` (`poppler-utils`) for PDFs.
 
-**Download prebuilt binary:** Use v0.3.1 or later for the network restrictions described here. Check the downloaded file against `SHA256SUMS.txt` on the release page.
+**Download prebuilt binary:** Use v0.3.2 or later for the network restrictions described here. Check the downloaded file against `SHA256SUMS.txt` on the release page.
 
 ```sh
 # macOS (Apple Silicon)
@@ -143,7 +143,7 @@ The daemon accepts loopback connections only. Run clients in the same network na
 | --- | --- | --- |
 | `BLOOD_SEARCH_EXA` | `1` | Set `0` to disable Exa MCP and use only the 28 keyless sources |
 | `EXA_API_KEY` / `BLOOD_SEARCH_EXA_KEY` | unset | Optional Exa key for higher limits (sent via a private `0600` curl config, never in URL/argv) |
-| `BLOOD_SEARCH_CACHE_DIR` | `~/.cache/blood-search` | Disk cache (10 min TTL, 256 files) & per-engine circuit-breaker state |
+| `BLOOD_SEARCH_CACHE_DIR` | `~/.cache/blood-search` | Disk cache and circuit-breaker state require a private directory (mode `0700`). Shared directories are skipped. |
 | `BLOOD_SEARCH_NO_CACHE` | unset | Set `1` to bypass all caches and breakers |
 | `BLOOD_SEARCH_DAEMON_URL` | `http://127.0.0.1:8888` | Local daemon at `http://127.0.0.1:PORT` |
 | `BLOOD_SEARCH_NO_DAEMON` | unset | Set `1` to never proxy search requests through a daemon |

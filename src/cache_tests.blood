@@ -112,7 +112,7 @@ test "a corrupt, legacy or empty cache file is ignored and removed" {
         defer root.close()?
         let dir = "${root.path()}/search"
         let key = blood_search.cache.key_of("fetch_smart", "https://example.org/x")
-        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
         let path = blood_search.cache.entry_path(dir.clone(), key.clone())
         std.sys.Fs.write(path.clone(), std.bytes.of_str("this is not a timestamp\nbody"))?
         assert blood_search.cache.lookup_in(dir.clone(), key.clone(), 1000u64).is_none()
@@ -133,7 +133,7 @@ test "a stored key mismatch is rejected instead of poisoning another key" {
         let root = cache_dir("blood-cache-collision")?
         defer root.close()?
         let dir = "${root.path()}/search"
-        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
         let key_a = "aaaaaaaaaaaaaaaa"
         let key_b = "bbbbbbbbbbbbbbbb"
         let path_b = blood_search.cache.entry_path(dir.clone(), key_b.clone())
@@ -153,7 +153,7 @@ test "a symlinked cache entry is rejected without touching its target" {
         let root = cache_dir("blood-cache-symlink")?
         defer root.close()?
         let dir = "${root.path()}/search"
-        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
         let key = blood_search.cache.key_of("search_code", "symlink")
         let target = "${root.path()}/target"
         std.sys.Fs.write(target.clone(), std.bytes.of_str(blood_search.cache.encode_entry_key(1000u64, key.clone(), "secret")))?
@@ -171,7 +171,7 @@ test "lazy eviction keeps at most the cap and never touches foreign files" {
         let root = cache_dir("blood-cache-evict")?
         defer root.close()?
         let dir = "${root.path()}/search"
-        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
         std.sys.Fs.write("${dir}/keep.json", std.bytes.of_str("{}"))?
         std.sys.Fs.write("${dir}/other.cache", std.bytes.of_str("foreign"))?
         for i in 0..10u64 {
@@ -194,7 +194,7 @@ test "disk eviction is amortized rather than scanning on every write" {
         let root = cache_dir("blood-cache-amortize")?
         defer root.close()?
         let dir = "${root.path()}/search"
-        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
         for i in 0..260u64 {
             let p = blood_search.cache.entry_path(dir, "seed${i}")
             std.sys.Fs.write(p, std.bytes.of_str("1000\n"))?
@@ -443,7 +443,7 @@ test "eviction drops the oldest cache files first" {
         let root = cache_dir("blood-cache-oldest")?
         defer root.close()?
         let dir = "${root.path()}/search"
-        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
         let keys: Vec<str> = Vec.new()
         for i in 0..5u64 {
             let key = blood_search.cache.key_of("search_code", "old${i}")
@@ -553,4 +553,21 @@ test "cache keys normalize case and collapsed whitespace" {
     assert a == b
     assert blood_search.cache.normalize_target("  Raft\n\tConsensus ") == "raft consensus"
     assert a != blood_search.cache.variant_key("search_all", "raft consensus", "general", 20u64, true)
+}
+
+test "disk cache and breaker refuse a linked parent directory" {
+    provide { std.sys.Host } {
+        let root = cache_dir("cache-parent")?
+        defer root.close()?
+        let real = "${root.path()}/private"
+        let link = "${root.path()}/alias"
+        blood_search.cache.store_in(real, "key", "body", 1000u64)
+        std.sys.Fs.symlink(real, link)?
+        assert blood_search.cache.lookup_in(link, "key", 1000u64).is_none()
+        assert blood_search.cache.lookup_in("${link}/", "key", 1000u64).is_none()
+        blood_search.cache.breaker_record_failure(link, "exa", 1000u64, true)
+        assert !blood_search.cache.breaker_open(real, "exa", 1000u64)
+        blood_search.cache.evict(link, 0u64)
+        assert blood_search.cache.lookup_in(real, "key", 1000u64) == .Some("body")
+    }
 }

@@ -206,8 +206,8 @@ test "the request line is parsed into method, path, query and Host" {
     assert search.path == "/search"
     assert search.query == "format=json&q=raft"
     assert search.host == "localhost"
-    // A bare newline and a request without headers are both fine.
-    let Some(nl) = blood_search.serve.parse_request("GET /healthz HTTP/1.0\n") else { assert false }
+    // Bare LF works with an explicit Host on HTTP/1.0.
+    let Some(nl) = blood_search.serve.parse_request("GET /healthz HTTP/1.0\nHost: localhost\n\n") else { assert false }
     assert nl.path == "/healthz"
     assert blood_search.serve.parse_request("").is_none()
     assert blood_search.serve.parse_request("GET").is_none()
@@ -609,7 +609,7 @@ test "parse_request requires an HTTP/1.x version and a single Host header" {
     assert blood_search.serve.parse_request("GET /healthz\r\n\r\n").is_none()
     assert blood_search.serve.parse_request("GET /healthz HTTP/2.0\r\n\r\n").is_none()
     assert blood_search.serve.parse_request("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n\r\n").is_none()
-    assert blood_search.serve.parse_request("GET /healthz HTTP/1.0\r\n\r\n").is_some()
+    assert blood_search.serve.parse_request("GET /healthz HTTP/1.0\r\n\r\n").is_none()
     assert blood_search.serve.parse_request("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").is_some()
 }
 

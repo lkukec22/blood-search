@@ -240,9 +240,9 @@ test "lobsters html stories become external article hits" {
 
 test "search upstreams introduce themselves with a descriptive user agent" {
     // Wikipedia answers 429 to a generic agent and 200 in ~175 ms to this one.
-    assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.3.1 (+https://github.com/lkukec22/blood-search)"
+    assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.3.2 (+https://github.com/lkukec22/blood-search)"
     assert blood_search.fetch.DEFAULT_USER_AGENT.starts_with("blood-search/")
-    assert blood_search.fetch.SERVER_VERSION == "0.3.1"
+    assert blood_search.fetch.SERVER_VERSION == "0.3.2"
 }
 
 test "fast and scholarly search budgets are pinned" {
@@ -1452,4 +1452,15 @@ test "public URLs reject control characters and oversized input before launching
     let long_url = "https://example.com/"
     for _ in 0..8200u64 { long_url.push("a") }
     assert blood_search.fetch.url_problem(long_url).is_some()
+}
+
+test "special purpose networks and malformed ports are rejected before delegation" {
+    for ip in ["192.88.99.1", "2001:db8::1", "2001:0DB8::2", "3fff:fff::1", "3fff::1", "2001:10::1", "2001:2f::1"] {
+        assert blood_search.fetch.ip_problem(ip).is_some()
+    }
+    assert blood_search.fetch.ip_problem("3fff:1000::1").is_none()
+    assert blood_search.fetch.ip_problem("2001:4860:4860::8888").is_none()
+    for url in ["https://example.com:0/", "https://example.com:65536/", "https://example.com:bad/"] {
+        assert blood_search.fetch.url_problem(url).is_some()
+    }
 }

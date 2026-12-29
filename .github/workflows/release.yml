@@ -5,11 +5,6 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: "Optional existing release tag (e.g. v0.1.0) to upload binaries to"
-        required: false
-        default: ""
 
 permissions:
   contents: read
@@ -102,7 +97,7 @@ jobs:
       contents: write
     name: Attach binaries to GitHub Release
     needs: [security, build]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -114,7 +109,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          TAG: ${{ inputs.release_tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
@@ -124,11 +119,12 @@ jobs:
           chmod +x blood-search-*
           sha256sum blood-search-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          # Only create a new release. Never replace assets on a rerun.
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" blood-search-* SHA256SUMS.txt --repo "$REPO" --clobber
-          else
-            gh release create "$TAG" blood-search-* SHA256SUMS.txt \
-              --repo "$REPO" \
-              --title "$TAG: blood-search" \
-              --verify-tag --generate-notes
+            echo "Release $TAG already exists. Refusing to replace its assets." >&2
+            exit 1
           fi
+          gh release create "$TAG" blood-search-* SHA256SUMS.txt \
+            --repo "$REPO" \
+            --title "$TAG: blood-search" \
+            --verify-tag --generate-notes

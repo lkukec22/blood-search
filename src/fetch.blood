@@ -25,10 +25,10 @@ pub const MARGINALIA_MAX_MS: u64 = 3500u64
 const FETCH_CONNECT_MS: u64 = 3000u64
 const FETCH_MAX_MS: u64 = 10000u64
 pub const SERVER_NAME: str = "blood_search"
-pub const SERVER_VERSION: str = "0.3.1"
+pub const SERVER_VERSION: str = "0.3.2"
 /// Wikipedia answers `429` to a generic or missing agent and `200` in ~175 ms to a descriptive
 /// one, so every search upstream introduces itself honestly instead of hiding behind a token.
-pub const DEFAULT_USER_AGENT: str = "blood-search/0.3.1 (+https://github.com/lkukec22/blood-search)"
+pub const DEFAULT_USER_AGENT: str = "blood-search/0.3.2 (+https://github.com/lkukec22/blood-search)"
 /// Firecrawl is strictly opt-in: empty means skip it and go straight to the direct fetch path.
 const DEFAULT_FIRECRAWL_URL: str = ""
 pub const SNIPPET_MAX: u64 = 240u64
@@ -550,10 +550,7 @@ pub fn url_problem(raw: str) -> Option<str> {
     let authority = authority_of(rest.clone())
     if authority.is_empty() { return .Some("the URL has no host") }
     if authority.contains("@") { return .Some("credentials in the URL are not allowed") }
-    let host = match try authority.find(":") {
-        .Ok(i) => authority[0u64..i].clone(),
-        .Err(_) => authority.clone(),
-    }
+    let Some((host, _)) = host_port_of(raw) else { return .Some("invalid URL host or port") }
     check_host(blood_search.util.ascii_lower(host))
 }
 
@@ -641,6 +638,7 @@ fn ipv4_private_problem(a: u64, b: u64) -> Option<str> {
 }
 
 fn ipv4_reserved_problem(a: u64, b: u64, c: u64) -> Option<str> {
+    if a == 192u64 && b == 88u64 && c == 99u64 { return .Some("deprecated relay network") }
     if a == 198u64 && (b == 18u64 || b == 19u64) { return .Some("benchmarking address") }
     if a == 192u64 && b == 0u64 && c == 0u64 { return .Some("IETF protocol assignment address") }
     if a == 192u64 && b == 0u64 && c == 2u64 { return .Some("documentation TEST-NET-1 address") }
@@ -682,14 +680,23 @@ fn parse_hex(s: str) -> Option<u64> {
     .Some(v)
 }
 
-fn ipv6_is_teredo(addr: str, first: str) -> bool {
-    let rest = addr[(first.len() + 1u64)..].clone()
-    if rest.is_empty() || rest.starts_with(":") { return true }
-    let second = match try rest.find(":") {
-        .Ok(j) => rest[0u64..j].clone(),
-        .Err(_) => rest.clone(),
+fn special_ipv6_problem(addr: str, first: u64) -> Option<str> {
+    if first != 0x2001u64 && first != 0x3fffu64 { return .None }
+    let fields = addr.split(":")
+    let second = fields[1u64].clone()
+    let n = if second.is_empty() { 0u64 } else { parse_hex(second) ?? 65536u64 }
+    if n > 65535u64 { return .Some("malformed IPv6 address") }
+    if first == 0x3fffu64 {
+        if n < 0x1000u64 { return .Some("documentation IPv6 address") }
+        return .None
     }
-    (parse_hex(second) ?? 1u64) == 0u64
+    if n == 0u64 { return .Some("Teredo IPv6 address") }
+    if n == 0xdb8u64 { return .Some("documentation IPv6 address") }
+    if n >= 0x10u64 && n < 0x30u64 { return .Some("ORCHID identifier") }
+    if n == 2u64 && fields.len() > 2u64 && (parse_hex(fields[2u64].clone()) ?? 0u64) == 0u64 {
+        return .Some("benchmarking IPv6 address")
+    }
+    .None
 }
 
 fn ipv6_problem(addr_in: str) -> Option<str> {
@@ -711,9 +718,7 @@ fn ipv6_problem(addr_in: str) -> Option<str> {
     if first.is_empty() { return .Some("private IPv6 address") }
     let Some(val) = parse_hex(first.clone()) else { return .Some("malformed IPv6 address") }
     if val == 0x2002u64 { return .Some("6to4 IPv6 address") }
-    if val == 0x2001u64 && ipv6_is_teredo(addr.clone(), first) {
-        return .Some("Teredo IPv6 address")
-    }
+    if special_ipv6_problem(addr, val) is .Some(why) { return .Some(why) }
     if val >= 0xfe80u64 && val <= 0xfebfu64 { return .Some("link-local address") }
     if val >= 0xfc00u64 && val <= 0xfdffu64 { return .Some("unique-local address") }
     if val >= 0xff00u64 { return .Some("multicast or reserved address") }
@@ -3770,19 +3775,27 @@ fn fetch_one_hop(url: str, host: str, port: u64, ip: str) -> Result<FetchHop, st
     .Ok(FetchHop { status, ctype, location, effective, text })
 }
 
+fn redirect_target(current: str, location: str) -> Result<str, str> {
+    let next = resolve_url(current.clone(), location)
+    if scheme_of(current) == "https" && scheme_of(next.clone()) != "https" {
+        return .Err("refusing redirect from HTTPS to HTTP")
+    }
+    .Ok(next)
+}
+
+test "redirects can upgrade to HTTPS but never downgrade" {
+    assert redirect_target("https://example.com", "HtTp://example.com/path") is .Err(_)
+    assert redirect_target("https://example.com", "//example.com/path") == .Ok("https://example.com/path")
+    assert redirect_target("http://example.com", "https://example.com/") == .Ok("https://example.com/")
+}
+
 fn direct_fetch(url: str) -> Result<Fetched, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
     let current = url.trim().clone()
     let redirects: u64 = 0u64
     while true {
         if url_problem(current.clone()) is .Some(why) { return .Err(why) }
-        let (host, port, ip) = match resolve_url_target(current.clone()) {
-            .Ok(v) => v,
-            .Err(why) => return .Err(why),
-        }
-        let hop = match fetch_one_hop(current.clone(), host, port, ip) {
-            .Ok(h) => h,
-            .Err(why) => return .Err(why),
-        }
+        let (host, port, ip) = resolve_url_target(current.clone())?
+        let hop = fetch_one_hop(current.clone(), host, port, ip)?
         if hop.status == 301u64 || hop.status == 302u64 || hop.status == 303u64
             || hop.status == 307u64 || hop.status == 308u64 {
             let loc = hop.location.trim().clone()
@@ -3791,7 +3804,7 @@ fn direct_fetch(url: str) -> Result<Fetched, str> needs { std.sys.Fs, std.sys.En
             }
             if redirects >= 3u64 { return .Err("too many redirects fetching ${url}") }
             redirects = redirects + 1u64
-            current = resolve_url(current.clone(), loc)
+            current = redirect_target(current.clone(), loc)?
             continue
         }
         if hop.status < 200u64 || hop.status >= 300u64 {
