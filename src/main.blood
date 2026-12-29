@@ -2,7 +2,7 @@ namespace blood_search
 
 // `blood-search`: one zero-dependency binary over the pure-Blood search engine.
 //
-//   blood-search <query> [--json|--compact|--cat=general|it|science|blogs|facts|--limit=20]
+//   blood-search <query> [--json|--compact|--cat=general|it|science|blogs|facts|rare|--limit=20]
 //   blood-search fetch <url> [--max-chars=N] [--find=TERM]
 //   blood-search serve [--bind 127.0.0.1:8888]
 //   blood-search mcp
@@ -27,12 +27,12 @@ pub fn usage_text() -> str {
         "  fetch <url>            Fetch one public page as Markdown (curl + optional pdftotext).",
         "  serve                  HTTP daemon: /healthz plus SearXNG-compatible /search?format=json.",
         "  mcp                    JSON-RPC 2.0 MCP server on stdio (search_web, search_papers,",
-        "                         search_blogs, search_code, fetch_smart).",
+        "                         search_blogs, search_code, search_rare, fetch_smart).",
         "",
         "Options:",
         "  --json                 Lean SearXNG-compatible JSON instead of Markdown.",
         "  --compact              JSON with 120-char snippets (implies --json).",
-        "  --cat CATEGORY         general (default), it, science, blogs or facts.",
+        "  --cat CATEGORY         general (default), it, science, blogs, facts or rare.",
         "  --limit N              Distinct sites to return, 1-40 (default 20, Markdown caps at 15).",
         "  --max-chars N          Maximum characters for fetch, 500-24000 (default 12000).",
         "  --find TERM            Jump to up to 3 context windows around matches in fetch.",

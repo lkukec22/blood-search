@@ -73,6 +73,7 @@ test "the usage text documents every subcommand and every setting" {
     assert text.contains("science")
     assert text.contains("blogs")
     assert text.contains("facts")
+    assert text.contains("rare")
     // Prerequisites are named.
     assert text.contains("curl")
     assert text.contains("pdftotext")
@@ -187,7 +188,7 @@ test "MCP returns JSON-RPC error codes and negotiates the protocol version" {
         let list = blood_search.rpc.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#
         ) ?? ""
-        assert list.contains("\"enum\":[\"general\",\"it\",\"science\",\"blogs\",\"facts\"]")
+        assert list.contains("\"enum\":[\"general\",\"it\",\"science\",\"blogs\",\"facts\",\"rare\"]")
         // fetch_smart exposes the optional paging offset and keyword jump.
         assert list.contains("\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0")
         assert list.contains("\"find\":{\"type\":\"string\"")

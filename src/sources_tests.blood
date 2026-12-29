@@ -217,13 +217,14 @@ test "categories route to their own engine sets" {
             std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_NO_CACHE", "1")])?),
         } {
             let science = blood_search.sources.upstreams_for("science", "raft", 8u64)
-            assert science.len() == 5u64
+            assert science.len() == 6u64
             assert science[0u64].engine == "openalex"
             assert science[1u64].engine == "arxiv"
             // Crossref stays where its journals are the point: `science`, never the general wave.
             assert science[2u64].engine == "crossref"
             assert science[3u64].engine == "europepmc"
             assert science[4u64].engine == "hf-papers"
+            assert science[5u64].engine == "hal"
             // Crossref gets the full 3.5 s scholarly budget and every science upstream <= 3.5 s.
             assert science[2u64].budget_ms == 3500u64
             for i in 0..science.len() {
@@ -233,6 +234,7 @@ test "categories route to their own engine sets" {
             assert science[1u64].budget_ms == 3500u64
             assert science[3u64].budget_ms == 3500u64
             assert science[4u64].budget_ms == 3000u64
+            assert science[5u64].budget_ms <= 3500u64
             assert blood_search.sources.timeout_s_for("science") == 4u64
 
             // A language-neutral query gets the full it fan-out, including both web and Rust sources
@@ -285,17 +287,32 @@ test "categories route to their own engine sets" {
             assert blood_search.sources.timeout_s_for("general") == 3u64
 
             let blogs = blood_search.sources.upstreams_for("blogs", "raft", 8u64)
-            assert blogs.len() == 4u64
+            assert blogs.len() == 6u64
             assert blogs[0u64].engine == "hn"
             assert blogs[1u64].engine == "lobsters"
             assert blogs[2u64].engine == "marginalia"
-            assert blogs[3u64].engine == "exa"
+            assert blogs[3u64].engine == "hn-comments"
+            assert blogs[4u64].engine == "mwmbl"
+            assert blogs[5u64].engine == "exa"
             // HN and Lobsters keep the full 2.5 s budget and Marginalia 2.0 s, so parallel load never
             // empties `blogs` with premature timeouts.
             assert blogs[0u64].budget_ms == 3500u64
             assert blogs[1u64].budget_ms == 3500u64
             assert blogs[2u64].budget_ms == 3500u64
-            assert blogs[3u64].budget_ms == 2500u64
+            assert blogs[3u64].budget_ms == 3500u64
+            assert blogs[4u64].budget_ms == 3500u64
+            assert blogs[5u64].budget_ms == 2500u64
+
+            // The rare category fans out over six zero-key rare-context sources.
+            let rare = blood_search.sources.upstreams_for("rare", "raft", 8u64)
+            assert rare.len() == 6u64
+            assert rare[0u64].engine == "archive-texts"
+            assert rare[1u64].engine == "hn-comments"
+            assert rare[2u64].engine == "hal"
+            assert rare[3u64].engine == "mwmbl"
+            assert rare[4u64].engine == "lesswrong"
+            assert rare[5u64].engine == "marginalia"
+            assert blood_search.sources.timeout_s_for("rare") == 3u64
         }
     }
 }
@@ -334,6 +351,9 @@ test "wire limits, categories and per-engine counts are clamped" {
     assert blood_search.sources.normalize_category("SCIENCE") == "science"
     assert blood_search.sources.normalize_category(" it ") == "it"
     assert blood_search.sources.normalize_category("blogs") == "blogs"
+    assert blood_search.sources.normalize_category("rare") == "rare"
+    assert blood_search.sources.normalize_category("facts,rare") == "facts"
+    assert blood_search.sources.normalize_category("unknown, rare") == "rare"
     assert blood_search.sources.normalize_category("nonsense") == "general"
     // Comma-separated categories pick the first recognized one instead of falling back.
     assert blood_search.sources.normalize_category("it,science") == "it"
@@ -1685,4 +1705,185 @@ test "hydrate_rows keeps snippets on refusal/fallback and skips long snippets" {
         assert out[0u64].content == "tiny"
         assert out[1u64].content == long_text
     }
+}
+
+// ---------------------------------------------------------------- Rare-context upgrades
+
+const ARCHIVE_TEXTS: str = r#"
+{"responseHeader":{"status":0},"response":{"numFound":2,"docs":[
+ {"identifier":"esoteric-manual-1972","title":"Esoteric Manual","description":["A scanned <b>manual</b>"," of rare circuits"],"year":1972},
+ {"identifier":"thesis-abc","title":"A Thesis","year":"2019"}
+]}}
+"#
+
+const HN_COMMENTS: str = r#"
+{"hits":[
+ {"objectID":"123","comment_text":"Try <b>bitemporal</b> design: <a href=\"http://x\" rel=\"nofollow\">link</a>",
+  "story_title":"Databases","author":"pg","created_at":"2014-03-20T15:56:06Z","points":null},
+ {"objectID":"456","comment_text":"No story title here","story_title":null,
+  "author":"x","created_at":"2020-01-01T00:00:00Z"}
+]}
+"#
+
+const HAL_DOCS: str = r#"
+{"response":{"numFound":1,"start":0,"docs":[
+ {"title_s":["Deep <b>Learning</b> for X"],"uri_s":"https://hal.science/hal-123",
+  "docType_s":"THESE","abstract_s":["An abstract about rare contexts"],"producedDateY_i":2021}
+]}}
+"#
+
+const MWMBL_DOCS: str = r#"
+[{"url":"https://small.example/page","title":[{"value":"Small ","is_bold":false},{"value":"web","is_bold":true}],
+  "extract":[{"value":"An independent "},{"value":"index"}],"source":"mwmbl"}]
+"#
+
+const LESSWRONG_MD: str = r#"
+# Search Results: transformer
+
+- Query: `transformer`
+- Results across all types: 2
+
+## Posts (2 total)
+
+- [Decision Transformer Interpretability](/api/post/bBuBDJBYHt39Q5zZy) - author: Joseph Bloom | karma: 87 | date: 2023-02-06 07:29:01Z
+- [External Essay](https://example.org/essay) - author: A | karma: 5
+
+_No results._
+"#
+
+test "archive-texts parser builds details URLs with stripped descriptions and years" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_archive_texts(ARCHIVE_TEXTS, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "archive-texts"
+    assert hits[0u64].title == "Esoteric Manual"
+    assert hits[0u64].urls[0u64] == "https://archive.org/details/esoteric-manual-1972"
+    assert hits[0u64].meta.contains("1972")
+    assert hits[0u64].snippet.contains("scanned manual")
+    assert !hits[0u64].snippet.contains("<b>")
+    assert hits[1u64].meta.contains("2019")
+    let capped: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_archive_texts(ARCHIVE_TEXTS, 1u64, mut capped)
+    assert capped.len() == 1u64
+    let junk: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_archive_texts("not json", 8u64, mut junk)
+    blood_search.sources.parse_archive_texts("{\"response\":{}}", 8u64, mut junk)
+    assert junk.is_empty()
+}
+
+test "hn-comments parser strips HTML, uses story_title and falls back to HN comment title" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_hn_comments(HN_COMMENTS, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "hn-comments"
+    assert hits[0u64].title == "Databases"
+    assert hits[0u64].urls[0u64] == "https://news.ycombinator.com/item?id=123"
+    assert hits[0u64].snippet.contains("bitemporal design")
+    assert !hits[0u64].snippet.contains("<")
+    assert hits[0u64].meta.contains("2014")
+    assert hits[0u64].meta.contains("pg")
+    assert hits[1u64].title.starts_with("HN comment:")
+    assert hits[1u64].urls[0u64] == "https://news.ycombinator.com/item?id=456"
+    let junk: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_hn_comments("{}", 8u64, mut junk)
+    assert junk.is_empty()
+}
+
+test "hal parser reads title_s, uri_s, docType_s, abstract_s and producedDateY_i" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_hal(HAL_DOCS, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].source == "hal"
+    assert hits[0u64].title == "Deep Learning for X"
+    assert hits[0u64].urls[0u64] == "https://hal.science/hal-123"
+    assert hits[0u64].meta.contains("2021")
+    assert hits[0u64].meta.contains("THESE")
+    assert hits[0u64].snippet.contains("rare contexts")
+    let junk: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_hal("[]", 8u64, mut junk)
+    assert junk.is_empty()
+}
+
+test "mwmbl parser joins title and extract fragments" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_mwmbl(MWMBL_DOCS, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].source == "mwmbl"
+    assert hits[0u64].title == "Small web"
+    assert hits[0u64].urls[0u64] == "https://small.example/page"
+    assert hits[0u64].snippet == "An independent index"
+    let junk: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_mwmbl("{}", 8u64, mut junk)
+    blood_search.sources.parse_mwmbl("[]", 8u64, mut junk)
+    assert junk.is_empty()
+}
+
+test "lesswrong parser turns Markdown result lines into post links and meta" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_lesswrong(LESSWRONG_MD, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "lesswrong"
+    assert hits[0u64].title == "Decision Transformer Interpretability"
+    assert hits[0u64].urls[0u64] == "https://www.lesswrong.com/posts/bBuBDJBYHt39Q5zZy"
+    assert hits[0u64].meta.contains("karma: 87")
+    assert hits[0u64].meta.contains("LessWrong")
+    assert hits[1u64].urls[0u64] == "https://example.org/essay"
+    let none: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_lesswrong("# Search Results\n\n_No results._", 8u64, mut none)
+    assert none.is_empty()
+}
+
+test "rare source URLs hit the documented zero-key endpoints" {
+    assert blood_search.sources.archive_texts_url("raft consensus", 5u64)
+        == "https://archive.org/advancedsearch.php?q=raft%20consensus+AND+mediatype%3Atexts&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=description&fl%5B%5D=year&rows=5&page=1&output=json"
+    assert blood_search.sources.hn_comments_url("raft", 8u64)
+        == "https://hn.algolia.com/api/v1/search?query=raft&tags=comment&hitsPerPage=8"
+    assert blood_search.sources.hal_url("raft", 8u64)
+        == "https://api.archives-ouvertes.fr/search/?q=raft&wt=json&rows=8&fl=title_s,uri_s,docType_s,abstract_s,producedDateY_i"
+    assert blood_search.sources.mwmbl_url("raft")
+        == "https://api.mwmbl.org/api/v1/search/?s=raft"
+    assert blood_search.sources.lesswrong_url("raft")
+        == "https://www.lesswrong.com/api/search?search=raft&type=posts"
+}
+
+test "Gwern unreliable hosts are penalised in slop scoring" {
+    assert blood_search.sources.unreliable_host("scribd.com")
+    assert blood_search.sources.unreliable_host("www.scribd.com")
+    assert blood_search.sources.unreliable_host("researchgate.net")
+    assert blood_search.sources.unreliable_host("www.researchgate.net")
+    assert blood_search.sources.unreliable_host("academia.edu")
+    assert blood_search.sources.unreliable_host("foo.academia.edu")
+    assert !blood_search.sources.unreliable_host("arxiv.org")
+    assert blood_search.sources.slop_host("scribd.com")
+    assert blood_search.sources.slop_host("researchgate.net")
+    assert blood_search.sources.slop_host("academia.edu")
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("hn", "Consensus protocols on Scribd", "https://scribd.com/raft-copy", "raft consensus"))
+    hits.push(hit("hn", "Consensus protocols primary paper", "https://arxiv.org/abs/2401.22222", "raft consensus"))
+    let rows = blood_search.sources.merge_hits(hits, "raft consensus", "general")
+    assert rows.len() == 2u64
+    let primary_score: u64 = 0u64
+    let scribd_score: u64 = 0u64
+    for i in 0..rows.len() {
+        if rows[i].url.contains("arxiv.org") { primary_score = rows[i].score }
+        if rows[i].url.contains("scribd.com") { scribd_score = rows[i].score }
+    }
+    assert primary_score > scribd_score
+}
+
+test "Gwern relaxed query trims long and punctuated queries only when eligible" {
+    assert blood_search.sources.relaxed_query("one two three four five six") == "one two three four five"
+    assert blood_search.sources.relaxed_query("std::expected error") == "std expected error"
+    assert blood_search.sources.relaxed_query("foo,bar:baz") == "foo bar baz"
+    assert blood_search.sources.relaxed_query("raft consensus") == ""
+    assert blood_search.sources.relaxed_query("one two three four five") == ""
+    assert blood_search.sources.relaxed_query("raft consensus site:github.com") == ""
+}
+
+test "rare engines carry non-default weights above marginalia" {
+    assert blood_search.sources.engine_weight("hal") > blood_search.sources.engine_weight("marginalia")
+    assert blood_search.sources.engine_weight("archive-texts") > blood_search.sources.engine_weight("marginalia")
+    assert blood_search.sources.engine_weight("lesswrong") > blood_search.sources.engine_weight("marginalia")
+    assert blood_search.sources.engine_weight("mwmbl") > blood_search.sources.engine_weight("marginalia")
+    assert blood_search.sources.engine_weight("hn-comments") > blood_search.sources.engine_weight("marginalia")
 }

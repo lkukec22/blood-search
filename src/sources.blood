@@ -106,6 +106,7 @@ pub fn normalize_category(raw: str) -> str {
         if c == "it" { return "it" }
         if c == "blogs" { return "blogs" }
         if c == "facts" { return "facts" }
+        if c == "rare" { return "rare" }
     }
     "general"
 }
@@ -505,6 +506,41 @@ fn marginalia_url(q: str, n: u64) -> str {
     "https://api.marginalia.nu/public/search/${q}?count=${n}"
 }
 
+fn clean_eq(q: str) -> str {
+    let spec = parse_query_spec(q.trim().clone())
+    blood_search.fetch.url_encode(clean_query_for(spec))
+}
+
+/// Internet Archive texts: esoteric PDFs, manuals, theses and scanned books.
+pub fn archive_texts_url(q: str, n: u64) -> str {
+    let eq = clean_eq(q)
+    "https://archive.org/advancedsearch.php?q=${eq}+AND+mediatype%3Atexts&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=description&fl%5B%5D=year&rows=${n}&page=1&output=json"
+}
+
+/// Hacker News comments (Algolia): senior-engineer war stories and rare links in threads.
+pub fn hn_comments_url(q: str, n: u64) -> str {
+    let eq = clean_eq(q)
+    "https://hn.algolia.com/api/v1/search?query=${eq}&tags=comment&hitsPerPage=${n}"
+}
+
+/// HAL (Hyper Articles en Ligne): European CS theses, preprints and OA PDFs.
+pub fn hal_url(q: str, n: u64) -> str {
+    let eq = clean_eq(q)
+    "https://api.archives-ouvertes.fr/search/?q=${eq}&wt=json&rows=${n}&fl=title_s,uri_s,docType_s,abstract_s,producedDateY_i"
+}
+
+/// Mwmbl: an independent, non-commercial small-web index.
+pub fn mwmbl_url(q: str) -> str {
+    let eq = clean_eq(q)
+    "https://api.mwmbl.org/api/v1/search/?s=${eq}"
+}
+
+/// LessWrong post search (returns Markdown, not JSON).
+pub fn lesswrong_url(q: str) -> str {
+    let eq = clean_eq(q)
+    "https://www.lesswrong.com/api/search?search=${eq}&type=posts"
+}
+
 /// Relax a long query to its first three distinctive tokens, so Lobsters does not return zero
 /// hits for a four-word systems query.
 fn lobsters_query(q: str) -> str {
@@ -668,7 +704,8 @@ pub fn science_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("arxiv", arxiv_url(clean.clone(), n), "application/atom+xml", sci_budget),
         up("crossref", crossref_url(clean.clone(), n), "application/json", CROSSREF_BUDGET_MS),
         up("europepmc", europepmc_url(clean.clone(), n), "application/json", sci_budget),
-        up("hf-papers", hf_papers_url(clean), "application/json", HF_PAPERS_BUDGET_MS),
+        up("hf-papers", hf_papers_url(clean.clone()), "application/json", HF_PAPERS_BUDGET_MS),
+        up("hal", hal_url(clean, n), "application/json", sci_budget),
     ]
 }
 
@@ -795,8 +832,25 @@ fn blogs_upstreams_with(
     ups.push(up("hn", hackernews_url(rawq.clone(), n), "application/json", BLOG_BUDGET_MS))
     ups.push(up("lobsters", lobsters_url(rawq.clone()), "text/html", BLOG_BUDGET_MS))
     ups.push(up("marginalia", marginalia_url(eq, n), "application/json", marg_budget))
+    ups.push(up("hn-comments", hn_comments_url(rawq.clone(), n), "application/json", BLOG_BUDGET_MS))
+    ups.push(up("mwmbl", mwmbl_url(rawq), "application/json", BLOG_BUDGET_MS))
     if exa_active(exa_enabled, cache_dir) { ups.push(exa_up_with(spec, exa_key)) }
     ups
+}
+
+/// Rare-context fan-out: archives, HN comments, HAL theses, Mwmbl small web, LessWrong and
+/// Marginalia. Six independent zero-key sources for esoteric, hard-to-find material.
+pub fn rare_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+    let budget = std.num.min(blood_search.fetch.SEARCH_MAX_MS, SCIENCE_BUDGET_MS)
+    let rawq = clean_query_for(parse_query_spec(q.trim().clone()))
+    [
+        up("archive-texts", archive_texts_url(rawq.clone(), n), "application/json", budget),
+        up("hn-comments", hn_comments_url(rawq.clone(), n), "application/json", budget),
+        up("hal", hal_url(rawq.clone(), n), "application/json", budget),
+        up("mwmbl", mwmbl_url(rawq.clone()), "application/json", budget),
+        up("lesswrong", lesswrong_url(rawq.clone()), "text/markdown", budget),
+        up("marginalia", marginalia_url(blood_search.fetch.url_encode(rawq), n), "application/json", budget),
+    ]
 }
 
 /// Fast engines in one parallel wave (plus Exa MCP when enabled and not cooling down), plus the
@@ -829,6 +883,7 @@ fn upstreams_for_with(
     if cat == "it" { return it_upstreams_with(q, n, exa_enabled, exa_key, cache_dir) }
     if cat == "blogs" { return blogs_upstreams_with(q, n, exa_enabled, exa_key, cache_dir) }
     if cat == "facts" { return facts_upstreams(q, n) }
+    if cat == "rare" { return rare_upstreams(q, n) }
     general_upstreams_with(q, n, exa_enabled, exa_key, cache_dir)
 }
 
@@ -1532,6 +1587,206 @@ pub fn parse_github_issues(json: str, max: u64, mut out: Vec<blood_search.fetch.
     }
 }
 
+/// Parse a JSON body, refusing bot-wall challenge HTML as unavailable.
+fn parse_json_doc(json: str) -> Option<std.json.Value> {
+    if blood_search.fetch.bot_wall_body(json.clone()) { return .None }
+    match try std.json.Value.parse(json.trim()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// A JSON field that may be either a plain string or an array of strings (Archive.org metadata).
+fn json_text_field(v: std.json.Value, key: str) -> str {
+    let direct = blood_search.util.json_str_at(v.clone(), key.clone())
+    if !direct.trim().is_empty() { return blood_search.fetch.collapse_ws(direct) }
+    blood_search.fetch.json_str_list(v, key)
+}
+
+/// Internet Archive `response.docs`: esoteric texts with identifier, title, description and year.
+pub fn parse_archive_texts(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let Some(v) = parse_json_doc(json) else { return }
+    let .Some(resp) = v.get_view("response") else { return }
+    let .Some(docs) = resp.get_view("docs") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < docs.len() && out.len() < stop_at {
+        let Some(doc) = docs.at_view(i) else { break }
+        i = i + 1u64
+        let id = blood_search.util.json_str_at(doc, "identifier")
+        if id.trim().is_empty() { continue }
+        let title = json_text_field(doc, "title")
+        let label = if title.is_empty() { id.trim().clone() } else { title }
+        let year = match doc.get_view("year") {
+            .Some(y) => match y.as_u64() {
+                .Some(n) => "${n}".clone(),
+                .None => y.as_str() ?? "",
+            },
+            .None => "",
+        };
+        let desc = json_text_field(doc, "description");
+        out.push(blood_search.fetch.SearchHit {
+            source: "archive-texts",
+            title: label,
+            meta: blood_search.fetch.meta_line([year, "Internet Archive"]),
+            snippet: blood_search.fetch.clip(blood_search.fetch.clean_html_snippet(desc), blood_search.fetch.SNIPPET_MAX),
+            urls: ["https://archive.org/details/${id.trim().clone()}"],
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
+/// HN Algolia comment search: comment_text stripped to prose, story_title as the title.
+pub fn parse_hn_comments(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    if blood_search.fetch.bot_wall_body(json.clone()) { return }
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    let .Some(hits) = v.get_view("hits") else { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < hits.len() && out.len() < stop_at {
+        let Some(h) = hits.at_view(i) else { break }
+        i = i + 1u64
+        let object_id = blood_search.util.json_str_at(h, "objectID")
+        if object_id.trim().is_empty() { continue }
+        let snippet = blood_search.fetch.clip(
+            blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(h, "comment_text")),
+            blood_search.fetch.SNIPPET_MAX,
+        )
+        let story = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(h, "story_title"))
+        let title = if !story.is_empty() {
+            story
+        } else if !snippet.is_empty() {
+            "HN comment: ${blood_search.util.truncate_utf8(snippet.clone(), 80u64)}"
+        } else {
+            "HN comment: ${object_id.trim().clone()}"
+        };
+        let author = blood_search.util.json_str_at(h, "author")
+        let points = blood_search.fetch.u64_field(h, "points")
+        let points_meta = if points > 0u64 { "${points} points" } else { "" }
+        out.push(blood_search.fetch.SearchHit {
+            source: "hn-comments",
+            title,
+            meta: blood_search.fetch.meta_line([
+                blood_search.fetch.year_of(blood_search.util.json_str_at(h, "created_at")),
+                author,
+                points_meta,
+            ]),
+            snippet,
+            urls: ["https://news.ycombinator.com/item?id=${object_id.trim().clone()}"],
+            popularity: points,
+            is_accepted: false,
+        })
+    }
+}
+
+/// HAL `response.docs`: title_s, uri_s, docType_s, abstract_s and producedDateY_i.
+pub fn parse_hal(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let Some(root) = parse_json_doc(json) else { return }
+    let Some(envelope) = root.get_view("response") else { return }
+    let Some(docs) = envelope.get_view("docs") else { return }
+    let ceiling = out.len() + max
+    for j in 0..docs.len() {
+        if out.len() >= ceiling { break }
+        let Some(doc) = docs.at_view(j) else { break }
+        let title = blood_search.fetch.clean_html_snippet(blood_search.fetch.json_str_list(doc, "title_s"))
+        if title.is_empty() { continue }
+        let uri = blood_search.util.json_str_at(doc, "uri_s")
+        if uri.trim().is_empty() { continue }
+        let year_n = blood_search.fetch.u64_field(doc, "producedDateY_i")
+        let year = if year_n > 0u64 { "${year_n}".clone() } else { "" }
+        let doctype = blood_search.util.json_str_at(doc, "docType_s")
+        let abstract = blood_search.fetch.json_str_list(doc, "abstract_s")
+        out.push(blood_search.fetch.SearchHit {
+            source: "hal",
+            title,
+            meta: blood_search.fetch.meta_line([year, doctype, "HAL"]),
+            snippet: blood_search.fetch.clip(blood_search.fetch.clean_html_snippet(abstract), blood_search.fetch.SNIPPET_MAX),
+            urls: [uri.trim().clone()],
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
+fn mwmbl_values(v: std.json.Value, key: str) -> str {
+    let .Some(items) = v.get_view(key) else { return "" }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < items.len() {
+        let Some(item) = items.at_view(i) else { break }
+        i = i + 1u64
+        out.push_bytes(std.bytes.of_str(blood_search.util.json_str_at(item, "value")))
+    }
+    blood_search.fetch.collapse_ws(out.to_str() ?? "")
+}
+
+/// Mwmbl JSON array: url plus title/extract arrays of `{value, is_bold}` fragments.
+pub fn parse_mwmbl(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    if blood_search.fetch.bot_wall_body(json.clone()) { return }
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
+    if v.at_view(0u64) is .None { return }
+    let i: u64 = 0u64
+    let stop_at = out.len() + max
+    while i < v.len() && out.len() < stop_at {
+        let Some(item) = v.at_view(i) else { break }
+        i = i + 1u64
+        let url = blood_search.util.json_str_at(item, "url")
+        if url.trim().is_empty() { continue }
+        let title = mwmbl_values(item, "title")
+        let label = if title.is_empty() { url.trim().clone() } else { title }
+        let extract = mwmbl_values(item, "extract")
+        out.push(blood_search.fetch.SearchHit {
+            source: "mwmbl",
+            title: label,
+            meta: "mwmbl",
+            snippet: blood_search.fetch.clip(extract, blood_search.fetch.SNIPPET_MAX),
+            urls: [url.trim().clone()],
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
+/// LessWrong Markdown search: each `- [Title](/api/post/ID) - author: ... | karma: ...` line.
+pub fn parse_lesswrong(markdown: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    if blood_search.fetch.bot_wall_body(markdown.clone()) { return }
+    let lines = markdown.split("\n")
+    let stop_at = out.len() + max
+    for i in 0..lines.len() {
+        if out.len() >= stop_at { break }
+        let line = lines[i].trim().clone()
+        if !line.starts_with("- [") { continue }
+        let inner = line[3u64..].clone()
+        let idx_opt: Option<u64> = match try inner.find("](") { .Ok(x) => .Some(x), .Err(_) => .None }
+        let Some(idx) = idx_opt else { continue }
+        let title = blood_search.fetch.collapse_ws(inner[0u64..idx].clone())
+        if title.is_empty() { continue }
+        let after = inner[(idx + 2u64)..].clone()
+        let end_opt: Option<u64> = match try after.find(")") { .Ok(x) => .Some(x), .Err(_) => .None }
+        let Some(end) = end_opt else { continue }
+        let link = after[0u64..end].trim().clone()
+        let tail = after[(end + 1u64)..].trim().clone()
+        let meta = if tail.starts_with("-") { tail[1u64..].trim().clone() } else { tail }
+        let url = if link.starts_with("/api/post/") {
+            "https://www.lesswrong.com/posts/${link[10u64..].clone()}"
+        } else if link.starts_with("http://") || link.starts_with("https://") {
+            link.clone()
+        } else {
+            continue
+        };
+        out.push(blood_search.fetch.SearchHit {
+            source: "lesswrong",
+            title,
+            meta: blood_search.fetch.meta_line([meta.clone(), "LessWrong"]),
+            snippet: blood_search.fetch.clip(meta, blood_search.fetch.SNIPPET_MAX),
+            urls: [url],
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
 /// One engine name to its parser; an unknown name (a future upstream) is skipped, not a failure.
 fn parse_body(engine: str, body: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
     if engine == "openalex" { parse_openalex(body, max, mut out) }
@@ -1558,6 +1813,11 @@ fn parse_body(engine: str, body: str, max: u64, mut out: Vec<blood_search.fetch.
     else if engine == "crates" { parse_crates(body, max, mut out) }
     else if engine == "npm" { parse_npm(body, max, mut out) }
     else if engine == "wikidata" { parse_wikidata(body, max, mut out) }
+    else if engine == "archive-texts" { parse_archive_texts(body, max, mut out) }
+    else if engine == "hn-comments" { parse_hn_comments(body, max, mut out) }
+    else if engine == "hal" { parse_hal(body, max, mut out) }
+    else if engine == "mwmbl" { parse_mwmbl(body, max, mut out) }
+    else if engine == "lesswrong" { parse_lesswrong(body, max, mut out) }
 }
 
 /// Parse a fan-out's bodies in request order. Only a missing/errored body (`.None`) marks an engine
@@ -1577,6 +1837,8 @@ pub fn collect_tracked_bodies(
                     if !blood_search.fetch.parse_exa_mcp(body, n, mut hits) {
                         unresponsive.push(engine)
                     }
+                } else if blood_search.fetch.bot_wall_body(body.clone()) {
+                    unresponsive.push(engine)
                 } else {
                     parse_body(engine, body, n, mut hits)
                 }
@@ -1658,6 +1920,47 @@ fn report_suspended_exa(
     (unresponsive, total + 1u64)
 }
 
+fn word_count(s: str) -> u64 {
+    let parts = s.trim().split(" ")
+    let c: u64 = 0u64
+    for i in 0..parts.len() {
+        if !parts[i].trim().is_empty() { c = c + 1u64 }
+    }
+    c
+}
+
+/// Gwern-style relaxed query: only eligible when the strict query contains `:` or has more than
+/// five words. Strips punctuation to spaces, collapses whitespace and keeps the first five words.
+/// Returns "" when the query is not eligible or relaxation changes nothing.
+pub fn relaxed_query(raw: str) -> str {
+    let spec = parse_query_spec(raw.trim().clone())
+    let clean = clean_query_for(spec)
+    if !raw.contains(":") && word_count(clean.clone()) <= 5u64 { return "" }
+    let bytes = std.bytes.of_str(clean.clone())
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let keep = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8 || b >= 128u8
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_byte(32u8)
+        }
+    }
+    let stripped = blood_search.fetch.collapse_ws(out.to_str() ?? "")
+    let parts = stripped.split(" ")
+    let kept: Vec<str> = Vec.new()
+    for i in 0..parts.len() {
+        if kept.len() >= 5u64 { break }
+        let p = parts[i].trim().clone()
+        if !p.is_empty() { kept.push(p) }
+    }
+    let result = std.text.join(kept, " ")
+    if result.is_empty() || result == clean { return "" }
+    result
+}
+
 fn collect_tracked_with(
     category: str, query: str, limit: u64, ua: str, cache_dir: str,
     exa_enabled: bool, exa_key: str, tmp_dir: str
@@ -1665,9 +1968,18 @@ fn collect_tracked_with(
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let n = per_engine(limit)
     let now_s = blood_search.util.now_epoch_s()
-    let ups = upstreams_for_with(category, query.trim().clone(), n, exa_enabled, exa_key, cache_dir.clone())
-    let (hits, unresponsive, total) = run_upstreams(ups, ua, n, cache_dir.clone(), tmp_dir)
-    let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir, now_s)
+    let ups = upstreams_for_with(category.clone(), query.trim().clone(), n, exa_enabled, exa_key, cache_dir.clone())
+    let (hits, unresponsive, total) = run_upstreams(ups, ua.clone(), n, cache_dir.clone(), tmp_dir.clone())
+    let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir.clone(), now_s)
+    if hits.is_empty() {
+        let relaxed = relaxed_query(query.clone())
+        if !relaxed.is_empty() {
+            let ups2 = upstreams_for_with(category, relaxed, n, exa_enabled, exa_key, cache_dir.clone())
+            let (hits2, un2, total2) = run_upstreams(ups2, ua, n, cache_dir.clone(), tmp_dir)
+            let (un2, total2) = report_suspended_exa(un2, total2, exa_enabled, cache_dir, now_s)
+            return (hits2, un2, total2)
+        }
+    }
     (hits, unresponsive, total)
 }
 
@@ -1678,11 +1990,20 @@ fn collect_tracked(category: str, query: str, limit: u64, ua: str)
     let n = per_engine(limit)
     let now_s = blood_search.util.now_epoch_s()
     let exa_enabled = blood_search.fetch.exa_enabled()
-    let ups = upstreams_for(category, query.trim().clone(), n)
+    let ups = upstreams_for(category.clone(), query.trim().clone(), n)
     let cache_dir = blood_search.cache.dir_path() ?? ""
     let tmp_dir = blood_search.util.env_or("TMPDIR", "/tmp")
-    let (hits, unresponsive, total) = run_upstreams(ups, ua, n, cache_dir.clone(), tmp_dir)
-    let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir, now_s)
+    let (hits, unresponsive, total) = run_upstreams(ups, ua.clone(), n, cache_dir.clone(), tmp_dir.clone())
+    let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir.clone(), now_s)
+    if hits.is_empty() {
+        let relaxed = relaxed_query(query.clone())
+        if !relaxed.is_empty() {
+            let ups2 = upstreams_for(category, relaxed, n)
+            let (hits2, un2, total2) = run_upstreams(ups2, ua, n, cache_dir.clone(), tmp_dir)
+            let (un2, total2) = report_suspended_exa(un2, total2, exa_enabled, cache_dir, now_s)
+            return (hits2, un2, total2)
+        }
+    }
     (hits, unresponsive, total)
 }
 
@@ -1706,6 +2027,10 @@ pub fn engine_weight(engine: str) -> u64 {
     if engine == "lobsters" { return 18u64 }
     if engine == "github-issues" { return 17u64 }
     if engine == "ddg-instant" { return 16u64 }
+    if engine == "hal" { return 26u64 }
+    if engine == "archive-texts" { return 22u64 }
+    if engine == "lesswrong" || engine == "mwmbl" { return 19u64 }
+    if engine == "hn-comments" { return 17u64 }
     if engine == "marginalia" { return 15u64 }
     10u64
 }
@@ -2158,8 +2483,18 @@ fn host_matches_domain(host: str, domain: str) -> bool {
     h == domain || h.ends_with(".${domain}")
 }
 
+/// Gwern's unreliable hosts: paywalled upload scrapers and academic social networks that gate
+/// papers or host stale copies, so they should never outrank a primary source or an archive.
+pub fn unreliable_host(host: str) -> bool {
+    if host_matches_domain(host.clone(), "scribd.com") { return true }
+    if host_matches_domain(host.clone(), "researchgate.net") { return true }
+    if host_matches_domain(host, "academia.edu") { return true }
+    false
+}
+
 /// Known scraper, content-farm and thin-clone domains that should never outrank a primary source.
 pub fn slop_host(host: str) -> bool {
+    if unreliable_host(host.clone()) { return true }
     if host_matches_domain(host.clone(), "geeksforgeeks.org") { return true }
     if host_matches_domain(host.clone(), "tutorialspoint.com") { return true }
     if host_matches_domain(host.clone(), "javatpoint.com") { return true }

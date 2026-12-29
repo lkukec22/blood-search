@@ -179,6 +179,15 @@ pub fn search_blogs(query: str, limit: u64) -> str
     blood_search.sources.search_tool("search_blogs", query, limit, "blogs")
 }
 
+/// Rare-context fan-out: Internet Archive texts, HN comments, HAL theses, Mwmbl, LessWrong and Marginalia.
+pub fn search_rare(query: str, limit: u64) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if tool_fast_path("search_rare", query.clone(), limit, "rare", blood_search.sources.hydrate_enabled()) is .Some(text) {
+        return text
+    }
+    blood_search.sources.search_tool("search_rare", query, limit, "rare")
+}
+
 /// GitHub repositories and issues, StackOverflow, MDN, crates.io, npm, Unix SE and ArchWiki.
 pub fn search_code(query: str, limit: u64) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
@@ -429,14 +438,15 @@ fn search_schema(name: str, desc: str) -> str {
 
 /// `search_web` takes the same shape plus a `categories` knob over all five supported categories.
 fn search_web_schema() -> str {
-    "{\"name\":\"search_web\",\"description\":\"Free web search over 21 key-less sources plus Exa MCP (default-on public free MCP with an automatic 60 s rate-limit circuit breaker and seamless keyless fallback; BLOOD_SEARCH_EXA=0 disables it) across five categories: general (Wikipedia, DuckDuckGo Instant Answer, Hacker News, Lobsters, StackOverflow, GitHub repositories and issues, Exa; no arXiv), it (adds MDN, crates.io, npm, Unix SE, ArchWiki, Exa), science (OpenAlex, arXiv, Crossref, EuropePMC), blogs (Hacker News, Lobsters, Marginalia, Exa) and facts (Wikipedia, Wikidata). Results are canonicalized, de-duplicated across engines (www. normalized), ranked by query-term relevance, capped at three per host and merged into distinct sites.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":15,\"default\":8,\"description\":\"Distinct sites to return (max 15)\"},\"categories\":{\"type\":\"string\",\"enum\":[\"general\",\"it\",\"science\",\"blogs\",\"facts\"],\"default\":\"general\",\"description\":\"Which engine set to fan out over\"}}}}"
+    "{\"name\":\"search_web\",\"description\":\"Free web search over 21 key-less sources plus Exa MCP (default-on public free MCP with an automatic 60 s rate-limit circuit breaker and seamless keyless fallback; BLOOD_SEARCH_EXA=0 disables it) across five categories: general (Wikipedia, DuckDuckGo Instant Answer, Hacker News, Lobsters, StackOverflow, GitHub repositories and issues, Exa; no arXiv), it (adds MDN, crates.io, npm, Unix SE, ArchWiki, Exa), science (OpenAlex, arXiv, Crossref, EuropePMC, HAL), blogs (Hacker News, Lobsters, Marginalia, HN comments, Mwmbl, Exa), facts (Wikipedia, Wikidata) and rare (Internet Archive texts, HN comments, HAL, Mwmbl, LessWrong, Marginalia). Results are canonicalized, de-duplicated across engines (www. normalized), ranked by query-term relevance, capped at three per host and merged into distinct sites.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":15,\"default\":8,\"description\":\"Distinct sites to return (max 15)\"},\"categories\":{\"type\":\"string\",\"enum\":[\"general\",\"it\",\"science\",\"blogs\",\"facts\",\"rare\"],\"default\":\"general\",\"description\":\"Which engine set to fan out over\"}}}}"
 }
 
 pub fn tool_schemas_json() -> str {
     let fetch_schema = "{\"name\":\"fetch_smart\",\"description\":\"Fetch one public page as clean Markdown with direct curl (and pdftotext for PDFs); Firecrawl is optional and only used when BLOOD_SEARCH_FIRECRAWL_URL is set. Private and loopback hosts are refused.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"url\"],\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Public http:// or https:// URL\"},\"max_chars\":{\"type\":\"integer\",\"minimum\":500,\"maximum\":24000,\"default\":12000,\"description\":\"Truncate the Markdown at this many chars\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Byte offset into the page text for paging long documents\"},\"find\":{\"type\":\"string\",\"description\":\"Optional keyword to jump to: up to 3 context windows around case-insensitive matches (falls back to offset when absent)\"}}}}"
     std.text.join([
         search_schema("search_papers", "Free paper search across OpenAlex, arXiv, Crossref and EuropePMC in parallel: title, year, citations, authors, journal and exact HTML/PDF/DOI URLs (2.0 s science budget, Crossref 1.4 s)."),
-        search_schema("search_blogs", "Free blog search across Hacker News (Algolia), Lobsters and Marginalia in parallel: engineering blogs, discussion threads and exact URLs (HN/Lobsters 2.5 s budget, Marginalia 2.0 s budget)."),
+        search_schema("search_blogs", "Free blog search across Hacker News (Algolia), Lobsters, Marginalia, HN comments and Mwmbl in parallel: engineering blogs, discussion threads and exact URLs."),
+        search_schema("search_rare", "Free rare-context search across Internet Archive texts, HN comments, HAL (European CS theses and OA PDFs), Mwmbl small-web index, LessWrong and Marginalia in parallel: esoteric PDFs, manuals, theses and deep technical essays."),
         search_schema("search_code", "Free code search across GitHub repositories and issues/PRs, StackOverflow, MDN, crates.io, npm, Unix SE and ArchWiki, all in parallel."),
         search_web_schema(),
         fetch_schema,
@@ -521,7 +531,7 @@ fn call_tool(msg: std.json.Value, id_json: str) -> str
         return rpc_error_code(id_json, -32602i64, "Invalid params: name is required")
     }
     let query = arg_str(msg, "query")
-    if name == "search_papers" || name == "search_blogs" || name == "search_code" || name == "search_web" {
+    if name == "search_papers" || name == "search_blogs" || name == "search_code" || name == "search_rare" || name == "search_web" {
         if query.trim().is_empty() {
             return rpc_error_code(id_json, -32602i64, "Invalid params: query is required")
         }
@@ -532,6 +542,8 @@ fn call_tool(msg: std.json.Value, id_json: str) -> str
             search_blogs(query, limit)
         } else if name == "search_code" {
             search_code(query, limit)
+        } else if name == "search_rare" {
+            search_rare(query, limit)
         } else {
             search_web(query, limit, arg_str(msg, "categories"))
         }

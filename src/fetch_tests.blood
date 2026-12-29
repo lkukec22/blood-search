@@ -382,6 +382,7 @@ test "search server answers initialize, tools/list, ping and tool validation" {
         assert list.contains("\"search_code\"")
         // The fifth tool is advertised with its category knob.
         assert list.contains("\"search_web\"")
+        assert list.contains("\"search_rare\"")
         assert list.contains("\"categories\"")
         assert list.contains("\"science\"")
         assert list.contains("\"fetch_smart\"")
@@ -424,6 +425,12 @@ test "search tool calls validate arguments before any upstream request" {
         ) ?? ""
         assert web_missing.contains("\"error\"")
         assert web_missing.contains("query is required")
+
+        let rare_missing = blood_search.rpc.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"search_rare","arguments":{}}}"#
+        ) ?? ""
+        assert rare_missing.contains("\"error\"")
+        assert rare_missing.contains("query is required")
 
         let missing_url = blood_search.rpc.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"fetch_smart","arguments":{}}}"#
@@ -1204,4 +1211,38 @@ test "parse_dscacheutil_ips and parse_getent_ips extract deduplicated IPv4 and I
     assert lips.len() == 2u64
     assert lips[0u64] == "93.184.216.34"
     assert lips[1u64] == "2606:2800:220:1:248:1893:25c8:1946"
+}
+
+test "bot wall detection treats Anubis and Marginalia challenges as unavailable" {
+    assert blood_search.fetch.bot_wall_body("<html><title>Making sure you're not a bot!</title></html>")
+    assert blood_search.fetch.bot_wall_body("<p>Making sure you&#39;re not a bot</p>")
+    assert blood_search.fetch.bot_wall_body("<html>Wait For A Moment</html>")
+    assert blood_search.fetch.bot_wall_body("Please Wait A Moment while we load")
+    assert !blood_search.fetch.bot_wall_body("{\"results\":[{\"url\":\"https://example.org\"}]}")
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_marginalia("<html>Wait For A Moment</html>", 8u64, mut hits)
+    assert hits.is_empty()
+    let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
+    ups.push(blood_search.fetch.Upstream { engine: "marginalia", url: "https://api.marginalia.nu/public/search/raft?count=4", accept: "application/json", budget_ms: 3500u64, post_body: "" })
+    let bodies: Vec<Option<str>> = Vec.new()
+    bodies.push(.Some("<html>Wait For A Moment</html>"))
+    let (bhits, unresponsive) = blood_search.sources.collect_tracked_bodies(ups, bodies, 4u64)
+    assert bhits.is_empty()
+    assert unresponsive.len() == 1u64
+    assert unresponsive[0u64] == "marginalia"
+}
+
+test "wayback availability JSON parses closest snapshot and eligibility rules" {
+    let ok = r#"{"url":"example.com/dead","archived_snapshots":{"closest":{"status":"200","available":true,"url":"http://web.archive.org/web/20200101000000/https://example.com/dead","timestamp":"20200101000000"}}}"#
+    assert blood_search.fetch.parse_wayback_available(ok)
+        == "http://web.archive.org/web/20200101000000/https://example.com/dead"
+    assert blood_search.fetch.parse_wayback_available("{\"archived_snapshots\":{}}").is_empty()
+    assert blood_search.fetch.parse_wayback_available("not json").is_empty()
+    assert blood_search.fetch.wayback_available_url("https://example.com/a b")
+        == "https://archive.org/wayback/available?url=https%3A%2F%2Fexample.com%2Fa%20b"
+    assert blood_search.fetch.wayback_eligible_error("HTTP 404 fetching https://example.com/x")
+    assert blood_search.fetch.wayback_eligible_error("HTTP 410 fetching https://example.com/x")
+    assert blood_search.fetch.wayback_eligible_error("empty response fetching https://example.com/x")
+    assert !blood_search.fetch.wayback_eligible_error("HTTP 500 fetching https://example.com/x")
+    assert !blood_search.fetch.wayback_eligible_error("curl failed fetching https://example.com/x")
 }

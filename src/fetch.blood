@@ -1328,6 +1328,53 @@ pub fn arxiv_urls(id: str) -> Vec<str> {
     urls
 }
 
+/// Proof-of-work and soft-throttle challenge pages that some upstreams answer with HTTP 200 HTML:
+/// Anubis ("Making sure you're not a bot") and Marginalia's "Wait For A Moment" interstitial.
+/// Treat these bodies as unavailable instead of parsing challenge markup as results.
+pub fn bot_wall_body(body: str) -> bool {
+    let low = blood_search.util.ascii_lower(body)
+    if low.contains("making sure you're not a bot") { return true }
+    if low.contains("making sure you&#39;re not a bot") { return true }
+    if low.contains("wait for a moment") || low.contains("wait a moment") { return true }
+    false
+}
+
+/// Wayback availability API URL for one dead link.
+pub fn wayback_available_url(raw: str) -> str {
+    "https://archive.org/wayback/available?url=${url_encode(raw.trim().clone())}"
+}
+
+/// Extract `archived_snapshots.closest.url` from the Wayback availability JSON, or "".
+pub fn parse_wayback_available(json: str) -> str {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return "" }
+    let .Some(snaps) = v.get_view("archived_snapshots") else { return "" }
+    let .Some(closest) = snaps.get_view("closest") else { return "" }
+    let url = blood_search.util.json_str_at(closest, "url")
+    if url.trim().is_empty() { return "" }
+    url.trim().clone()
+}
+
+/// True when a direct fetch failure is the kind Wayback can repair: a 404, a 410 or an empty body.
+pub fn wayback_eligible_error(err: str) -> bool {
+    err.contains("HTTP 404") || err.contains("HTTP 410") || err.contains("empty response")
+}
+
+fn wayback_should_try(err: str, target: str) -> bool {
+    wayback_eligible_error(err) && url_problem(target) is .None
+}
+
+fn wayback_lookup(raw: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let body = curl_get(
+        wayback_available_url(raw),
+        "application/json",
+        user_agent(),
+        2000u64,
+        4000u64,
+    ) ?? ""
+    if body.trim().is_empty() { return "" }
+    parse_wayback_available(body)
+}
+
 /// Hacker News (Algolia) stories: the external article is the hit, points, year and comments are
 /// the meta. Only a text-only post (Ask HN, a self-post) falls back to its discussion page — so one
 /// `hn` engine yields a dozen distinct open-web sites instead of a single host.
@@ -1629,6 +1676,7 @@ pub fn clean_snippet_source(s: str) -> str {
 
 /// Marginalia public search: personal blogs and small sites, no rankings to game.
 pub fn parse_marginalia(json: str, max: u64, mut out: Vec<SearchHit>) {
+    if bot_wall_body(json.clone()) { return }
     let .Ok(v) = try std.json.Value.parse(json.trim()) else { return }
     let .Some(results) = v.get_view("results") else { return }
     let i: u64 = 0u64
@@ -2799,6 +2847,7 @@ pub fn fetch_smart_query(url: str, max_chars: u64, offset: u64, find: str) -> st
     let target = url.trim().clone()
     let text = ""
     let final_url = target.clone()
+    let wayback_url = ""
     match blood_search.cache.get("fetch_smart", target.clone()) {
         .Some(cached) => {
             text = cached
@@ -2815,11 +2864,36 @@ pub fn fetch_smart_query(url: str, max_chars: u64, offset: u64, find: str) -> st
                     final_url = f.final_url.clone()
                     blood_search.cache.put("fetch_smart", target.clone(), text.clone())
                 },
-                .Err(why) => return "error: ${why}",
+                .Err(why) => {
+                    // Gwern-style dead-link recovery: on 404/410/empty, try a Wayback snapshot
+                    // (both the target and the snapshot URL are SSRF-checked).
+                    let recovered: Option<Fetched> = if wayback_should_try(why.clone(), target.clone()) {
+                        let snap = wayback_lookup(target.clone())
+                        if !snap.is_empty() && url_problem(snap.clone()) is .None {
+                            match direct_fetch(snap.clone()) {
+                                .Ok(f) => Option.Some(f),
+                                .Err(_) => Option.None,
+                            }
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    };
+                    match recovered {
+                        .Some(f) => {
+                            text = f.text.clone()
+                            final_url = f.final_url.clone()
+                            wayback_url = f.final_url.clone()
+                            blood_search.cache.put("fetch_smart", target.clone(), text.clone())
+                        },
+                        .None => return "error: ${why}",
+                    }
+                },
             }
         },
     }
-    render_fetch_query(target, final_url, text, cap, offset, find)
+    render_fetch_query(target, final_url, text, cap, offset, find, wayback_url)
 }
 
 fn offset_start(text: str, offset: u64) -> u64 {
@@ -2935,16 +3009,21 @@ fn render_match_windows(text: str, positions: Vec<u64>, needle_len: u64, cap: u6
 }
 
 fn render_fetch_query(
-    requested: str, final_url: str, text: str, cap: u64, offset: u64, find: str
+    requested: str, final_url: str, text: str, cap: u64, offset: u64, find: str, wayback_url: str
 ) -> str {
     let clean_text = sanitize_multiline(text)
     let safe_final = sanitize_text(final_url)
     let safe_requested = sanitize_text(requested)
     let safe_find = sanitize_text(find.clone())
-    let header = if safe_find.is_empty() {
-        "## fetch_smart\n\nfinal_url: ${safe_final}\nrequested: ${safe_requested}\n\n".clone()
+    let wayback_line = if wayback_url.trim().is_empty() {
+        ""
     } else {
-        "## fetch_smart\n\nfinal_url: ${safe_final}\nrequested: ${safe_requested}\nfind: ${safe_find}\n\n".clone()
+        "wayback_snapshot: ${sanitize_text(wayback_url)}\n".clone()
+    };
+    let header = if safe_find.is_empty() {
+        "## fetch_smart\n\nfinal_url: ${safe_final}\nrequested: ${safe_requested}\n${wayback_line}\n".clone()
+    } else {
+        "## fetch_smart\n\nfinal_url: ${safe_final}\nrequested: ${safe_requested}\n${wayback_line}find: ${safe_find}\n\n".clone()
     };
     if safe_find.is_empty() {
         return "${header}${slice_with_note(clean_text, cap, offset, "")}"
