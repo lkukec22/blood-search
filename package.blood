@@ -2,4 +2,6 @@ Package {
     name: "blood_search"
     version: "0.2.0"
     entry: "blood_search.main"
+    src: "src"
+    toolchain: "0.0.26"
 }
