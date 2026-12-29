@@ -551,14 +551,21 @@ fn ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
 pub fn store_in(dir: str, key: str, body: str, now_s: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     if dir.is_empty() || key.is_empty() || body.is_empty() { return }
     if !ensure_dir(dir) { return }
-    let tmp = "${dir}/.${PREFIX}${key}.${std.sys.Process.pid()}-${blood_search.util.rand_hex(4u64)}.tmp"
+    let nonce = blood_search.util.rand_hex(16u64)
+    if nonce.is_empty() { return }
+    let tmp = "${dir}/.${PREFIX}${key}.${std.sys.Process.pid()}-${nonce}.tmp"
     let target = entry_path(dir, key)
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp.clone()), std.sys.OpenHow.ReadWriteCreateNew, 384u32) {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
     let wrote = try {
-        std.sys.Fs.write(tmp.clone(), std.bytes.of_str(encode_entry_key(now_s, key, body)))?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(encode_entry_key(now_s, key, body)))?
         true
     } catch {
         std.sys.IoError { .. } => false,
     }
+    std.sys.Fs.close_quiet(move fd)
     if wrote {
         let moved = try {
             std.sys.Fs.rename(tmp.clone(), target)?

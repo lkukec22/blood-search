@@ -37,7 +37,7 @@ blood-search mcp
 
 **Requirements:** `curl` (required), `getent` (Linux) or `dscacheutil` (macOS, built-in) for `fetch` DNS checks, and optional `pdftotext` (`poppler-utils`) for PDFs.
 
-**Download prebuilt binary:** Use v0.3.0 or later for the network restrictions described here. Check the downloaded file against `SHA256SUMS.txt` on the release page.
+**Download prebuilt binary:** Use v0.3.1 or later for the network restrictions described here. Check the downloaded file against `SHA256SUMS.txt` on the release page.
 
 ```sh
 # macOS (Apple Silicon)

@@ -36,14 +36,14 @@ pub fn now_epoch_s() -> u64 needs { std.sys.Clock } {
 
 pub fn rand_hex(bytes_len: u64) -> str needs { std.sys.Random } {
     let hex = "0123456789abcdef"
-    let buf: Vec<u8> = std.sys.Random.bytes(bytes_len) ?? Vec.filled(bytes_len, 0u8)
+    let .Ok(buf) = try std.sys.Random.bytes(bytes_len) else { return "" }
     let out = std.bytes.Bytes.with_capacity(bytes_len * 2u64)
     for i in 0..buf.len() {
         let b = buf[i].to_u64()
         out.push_byte(hex.byte((b >> 4u64) & 15u64))
         out.push_byte(hex.byte(b & 15u64))
     }
-    out.to_str() ?? "00000000"
+    out.to_str() ?? ""
 }
 
 pub fn truncate_utf8(s: str, max_bytes: u64) -> str {

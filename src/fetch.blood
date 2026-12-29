@@ -25,10 +25,10 @@ pub const MARGINALIA_MAX_MS: u64 = 3500u64
 const FETCH_CONNECT_MS: u64 = 3000u64
 const FETCH_MAX_MS: u64 = 10000u64
 pub const SERVER_NAME: str = "blood_search"
-pub const SERVER_VERSION: str = "0.3.0"
+pub const SERVER_VERSION: str = "0.3.1"
 /// Wikipedia answers `429` to a generic or missing agent and `200` in ~175 ms to a descriptive
 /// one, so every search upstream introduces itself honestly instead of hiding behind a token.
-pub const DEFAULT_USER_AGENT: str = "blood-search/0.2 (+https://github.com/lkukec22/blood-search)"
+pub const DEFAULT_USER_AGENT: str = "blood-search/0.3.1 (+https://github.com/lkukec22/blood-search)"
 /// Firecrawl is strictly opt-in: empty means skip it and go straight to the direct fetch path.
 const DEFAULT_FIRECRAWL_URL: str = ""
 pub const SNIPPET_MAX: u64 = 240u64
@@ -539,6 +539,11 @@ pub fn is_http_url(raw: str) -> bool {
 
 /// `None` when the URL is a plain public http(s) target; a short reason otherwise.
 pub fn url_problem(raw: str) -> Option<str> {
+    if raw.len() > 8192u64 { return .Some("URL exceeds 8192 bytes") }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 { return .Some("control character in URL") }
+    }
     let Some(rest) = strip_scheme(raw.clone()) else {
         return .Some("only public http:// or https:// URLs are allowed")
     }
@@ -793,7 +798,8 @@ pub fn curl_get_args(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u6
         "-fsSL",
         "--globoff",
         "--compressed",
-        "--proto", "=http,https",
+        "--proto", "=https",
+        "--proto-redir", "=https",
         "--max-redirs", "2",
         "--max-filesize", "5242880",
         "--connect-timeout", secs_text(connect_ms),
@@ -919,10 +925,12 @@ fn cleanup_curl_config(path: str) needs { std.sys.Fs } {
 fn curl_key_config_write(key: str, tmp_dir: str) -> Option<str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     let base = if tmp_dir.is_empty() { "/tmp" } else { tmp_dir }
-    let path = "${base}/blood-search-curl-${std.sys.Process.pid()}-${blood_search.util.rand_hex(8u64)}"
+    let nonce = blood_search.util.rand_hex(16u64)
+    if nonce.is_empty() { return .None }
+    let path = "${base}/blood-search-curl-${std.sys.Process.pid()}-${nonce}"
     let fd = match try std.sys.Fs.open_mode_os(
         std.path.OsPath.from_str(path.clone()),
-        std.sys.OpenHow.ReadWriteCreateTrunc,
+        std.sys.OpenHow.ReadWriteCreateNew,
         384u32,
     ) {
         .Ok(f) => f,
@@ -3291,7 +3299,7 @@ pub fn fetch_x_status(user: str, id: str, requested: str) -> Option<Fetched>
 
 // ---------------------------------------------------------------- fetch_smart
 
-/// Firecrawl is opt-in (only when `BLOOD_SEARCH_FIRECRAWL_URL` is set), then a direct curl +
+/// Firecrawl requires an explicitly trusted loopback service, then a direct curl +
 /// pdftotext path with DNS pinning and manual redirect validation.
 pub fn fetch_smart(url: str, max_chars: u64) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
@@ -3551,8 +3559,10 @@ pub fn firecrawl_scrape(url: str) -> Option<Fetched> needs { std.sys.Env, std.sy
 
 fn scratch_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let base = blood_search.util.env_or("TMPDIR", "/tmp")
-    let dir = "${base}/blood-fetch-${std.sys.Process.pid()}-${blood_search.util.rand_hex(4u64)}"
-    match try std.sys.Fs.make_dir_all(dir.clone()) {
+    let nonce = blood_search.util.rand_hex(16u64)
+    if nonce.is_empty() { return .None }
+    let dir = "${base}/blood-fetch-${std.sys.Process.pid()}-${nonce}"
+    match try std.sys.Fs.create_dir_mode(dir.clone(), 448u32) {
         .Ok(()) => .Some(dir),
         .Err(_) => .None,
     }
@@ -3796,4 +3806,13 @@ fn direct_fetch(url: str) -> Result<Fetched, str> needs { std.sys.Fs, std.sys.En
         return .Ok(Fetched { text: hop.text, final_url: resolved })
     }
     .Err("too many redirects fetching ${url}")
+}
+
+test "scratch storage is private and removed after use" {
+    provide { std.sys.Host } {
+        let Some(dir) = scratch_dir() else { assert false }
+        defer std.sys.Fs.remove_tree(dir.clone())?
+        let info = std.sys.Fs.stat(dir)?
+        assert (info.mode & 511u16) == 448u16
+    }
 }

@@ -92,6 +92,8 @@ test "the disk cache misses, then hits, then expires and cleans up after itself"
         let path = blood_search.cache.entry_path(dir.clone(), key.clone())
         assert path.ends_with("/bs-${key}.cache")
         assert std.sys.Fs.exists(path.clone())?
+        let info = std.sys.Fs.stat(path.clone())?
+        assert (info.mode & 63u16) == 0u16
         let stored = std.sys.Fs.read_text(path.clone())?
         assert stored.starts_with("1000\t${key}\n")
         // One second past the ttl: a miss, and the stale file is gone.

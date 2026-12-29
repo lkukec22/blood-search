@@ -530,6 +530,9 @@ fn call_tool(msg: std.json.Value, id_json: str) -> str
         if query.trim().is_empty() {
             return rpc_error_code(id_json, -32602i64, "Invalid params: query is required")
         }
+        if query.len() > 8192u64 || arg_str(msg, "categories").len() > 512u64 {
+            return rpc_error_code(id_json, -32602i64, "Invalid params: search input too long")
+        }
         let limit = arg_u64(msg, "limit", blood_search.fetch.DEFAULT_LIMIT)
         let text = if name == "search_papers" {
             search_papers(query, limit)
@@ -553,6 +556,9 @@ fn call_tool(msg: std.json.Value, id_json: str) -> str
         let max_chars = if requested < 500u64 { 500u64 } else { requested }
         let offset = arg_u64(msg, "offset", 0u64)
         let find = arg_str(msg, "find")
+        if find.len() > 8192u64 {
+            return rpc_error_code(id_json, -32602i64, "Invalid params: find input too long")
+        }
         let text = blood_search.fetch.fetch_smart_query(target, max_chars, offset, find)
         let failed = text.starts_with("error:")
         return rpc_text(id_json, text, failed)

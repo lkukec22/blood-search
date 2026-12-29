@@ -240,9 +240,9 @@ test "lobsters html stories become external article hits" {
 
 test "search upstreams introduce themselves with a descriptive user agent" {
     // Wikipedia answers 429 to a generic agent and 200 in ~175 ms to this one.
-    assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.2 (+https://github.com/lkukec22/blood-search)"
+    assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.3.1 (+https://github.com/lkukec22/blood-search)"
     assert blood_search.fetch.DEFAULT_USER_AGENT.starts_with("blood-search/")
-    assert blood_search.fetch.SERVER_VERSION == "0.3.0"
+    assert blood_search.fetch.SERVER_VERSION == "0.3.1"
 }
 
 test "fast and scholarly search budgets are pinned" {
@@ -836,6 +836,9 @@ test "curl argument vectors start with -q and isolate proxy and redirects" {
     assert get_args.len() > 0u64
     assert get_args[0u64] == "-q"
     assert get_args.contains("--globoff")
+    assert get_args.contains("--proto-redir")
+    assert get_args.contains("=https")
+    assert !get_args.contains("=http,https")
 
     let post_args = blood_search.fetch.curl_post_json_args(
         "https://example.com/v2/scrape", "{}", "ua"
@@ -1441,4 +1444,12 @@ test "third party recovery is opt in and excludes query strings and fragments" {
         }
     }
     assert !blood_search.fetch.x_oembed_url("https://x.com/jack/status/20?secret#secret").contains("secret")
+}
+
+test "public URLs reject control characters and oversized input before launching helpers" {
+    assert blood_search.fetch.url_problem("https://example.com/a\nb").is_some()
+    assert blood_search.fetch.url_problem("https://example.com/a\tb").is_some()
+    let long_url = "https://example.com/"
+    for _ in 0..8200u64 { long_url.push("a") }
+    assert blood_search.fetch.url_problem(long_url).is_some()
 }
