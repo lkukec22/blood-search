@@ -213,10 +213,7 @@ pub fn daemon_base() -> str needs { std.sys.Env } {
     let no = blood_search.util.env_or("BLOOD_SEARCH_NO_DAEMON", "0")
     if no == "1" || no == "true" { return "" }
     let raw = blood_search.util.env_or("BLOOD_SEARCH_DAEMON_URL", "http://127.0.0.1:8888")
-    let base = raw.trim().clone()
-    let end: u64 = base.len()
-    while end > 0u64 && base.byte(end - 1u64) == 47u8 { end = end - 1u64 }
-    base[0u64..end].clone()
+    blood_search.fetch.local_base(raw)
 }
 
 /// SearXNG-compatible `/search` URL for one proxied request.
@@ -243,9 +240,7 @@ pub fn daemon_search_json(
     let base = daemon_base()
     if base.is_empty() { return .None }
     let url = daemon_request_url(base, query, limit, category, compact)
-    let body = blood_search.fetch.curl_get(
-        url, "application/json", blood_search.fetch.user_agent(), 500u64, 12000u64
-    ) ?? ""
+    let body = blood_search.fetch.daemon_get(url, blood_search.fetch.user_agent()) ?? ""
     if daemon_body_valid(body.clone()) { .Some(body) } else { .None }
 }
 
@@ -442,7 +437,7 @@ fn search_web_schema() -> str {
 }
 
 pub fn tool_schemas_json() -> str {
-    let fetch_schema = "{\"name\":\"fetch_smart\",\"description\":\"Fetch one public page as clean Markdown with direct curl (and pdftotext for PDFs); Firecrawl is optional and only used when BLOOD_SEARCH_FIRECRAWL_URL is set. Private and loopback hosts are refused.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"url\"],\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Public http:// or https:// URL\"},\"max_chars\":{\"type\":\"integer\",\"minimum\":500,\"maximum\":24000,\"default\":12000,\"description\":\"Truncate the Markdown at this many chars\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Byte offset into the page text for paging long documents\"},\"find\":{\"type\":\"string\",\"description\":\"Optional keyword to jump to: up to 3 context windows around case-insensitive matches (falls back to offset when absent)\"}}}}"
+    let fetch_schema = "{\"name\":\"fetch_smart\",\"description\":\"Fetch one public page as clean Markdown with direct curl (and pdftotext for PDFs); Firecrawl is optional and requires an explicitly trusted loopback service. Private and loopback hosts are refused.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"url\"],\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Public http:// or https:// URL\"},\"max_chars\":{\"type\":\"integer\",\"minimum\":500,\"maximum\":24000,\"default\":12000,\"description\":\"Truncate the Markdown at this many chars\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Byte offset into the page text for paging long documents\"},\"find\":{\"type\":\"string\",\"description\":\"Optional keyword to jump to: up to 3 context windows around case-insensitive matches (falls back to offset when absent)\"}}}}"
     std.text.join([
         search_schema("search_papers", "Free paper search across OpenAlex, arXiv, Crossref and EuropePMC in parallel: title, year, citations, authors, journal and exact HTML/PDF/DOI URLs (2.0 s science budget, Crossref 1.4 s)."),
         search_schema("search_blogs", "Free blog search across Hacker News (Algolia), Lobsters, Marginalia, HN comments and Mwmbl in parallel: engineering blogs, discussion threads and exact URLs."),

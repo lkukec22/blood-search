@@ -76,14 +76,14 @@ fn repeat_byte(b: u8, n: u64) -> str {
     out.to_str() ?? ""
 }
 
-test "bind validation allows loopback and RFC1918 and refuses everything else" {
+test "bind validation allows loopback and refuses everything else" {
     assert blood_search.serve.bind_problem("127.0.0.1:8888").is_none()
     assert blood_search.serve.bind_problem("127.1.2.3:1").is_none()
-    assert blood_search.serve.bind_problem("172.18.0.1:8888").is_none()
-    assert blood_search.serve.bind_problem("172.16.0.1:8888").is_none()
-    assert blood_search.serve.bind_problem("172.31.255.254:65535").is_none()
-    assert blood_search.serve.bind_problem("10.0.0.7:80").is_none()
-    assert blood_search.serve.bind_problem("192.168.1.5:8080").is_none()
+    assert blood_search.serve.bind_problem("172.18.0.1:8888").is_some()
+    assert blood_search.serve.bind_problem("172.16.0.1:8888").is_some()
+    assert blood_search.serve.bind_problem("172.31.255.254:65535").is_some()
+    assert blood_search.serve.bind_problem("10.0.0.7:80").is_some()
+    assert blood_search.serve.bind_problem("192.168.1.5:8080").is_some()
     // 0.0.0.0 is every interface: the whole point of the validator is to refuse it.
     let wild = blood_search.serve.bind_problem("0.0.0.0:8888") ?? ""
     assert wild.contains("0.0.0.0")
@@ -107,11 +107,11 @@ test "--bind takes a comma-separated list and rejects the whole list on one bad 
         .Ok(v) => assert v.len() == 1u64,
         .Err(_) => assert false,
     }
-    match blood_search.serve.parse_binds("127.0.0.1:8888, 172.18.0.1:8888") {
+    match blood_search.serve.parse_binds("127.0.0.1:8888, 127.0.0.2:8888") {
         .Ok(v) => {
             assert v.len() == 2u64
             assert v[0u64] == "127.0.0.1:8888"
-            assert v[1u64] == "172.18.0.1:8888"
+            assert v[1u64] == "127.0.0.2:8888"
         },
         .Err(_) => assert false,
     }
@@ -138,30 +138,28 @@ test "a validated bind splits into the address the listener wants" {
     let Some((ip, port)) = blood_search.serve.parse_addr("127.0.0.1:8888") else { assert false }
     assert port == 8888u16
     assert std.text.show(ip) == "127.0.0.1"
-    let Some((private, port2)) = blood_search.serve.parse_addr("172.18.0.1:80") else { assert false }
-    assert port2 == 80u16
-    assert std.text.show(private) == "172.18.0.1"
+    assert blood_search.serve.parse_addr("172.18.0.1:80").is_none()
     assert blood_search.serve.parse_addr("0.0.0.0:8888").is_none()
     assert blood_search.serve.parse_addr("example.com:80").is_none()
 }
 
-test "the Host header validator blocks DNS rebinding but accepts local and private hosts" {
+test "the Host header validator blocks DNS rebinding but accepts loopback hosts" {
     assert blood_search.serve.host_allowed("")
     assert blood_search.serve.host_allowed("localhost")
     assert blood_search.serve.host_allowed("localhost:8888")
-    assert blood_search.serve.host_allowed("host.docker.internal")
-    assert blood_search.serve.host_allowed("host.docker.internal:8888")
-    assert blood_search.serve.host_allowed("HOST.DOCKER.INTERNAL:8888")
+    assert !blood_search.serve.host_allowed("host.docker.internal")
+    assert !blood_search.serve.host_allowed("host.docker.internal:8888")
+    assert !blood_search.serve.host_allowed("HOST.DOCKER.INTERNAL:8888")
     assert !blood_search.serve.host_allowed("host.docker.internal.evil.com")
     assert !blood_search.serve.host_allowed("host.docker.internal.evil.com:8888")
     assert blood_search.serve.host_allowed("127.0.0.1")
     assert blood_search.serve.host_allowed("127.0.0.1:8888")
     assert blood_search.serve.host_allowed("[::1]")
     assert blood_search.serve.host_allowed("[::1]:8888")
-    assert blood_search.serve.host_allowed("10.0.0.7:80")
-    assert blood_search.serve.host_allowed("172.16.0.1")
-    assert blood_search.serve.host_allowed("172.31.255.254:443")
-    assert blood_search.serve.host_allowed("192.168.1.5:8080")
+    assert !blood_search.serve.host_allowed("10.0.0.7:80")
+    assert !blood_search.serve.host_allowed("172.16.0.1")
+    assert !blood_search.serve.host_allowed("172.31.255.254:443")
+    assert !blood_search.serve.host_allowed("192.168.1.5:8080")
     assert !blood_search.serve.host_allowed("evil.com")
     assert !blood_search.serve.host_allowed("evil.com:80")
     assert !blood_search.serve.host_allowed("127.0.0.1.evil.com")
@@ -204,10 +202,10 @@ test "the request line is parsed into method, path, query and Host" {
     assert req.path == "/healthz"
     assert req.query == ""
     assert req.host == "127.0.0.1"
-    let Some(search) = blood_search.serve.parse_request("GET /search?format=json&q=raft HTTP/1.1\r\n\r\n") else { assert false }
+    let Some(search) = blood_search.serve.parse_request("GET /search?format=json&q=raft HTTP/1.1\r\nHost: localhost\r\n\r\n") else { assert false }
     assert search.path == "/search"
     assert search.query == "format=json&q=raft"
-    assert search.host == ""
+    assert search.host == "localhost"
     // A bare newline and a request without headers are both fine.
     let Some(nl) = blood_search.serve.parse_request("GET /healthz HTTP/1.0\n") else { assert false }
     assert nl.path == "/healthz"
@@ -310,12 +308,12 @@ test "the router answers healthz and search and rejects bad hosts, methods and l
         let private = blood_search.serve.route(
             blood_search.serve.Request { method: "GET", path: "/healthz", query: "", host: "192.168.1.2:80" }, cfg, mem
         )
-        assert private.status == 200u16
+        assert private.status == 403u16
         // Docker bridge traffic arrives with host.docker.internal as Host.
         let docker = blood_search.serve.route(
             blood_search.serve.Request { method: "GET", path: "/healthz", query: "", host: "host.docker.internal:8888" }, cfg, mem
         )
-        assert docker.status == 200u16
+        assert docker.status == 403u16
         let docker_evil = blood_search.serve.route(
             blood_search.serve.Request { method: "GET", path: "/healthz", query: "", host: "host.docker.internal.evil.com" }, cfg, mem
         )
@@ -605,6 +603,9 @@ test "the router ignores extra searxng knobs and still answers" {
 }
 
 test "parse_request requires an HTTP/1.x version and a single Host header" {
+    assert blood_search.serve.parse_request("GET /search?q=x HTTP/1.1\r\n\r\n").is_none()
+    assert blood_search.serve.parse_request("GET /search?q=x HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\n\r\n").is_none()
+    assert blood_search.serve.parse_request("GET /search?q=x HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\n\r\n").is_none()
     assert blood_search.serve.parse_request("GET /healthz\r\n\r\n").is_none()
     assert blood_search.serve.parse_request("GET /healthz HTTP/2.0\r\n\r\n").is_none()
     assert blood_search.serve.parse_request("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n\r\n").is_none()

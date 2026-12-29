@@ -57,7 +57,7 @@ pub struct ServeCfg {
 
 // ---------------------------------------------------------------- bind addresses
 
-/// `None` when `host:port` is a loopback or RFC1918 address we are willing to listen on.
+/// `None` when `host:port` is a loopback address we are willing to listen on.
 /// `0.0.0.0`, public addresses, host names and IPv6 literals are refused: this server is a local
 /// service, not an internet-exposed one.
 pub fn bind_problem(spec: str) -> Option<str> {
@@ -80,13 +80,9 @@ pub fn bind_problem(spec: str) -> Option<str> {
         if (std.num.parse_u64(label) ?? 999u64) > 255u64 { return .Some("${host} is not a valid IPv4 address") }
     }
     let a = std.num.parse_u64(labels[0u64].clone()) ?? 999u64
-    let b = std.num.parse_u64(labels[1u64].clone()) ?? 999u64
-    if a == 0u64 { return .Some("0.0.0.0 listens on every interface; bind 127.0.0.1 or a private address instead") }
+    if a == 0u64 { return .Some("0.0.0.0 listens on every interface; bind 127.0.0.1 instead") }
     if a == 127u64 { return .None }
-    if a == 10u64 { return .None }
-    if a == 192u64 && b == 168u64 { return .None }
-    if a == 172u64 && b >= 16u64 && b <= 31u64 { return .None }
-    .Some("${host} is not loopback or a private RFC1918 address")
+    .Some("${host} is not loopback")
 }
 
 /// Every `HOST:PORT` of a comma-separated `--bind` value, each validated.
@@ -175,7 +171,7 @@ fn parse_ipv4_host(host: str) -> Option<(u64, u64, u64, u64)> {
 }
 
 /// DNS-rebinding guard: absent Host is fine (direct router tests); a present Host must be
-/// localhost, host.docker.internal, 127.0.0.1, [::1] or an RFC1918 IPv4 literal, with an optional
+/// localhost, [::1] or a loopback IPv4 literal, with an optional
 /// valid port.
 pub fn host_allowed(host_header: str) -> bool {
     let raw = host_header.trim().clone()
@@ -183,14 +179,9 @@ pub fn host_allowed(host_header: str) -> bool {
     let Some(host) = host_without_port(raw) else { return false }
     let h = blood_search.util.ascii_lower(host.trim().clone())
     if h == "localhost" { return true }
-    if h == "host.docker.internal" { return true }
     if h == "[::1]" { return true }
-    let Some((a, b, c, d)) = parse_ipv4_host(h) else { return false }
-    if a == 127u64 && b == 0u64 && c == 0u64 && d == 1u64 { return true }
-    if a == 10u64 { return true }
-    if a == 172u64 && b >= 16u64 && b <= 31u64 { return true }
-    if a == 192u64 && b == 168u64 { return true }
-    false
+    let Some((a, _, _, _)) = parse_ipv4_host(h) else { return false }
+    a == 127u64
 }
 
 // ---------------------------------------------------------------- request parsing
@@ -301,7 +292,7 @@ pub fn parse_request(raw: str) -> Option<Request> {
     let line = head.trim().clone()
     if line.is_empty() { return .None }
     let parts = line.split(" ")
-    if parts.len() < 3u64 { return .None }
+    if parts.len() != 3u64 { return .None }
     let method = parts[0u64].clone()
     if method.is_empty() { return .None }
     let target = parts[1u64].clone()
@@ -309,7 +300,7 @@ pub fn parse_request(raw: str) -> Option<Request> {
     let version = parts[2u64].trim().clone()
     if !version.starts_with("HTTP/1.") || version.len() != 8u64 { return .None }
     let minor = version.byte(7u64)
-    if minor < 48u8 || minor > 57u8 { return .None }
+    if minor < 48u8 || minor > 49u8 { return .None }
     // Duplicate Host headers are ambiguous and a smuggling/rebinding risk: reject the request.
     if count_header(raw.clone(), "host") > 1u64 { return .None }
     let path = target.clone()
@@ -321,7 +312,12 @@ pub fn parse_request(raw: str) -> Option<Request> {
         },
         .Err(_) => (),
     }
+    // A browser on another origin must not trigger upstream searches.
+    if count_header(raw.clone(), "origin") > 0u64 { return .None }
+    let site = header_value(raw.clone(), "sec-fetch-site")
+    if !site.is_empty() && site != "none" && site != "same-origin" { return .None }
     let host = header_value(raw, "host")
+    if minor == 49u8 && host.trim().is_empty() { return .None }
     .Some(Request { method, path, query, host })
 }
 

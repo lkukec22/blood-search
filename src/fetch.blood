@@ -25,7 +25,7 @@ pub const MARGINALIA_MAX_MS: u64 = 3500u64
 const FETCH_CONNECT_MS: u64 = 3000u64
 const FETCH_MAX_MS: u64 = 10000u64
 pub const SERVER_NAME: str = "blood_search"
-pub const SERVER_VERSION: str = "0.2.0"
+pub const SERVER_VERSION: str = "0.3.0"
 /// Wikipedia answers `429` to a generic or missing agent and `200` in ~175 ms to a descriptive
 /// one, so every search upstream introduces itself honestly instead of hiding behind a token.
 pub const DEFAULT_USER_AGENT: str = "blood-search/0.2 (+https://github.com/lkukec22/blood-search)"
@@ -806,13 +806,15 @@ pub fn curl_get_args(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u6
 }
 
 /// One bounded GET without following redirects (for fixed-host JSON endpoints like FxTwitter/oEmbed).
-pub fn curl_get_no_redir(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u64) -> Option<str> needs { std.sys.Process } {
+fn bounded_get(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u64, local: bool) -> Option<str> needs { std.sys.Process } {
+    let protocol = if local { "=http" } else { "=https" }
     let args: Vec<str> = [
         "-q",
         "-fsS",
         "--globoff",
         "--compressed",
-        "--proto", "=https",
+        "--proto", protocol,
+        "--noproxy", "*",
         "--max-redirs", "0",
         "--max-filesize", "5242880",
         "--connect-timeout", secs_text(connect_ms),
@@ -825,6 +827,14 @@ pub fn curl_get_no_redir(url: str, accept: str, ua: str, connect_ms: u64, max_ms
     let body = curl_capture(args, guard_ns(max_ms)) ?? ""
     if body.trim().is_empty() { return .None }
     .Some(body)
+}
+
+pub fn curl_get_no_redir(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u64) -> Option<str> needs { std.sys.Process } {
+    bounded_get(url, accept, ua, connect_ms, max_ms, false)
+}
+
+pub fn daemon_get(url: str, ua: str) -> Option<str> needs { std.sys.Process } {
+    bounded_get(url, "application/json", ua, 500u64, 12000u64, true)
 }
 
 /// One bounded GET: gzip accepted (StackExchange and GitHub both compress), connect and read
@@ -841,6 +851,7 @@ pub fn curl_post_json_args(url: str, payload: str, ua: str) -> Vec<str> {
     [
         "-q",
         "-fsSL",
+        "--noproxy", "*",
         "--globoff",
         "--compressed",
         "--proto", "=http,https",
@@ -1381,12 +1392,17 @@ pub fn wayback_eligible_error(err: str) -> bool {
     err.contains("HTTP 404") || err.contains("HTTP 410") || err.contains("empty response")
 }
 
-fn wayback_should_try(err: str, target: str) -> bool {
+pub fn shareable_url(target: str) -> bool {
+    !target.contains("?") && !target.contains("#")
+}
+
+pub fn wayback_should_try(err: str, target: str) -> bool needs { std.sys.Env } {
+    if blood_search.util.env_or("BLOOD_SEARCH_WAYBACK", "0") != "1" || !shareable_url(target.clone()) { return false }
     wayback_eligible_error(err) && url_problem(target) is .None
 }
 
 fn wayback_lookup(raw: str) -> str needs { std.sys.Process, std.sys.Env } {
-    let body = curl_get(
+    let body = curl_get_no_redir(
         wayback_available_url(raw),
         "application/json",
         user_agent(),
@@ -2915,7 +2931,7 @@ pub fn x_status_api_url(user: str, id: str) -> str {
 }
 
 pub fn x_oembed_url(requested: str) -> str {
-    "https://publish.twitter.com/oembed?url=${url_encode(requested.trim().clone())}&omit_script=true"
+    "https://publish.twitter.com/oembed?url=${url_encode(strip_query_fragment(requested.trim().clone()))}&omit_script=true"
 }
 
 fn fxtwitter_tweet(json: str) -> Option<std.json.Value> {
@@ -3511,17 +3527,23 @@ fn render_fetch_query(
     "${header}${windows}"
 }
 
-/// POST `/v2/scrape` (markdown only, no maxAge so the local cache is never bypassed blindly).
+/// Accept only an explicit numeric loopback endpoint. Rebuild the port in decimal.
+pub fn local_base(raw: str) -> str {
+    let base = raw.trim().clone()
+    let prefix = "http://127.0.0.1:"
+    if !base.starts_with(prefix.clone()) { return "" }
+    let end = if base.ends_with("/") { base.len() - 1u64 } else { base.len() }
+    let digits = base[prefix.len()..end].clone()
+    if digits.is_empty() || digits.len() > 5u64 || !blood_search.util.is_digits(digits.clone()) { return "" }
+    let port = std.num.parse_u64(digits) ?? 0u64
+    if port == 0u64 || port > 65535u64 { return "" }
+    "${prefix}${port}"
+}
+
 pub fn firecrawl_scrape(url: str) -> Option<Fetched> needs { std.sys.Env, std.sys.Process } {
-    let base = blood_search.util.env_or("BLOOD_SEARCH_FIRECRAWL_URL", DEFAULT_FIRECRAWL_URL)
-    if base.is_empty() { return .None }
-    let low = blood_search.util.ascii_lower(base.clone())
-    if !(low.starts_with("http://") || low.starts_with("https://")) { return .None }
-    if base.contains(" ") || base.contains("\t") { return .None }
-    let trimmed = base.clone()
-    while trimmed.len() > 8u64 && trimmed.ends_with("/") {
-        trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
-    }
+    if !shareable_url(url.clone()) || blood_search.util.env_or("BLOOD_SEARCH_TRUST_FIRECRAWL", "0") != "1" { return .None }
+    let trimmed = local_base(blood_search.util.env_or("BLOOD_SEARCH_FIRECRAWL_URL", DEFAULT_FIRECRAWL_URL))
+    if trimmed.is_empty() { return .None }
     let payload = "{\"url\":${json_str(url.clone())},\"formats\":[\"markdown\"]}"
     let raw = curl_post_json("${trimmed}/v2/scrape", payload) ?? ""
     parse_firecrawl(raw, url.clone())

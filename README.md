@@ -29,15 +29,15 @@ blood-search mcp
 - **Rare-context escape hatch:** `--cat=rare` (or the `search_rare` MCP tool) fans out over Internet Archive texts, HN comments, HAL theses, Mwmbl small web, LessWrong and Marginalia to escape mid-tail AI slop.
 - **Clean ranking & dedup:** Weighted RRF (`k = 20`) + BM25F scoring, English suffix stemming, freshness bonus on tech/AI queries, popularity/official-docs boosts, query-biased sentence snippets, URL canonicalization, near-duplicate clustering (trigram Jaccard), and a 3-per-host cap. SEO-slop and unreliable hosts (content farms, ResearchGate, Academia.edu, Scribd) are downranked.
 - **Two-stage hydration:** Top-K results get their snippets upgraded from the live page (disable with `--no-hydrate` or `BLOOD_SEARCH_NO_HYDRATE=1`).
-- **Dead links recovered:** `fetch` and `fetch_smart` automatically fall back to the Wayback Machine on 404, 410 or empty bodies.
+- **Dead links recovered:** `fetch` and `fetch_smart` support optional recovery through the Wayback Machine on 404, 410 or empty bodies.
 - **X/Twitter without auth:** `fetch` recognizes X/Twitter status URLs (`x.com`, `twitter.com`, `fxtwitter.com`, `vxtwitter.com`, `fixupx.com`) and renders the post as Markdown from FxTwitter JSON, falling back to Twitter's public oEmbed endpoint.
-- **Safe by default:** `serve` binds loopback or private RFC1918 only; `fetch` blocks private/loopback/reserved IPs (with DNS pinning, redirect checks, and `curl --globoff`).
+- **Safe by default:** `serve` binds IPv4 loopback only; `fetch` blocks private/loopback/reserved IPs (with DNS pinning, redirect checks, and `curl --globoff`).
 
 ## Install
 
 **Requirements:** `curl` (required), `getent` (Linux) or `dscacheutil` (macOS, built-in) for `fetch` DNS checks, and optional `pdftotext` (`poppler-utils`) for PDFs.
 
-**Download prebuilt binary:**
+**Download prebuilt binary:** Use v0.3.0 or later for the network restrictions described here. Check the downloaded file against `SHA256SUMS.txt` on the release page.
 
 ```sh
 # macOS (Apple Silicon)
@@ -75,7 +75,7 @@ blood-search fetch https://x.com/jack/status/20
 blood-search fetch https://twitter.com/jack/status/20 --max-chars=4000
 ```
 
-`fetch` recovers dead links through the Wayback Machine on 404, 410 or empty bodies. For X/Twitter status URLs it tries FxTwitter JSON first (author, text, media, quote, poll and article sections) and falls back to `publish.twitter.com/oEmbed` when FxTwitter fails. Profiles, searches and non-status X URLs are rejected rather than fetched.
+With `BLOOD_SEARCH_WAYBACK=1`, `fetch` recovers dead links through the Wayback Machine on 404, 410 or empty bodies. For X/Twitter status URLs it tries FxTwitter JSON first (author, text, media, quote, poll and article sections) and falls back to `publish.twitter.com/oEmbed` when FxTwitter fails. Profiles, searches and non-status X URLs are rejected rather than fetched.
 
 See [examples/](examples/) for a runnable CLI tour (`examples/basic_search.sh`) and MCP/daemon snippets.
 
@@ -114,7 +114,7 @@ Exposes 6 tools over stdio JSON-RPC 2.0: `search_web`, `search_papers`, `search_
 curl -s "http://127.0.0.1:8888/search?format=json&q=raft&categories=it&limit=10"
 ```
 
-Using Docker (e.g. local Firecrawl)? Bind your Docker bridge IP alongside loopback (`--bind 127.0.0.1:8888,172.17.0.1:8888`), add `--add-host=host.docker.internal:host-gateway` on Linux, and set `SEARXNG_ENDPOINT=http://host.docker.internal:8888`. Firecrawl is completely optional and never required.
+The daemon accepts loopback connections only. Run clients in the same network namespace. LAN and Docker bridge binds are refused. See [security and privacy](SECURITY.md).
 
 ## Commands
 
@@ -135,7 +135,7 @@ Using Docker (e.g. local Firecrawl)? Bind your Docker bridge IP alongside loopba
 | `--no-hydrate` | Skip two-stage top-K snippet hydration. |
 | `--max-chars=N` | Maximum characters for `fetch`, 500-24000 (default 12000). |
 | `--find=TERM` | Jump to up to 3 context windows around matches in `fetch`. |
-| `--bind=ADDR[,ADDR]` | Loopback or private RFC1918 address(es) for `serve` (default `127.0.0.1:8888`). |
+| `--bind=ADDR[,ADDR]` | IPv4 loopback address(es) for `serve` (default `127.0.0.1:8888`). |
 
 ## Configuration
 
@@ -145,10 +145,12 @@ Using Docker (e.g. local Firecrawl)? Bind your Docker bridge IP alongside loopba
 | `EXA_API_KEY` / `BLOOD_SEARCH_EXA_KEY` | unset | Optional Exa key for higher limits (sent via a private `0600` curl config, never in URL/argv) |
 | `BLOOD_SEARCH_CACHE_DIR` | `~/.cache/blood-search` | Disk cache (10 min TTL, 256 files) & per-engine circuit-breaker state |
 | `BLOOD_SEARCH_NO_CACHE` | unset | Set `1` to bypass all caches and breakers |
-| `BLOOD_SEARCH_DAEMON_URL` | `http://127.0.0.1:8888` | Running `serve` daemon to proxy/coalesce through |
+| `BLOOD_SEARCH_DAEMON_URL` | `http://127.0.0.1:8888` | Local daemon at `http://127.0.0.1:PORT` |
 | `BLOOD_SEARCH_NO_DAEMON` | unset | Set `1` to never proxy search requests through a daemon |
 | `BLOOD_SEARCH_NO_HYDRATE` | unset | Set `1` to disable two-stage top-K snippet hydration |
-| `BLOOD_SEARCH_FIRECRAWL_URL` | unset | Optional local Firecrawl endpoint for `fetch_smart` |
+| `BLOOD_SEARCH_FIRECRAWL_URL` | unset | Local scraper at `http://127.0.0.1:PORT` |
+| `BLOOD_SEARCH_TRUST_FIRECRAWL` | unset | Set to `1` only for an isolated local scraper that enforces its own DNS and redirect policy. |
+| `BLOOD_SEARCH_WAYBACK` | unset | Set to `1` to send failed public URLs to archive.org. URLs with queries or fragments skip both services. |
 | `BLOOD_SEARCH_SERVE_WORKERS` | `8` | HTTP worker threads (max `32`) |
 | `BLOOD_SEARCH_USER_AGENT` | `blood-search/0.2 (...)` | Custom User-Agent header |
 | `TMPDIR` | `/tmp` | Scratch directory for `fetch` |
@@ -196,7 +198,7 @@ Quality across 24 real queries is tracked with `python3 bench/eval_quality.py --
 - **Exa free tier:** Exa MCP is rate-limited without a key and automatically cools down for 60 s, falling back to the keyless sources.
 - **Cold latency:** Parallel fan-out is slower cold than a local SearXNG cache (see Benchmarks); repeated queries hit the 0.2 ms cache and hydration can be disabled with `--no-hydrate`.
 - **X/Twitter scope:** Only public status URLs are supported (no profiles, timelines, search, DMs, or protected accounts). Output depends on FxTwitter or oEmbed availability and omits media bytes.
-- **No daemon auth or TLS:** `serve` is meant for loopback or private networks only; it has no authentication, TLS, or multi-tenant isolation. Do not expose it to the public internet.
+- **No daemon auth or TLS:** `serve` accepts loopback connections only; it has no authentication, TLS, or multi-tenant isolation. Do not expose it to the public internet.
 - **Local state:** Cache and circuit-breaker files live under `~/.cache/blood-search`; clear them or set `BLOOD_SEARCH_NO_CACHE=1` if results look stale.
 - **Fetch constraints:** Requires `curl`, plus `getent`/`dscacheutil` for DNS checks; PDFs need `pdftotext`. Private, loopback and reserved IPs are blocked by design.
 - **Ranking heuristics:** Dedup, slop downranking and host caps are tuned for developer/agent queries and can drop useful duplicate-host pages; `--limit` is capped at 40.

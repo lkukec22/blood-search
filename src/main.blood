@@ -8,7 +8,7 @@ namespace blood_search
 //   blood-search mcp
 //   blood-search --help | --version
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 const DEFAULT_BIND: str = "127.0.0.1:8888"
 
 pub fn usage_text() -> str {
@@ -36,14 +36,14 @@ pub fn usage_text() -> str {
         "  --limit N              Distinct sites to return, 1-40 (default 20, Markdown caps at 15).",
         "  --max-chars N          Maximum characters for fetch, 500-24000 (default 12000).",
         "  --find TERM            Jump to up to 3 context windows around matches in fetch.",
-        "  --bind ADDR[,ADDR]     Loopback or private RFC1918 HOST:PORT addresses (default ${DEFAULT_BIND}).",
+        "  --bind ADDR[,ADDR]     Loopback IPv4 HOST:PORT addresses (default ${DEFAULT_BIND}).",
         "  --no-hydrate           Skip two-stage top-K snippet hydration (also BLOOD_SEARCH_NO_HYDRATE=1).",
         "",
         "Prerequisites:",
         "  curl                   Required for search and fetch.",
         "  getent                 Required on Linux for fetch DNS/SSRF checks.",
         "  pdftotext              Optional (poppler-utils) for PDF pages in fetch.",
-        "  Firecrawl              Optional, never a dependency; only used when BLOOD_SEARCH_FIRECRAWL_URL is set.",
+        "  Firecrawl              Optional, never a dependency; requires a trusted loopback service.",
         "",
         "Exa MCP:",
         "  Enabled by default via Exa's public free MCP (https://mcp.exa.ai/mcp) with an automatic",
@@ -57,7 +57,9 @@ pub fn usage_text() -> str {
         "  BLOOD_SEARCH_EXA            Exa MCP upstream: enabled by default (1), 0 or false disables it.",
         "  BLOOD_SEARCH_EXA_KEY        Optional Exa API key (overrides EXA_API_KEY; never logged).",
         "  EXA_API_KEY                 Optional Exa API key for higher limits.",
-        "  BLOOD_SEARCH_FIRECRAWL_URL  Optional Firecrawl base URL (empty/disabled by default; not a dependency).",
+        "  BLOOD_SEARCH_FIRECRAWL_URL  http://127.0.0.1:PORT (disabled by default).",
+        "  BLOOD_SEARCH_TRUST_FIRECRAWL  Set to 1 only for a trusted local scraper with network isolation.",
+        "  BLOOD_SEARCH_WAYBACK        Set to 1 to share dead public links with archive.org.",
         "  BLOOD_SEARCH_USER_AGENT     User-Agent every upstream sees.",
         "  BLOOD_SEARCH_SERVE_WORKERS  serve worker threads (default 8, max 32).",
         "  BLOOD_SEARCH_DAEMON_URL     Running serve daemon to proxy/coalesce through (default http://127.0.0.1:8888).",
