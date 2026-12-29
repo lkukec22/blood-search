@@ -2818,6 +2818,439 @@ pub fn hydrate_page(url: str, ua: str, max_ms: u64) -> str needs { std.sys.Proce
     blood_search.util.truncate_utf8(clean, 65536u64)
 }
 
+// ---------------------------------------------------------------- X/Twitter status
+
+const X_FETCH_CONNECT_MS: u64 = 2500u64;
+const X_FETCH_MAX_MS: u64 = 6000u64;
+
+fn x_status_host(host: str) -> bool {
+    let h = strip_trailing_dots(blood_search.util.ascii_lower(host.trim().clone()))
+    h == "x.com" || h == "www.x.com" || h == "mobile.x.com"
+        || h == "twitter.com" || h == "www.twitter.com" || h == "mobile.twitter.com"
+        || h == "fxtwitter.com" || h == "www.fxtwitter.com"
+        || h == "vxtwitter.com" || h == "www.vxtwitter.com"
+        || h == "fixupx.com" || h == "www.fixupx.com"
+}
+
+fn x_path_segments(path: str) -> Vec<str> {
+    let segs = path.split("/")
+    let out: Vec<str> = Vec.new()
+    for i in 0..segs.len() {
+        let s = segs[i].trim().clone()
+        if !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+/// Parse an X/Twitter status URL into `(user, status_id)`; `None` for profiles, search and
+/// non-X hosts. `/i/web/status/<id>` and `/i/status/<id>` both yield user `i`.
+pub fn parse_x_status_url(raw: str) -> Option<(str, str)> {
+    let Some(rest) = strip_scheme(raw.clone()) else { return .None }
+    let authority = authority_of(rest.clone())
+    if authority.is_empty() || authority.contains("@") { return .None }
+    if !x_status_host(authority) { return .None }
+    let path_full = rest[authority.len()..].clone()
+    let (path, _) = split_path_suffix(path_full)
+    let segs = x_path_segments(path)
+    if segs.len() < 3u64 { return .None }
+    let first = segs[0u64].clone()
+    if first == "." || first == ".." { return .None }
+    if blood_search.util.ascii_lower(first.clone()) == "i" {
+        if segs.len() >= 4u64
+            && blood_search.util.ascii_lower(segs[1u64].clone()) == "web"
+            && blood_search.util.ascii_lower(segs[2u64].clone()) == "status" {
+            let id = segs[3u64].clone()
+            if !blood_search.util.is_digits(id.clone()) { return .None }
+            return .Some(("i", id))
+        }
+        if blood_search.util.ascii_lower(segs[1u64].clone()) == "status" {
+            let id = segs[2u64].clone()
+            if !blood_search.util.is_digits(id.clone()) { return .None }
+            return .Some(("i", id))
+        }
+        return .None
+    }
+    let kind = blood_search.util.ascii_lower(segs[1u64].clone())
+    if kind != "status" && kind != "statuses" { return .None }
+    let id = segs[2u64].clone()
+    if !blood_search.util.is_digits(id.clone()) { return .None }
+    .Some((first, id))
+}
+
+pub fn x_canonical_url(handle: str, id: str) -> str {
+    let h = handle.trim().clone()
+    let use_h = if h.is_empty() { "i" } else { h }
+    "https://x.com/${use_h}/status/${id.trim().clone()}"
+}
+
+fn x_api_user(user: str) -> str {
+    let low = blood_search.util.ascii_lower(user.trim().clone())
+    if low == "i" || low == "i/web" { "i" } else { user.trim().clone() }
+}
+
+pub fn x_status_api_url(user: str, id: str) -> str {
+    "https://api.fxtwitter.com/${x_api_user(user.clone())}/status/${id.trim().clone()}"
+}
+
+pub fn x_oembed_url(requested: str) -> str {
+    "https://publish.twitter.com/oembed?url=${url_encode(requested.trim().clone())}&omit_script=true"
+}
+
+fn fxtwitter_tweet(json: str) -> Option<std.json.Value> {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return .None }
+    match v.get_view("code") {
+        .Some(c) => {
+            let code = c.as_u64() ?? 200u64
+            if code != 200u64 { return .None }
+        },
+        .None => (),
+    }
+    let .Some(tweet) = v.get_view("tweet") else { return .None }
+    .Some(tweet.to_owned())
+}
+
+pub fn fxtwitter_canonical(json: str, fallback_user: str, fallback_id: str) -> str {
+    let Some(tweet) = fxtwitter_tweet(json) else { return "" }
+    let handle = match tweet.get_view("author") {
+        .Some(a) => blood_search.util.json_str_at(a, "screen_name"),
+        .None => "",
+    }
+    let id = blood_search.util.json_str_at(tweet, "id")
+    let h = if handle.trim().is_empty() { fallback_user } else { handle }
+    let i = if id.trim().is_empty() { fallback_id } else { id }
+    x_canonical_url(h, i)
+}
+
+fn article_blocks_text(content: std.json.Value) -> str {
+    let out: Vec<str> = Vec.new()
+    match content.get_view("blocks") {
+        .Some(blocks) => {
+            let i: u64 = 0u64
+            while i < blocks.len() {
+                let Some(b) = blocks.at_view(i) else { break }
+                i = i + 1u64
+                let t = blood_search.util.json_str_at(b, "text")
+                if !t.trim().is_empty() { out.push(sanitize_multiline(t)) }
+            }
+        },
+        .None => {
+            let t = blood_search.util.json_str_at(content, "text")
+            if !t.trim().is_empty() { out.push(sanitize_multiline(t)) }
+        },
+    }
+    std.text.join(out, "\n\n")
+}
+
+fn article_body_text(article: std.json.Value) -> str {
+    match article.get_view("content") {
+        .Some(c) => match c {
+            std.json.Value.Str { value } => sanitize_multiline(value),
+            _ => article_blocks_text(c),
+        },
+        .None => {
+            let alt = blood_search.util.json_str_at(article, "body")
+            if alt.trim().is_empty() { "" } else { sanitize_multiline(alt) }
+        },
+    }
+}
+
+fn append_media_list(mut lines: Vec<str>, list: std.json.Value, default_kind: str) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let Some(m) = list.at_view(i) else { break }
+        i = i + 1u64
+        let url = blood_search.util.json_str_at(m, "url")
+        if url.trim().is_empty() { continue }
+        let kind = blood_search.util.json_str_at(m, "type")
+        let label = if kind.trim().is_empty() { default_kind } else { kind }
+        lines.push("- ${sanitize_text(label)}: ${sanitize_text(url)}")
+        let alt = blood_search.util.json_str_at(m, "altText")
+        let alt2 = if alt.trim().is_empty() {
+            blood_search.util.json_str_at(m, "alt_text")
+        } else {
+            alt
+        }
+        if !alt2.trim().is_empty() {
+            lines.push("  alt: ${sanitize_text(alt2)}")
+        }
+    }
+}
+
+fn fxtwitter_media_lines(tweet: std.json.Value) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let .Some(media) = tweet.get_view("media") else { return lines }
+    match media.get_view("all") {
+        .Some(all) => append_media_list(mut lines, all, "media"),
+        .None => {
+            match media.get_view("photos") {
+                .Some(photos) => append_media_list(mut lines, photos, "photo"),
+                .None => (),
+            }
+            match media.get_view("videos") {
+                .Some(videos) => append_media_list(mut lines, videos, "video"),
+                .None => (),
+            }
+        },
+    }
+    lines
+}
+
+fn fxtwitter_quote_section(tweet: std.json.Value) -> str {
+    let .Some(q) = tweet.get_view("quote") else { return "" }
+    let qtext = blood_search.util.json_str_at(q, "text")
+    let qhandle = match q.get_view("author") {
+        .Some(a) => blood_search.util.json_str_at(a, "screen_name"),
+        .None => "",
+    }
+    let qname = match q.get_view("author") {
+        .Some(a) => blood_search.util.json_str_at(a, "name"),
+        .None => "",
+    }
+    let qid = blood_search.util.json_str_at(q, "id")
+    if qhandle.trim().is_empty() && qname.trim().is_empty() && qtext.trim().is_empty() {
+        return ""
+    }
+    let qurl = x_canonical_url(qhandle.clone(), qid);
+    let name = if qname.trim().is_empty() { qhandle.clone() } else { qname };
+    let lines: Vec<str> = Vec.new()
+    lines.push("## Quoted post")
+    lines.push("> **${sanitize_text(name)}** (@${sanitize_text(qhandle)}) · ${sanitize_text(qurl)}")
+    if !qtext.trim().is_empty() {
+        lines.push(">")
+        let qlines = sanitize_multiline(qtext.trim().clone()).split("\n")
+        for i in 0..qlines.len() {
+            lines.push("> ${qlines[i]}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn fxtwitter_article_section(tweet: std.json.Value) -> str {
+    let .Some(article) = tweet.get_view("article") else { return "" }
+    let title = blood_search.util.json_str_at(article, "title")
+    let preview = blood_search.util.json_str_at(article, "preview_text")
+    let preview2 = if preview.trim().is_empty() {
+        blood_search.util.json_str_at(article, "description")
+    } else {
+        preview
+    }
+    let body = article_body_text(article)
+    if title.trim().is_empty() && preview2.trim().is_empty() && body.trim().is_empty() {
+        return ""
+    }
+    let lines: Vec<str> = Vec.new()
+    lines.push("## Article")
+    if !title.trim().is_empty() { lines.push("### ${sanitize_text(title)}") }
+    if !preview2.trim().is_empty() { lines.push(sanitize_multiline(preview2.trim().clone())) }
+    if !body.trim().is_empty() && body.trim().clone() != preview2.trim().clone() {
+        lines.push(body)
+    }
+    std.text.join(lines, "\n")
+}
+
+fn fxtwitter_poll_section(tweet: std.json.Value) -> str {
+    let .Some(poll) = tweet.get_view("poll") else { return "" }
+    let lines: Vec<str> = Vec.new()
+    match poll.get_view("choices") {
+        .Some(choices) => {
+            let i: u64 = 0u64
+            while i < choices.len() {
+                let Some(c) = choices.at_view(i) else { break }
+                i = i + 1u64
+                let label = blood_search.util.json_str_at(c, "label")
+                if label.trim().is_empty() { continue }
+                let count = u64_field(c, "count")
+                lines.push("- ${sanitize_text(label)} (${count} votes)")
+            }
+        },
+        .None => (),
+    }
+    let total = u64_field(poll, "total_votes")
+    if !lines.is_empty() || total > 0u64 {
+        lines.push("total_votes: ${total}")
+        let out: Vec<str> = Vec.new()
+        out.push("## Poll")
+        for i in 0..lines.len() { out.push(lines[i].clone()) }
+        return std.text.join(out, "\n")
+    }
+    ""
+}
+
+/// Render a FxTwitter JSON envelope into clean Markdown: author header, canonical X URL and
+/// timestamp, post text, X Article body, quoted post, media with alt text, poll and engagement.
+pub fn render_fxtwitter(json: str, fallback_user: str, fallback_id: str) -> Option<str> {
+    let Some(tweet) = fxtwitter_tweet(json) else { return .None }
+    let author = tweet.get_view("author")
+    let raw_handle = match author {
+        .Some(a) => blood_search.util.json_str_at(a, "screen_name"),
+        .None => "",
+    }
+    let raw_name = match author {
+        .Some(a) => blood_search.util.json_str_at(a, "name"),
+        .None => "",
+    }
+    let handle = if raw_handle.trim().is_empty() { fallback_user.clone() } else { raw_handle }
+    let name = if raw_name.trim().is_empty() { handle.clone() } else { raw_name }
+    let raw_id = blood_search.util.json_str_at(tweet, "id")
+    let id = if raw_id.trim().is_empty() { fallback_id.clone() } else { raw_id }
+    let text = blood_search.util.json_str_at(tweet, "text")
+    if handle.trim().is_empty() && name.trim().is_empty() && text.trim().is_empty() {
+        return .None
+    }
+    let canonical = x_canonical_url(handle.clone(), id);
+    let sections: Vec<str> = Vec.new()
+
+    let main: Vec<str> = Vec.new()
+    main.push("# ${sanitize_text(name)} (@${sanitize_text(handle)})")
+    main.push("")
+    main.push("url: ${canonical}")
+    let created = blood_search.util.json_str_at(tweet, "created_at")
+    if !created.trim().is_empty() { main.push("posted: ${sanitize_text(created)}") }
+    let replying = blood_search.util.json_str_at(tweet, "replying_to")
+    if !replying.trim().is_empty() { main.push("replying_to: @${sanitize_text(replying)}") }
+    if !text.trim().is_empty() {
+        main.push("")
+        main.push(sanitize_multiline(text.trim().clone()))
+    }
+    sections.push(std.text.join(main, "\n"))
+
+    let article = fxtwitter_article_section(tweet.clone())
+    if !article.is_empty() { sections.push(article) }
+
+    let quote = fxtwitter_quote_section(tweet.clone())
+    if !quote.is_empty() { sections.push(quote) }
+
+    let media_lines = fxtwitter_media_lines(tweet.clone())
+    if !media_lines.is_empty() {
+        let mlines: Vec<str> = Vec.new()
+        mlines.push("## Media")
+        for i in 0..media_lines.len() { mlines.push(media_lines[i].clone()) }
+        sections.push(std.text.join(mlines, "\n"))
+    }
+
+    let poll = fxtwitter_poll_section(tweet.clone())
+    if !poll.is_empty() { sections.push(poll) }
+
+    let replies = u64_field(tweet.clone(), "replies")
+    let retweets = u64_field(tweet.clone(), "retweets")
+    let likes = u64_field(tweet.clone(), "likes")
+    let bookmarks = u64_field(tweet.clone(), "bookmarks")
+    let views = u64_field(tweet, "views")
+    sections.push(meta_line([
+        "replies: ${replies}",
+        "reposts: ${retweets}",
+        "likes: ${likes}",
+        "bookmarks: ${bookmarks}",
+        "views: ${views}",
+    ]))
+    .Some(sanitize_multiline(std.text.join(sections, "\n\n")))
+}
+
+fn em_dash_text() -> str {
+    let out = std.bytes.Bytes.with_capacity(3u64)
+    out.push_byte(226u8)
+    out.push_byte(128u8)
+    out.push_byte(148u8)
+    out.to_str() ?? ""
+}
+
+fn cut_at_oembed_attribution(s: str) -> str {
+    let cut = s.clone()
+    let markers: Vec<str> = ["&mdash;", "&#8212;", em_dash_text()]
+    for i in 0..markers.len() {
+        match try cut.find(markers[i].clone()) {
+            .Ok(pos) => {
+                if pos < cut.len() { cut = cut[0u64..pos].clone() }
+            },
+            .Err(_) => (),
+        }
+    }
+    cut
+}
+
+fn oembed_text(html: str) -> str {
+    let inner = match text_between(html.clone(), "<p", "</p>") {
+        .Some(chunk) => match try chunk.find(">") {
+            .Ok(i) => chunk[(i + 1u64)..].clone(),
+            .Err(_) => chunk,
+        },
+        .None => html,
+    }
+    let cut = cut_at_oembed_attribution(inner)
+    let once = strip_tags(cut)
+    let decoded = decode_entities(once)
+    let twice = strip_tags(decoded)
+    let fixed = twice.replace(em_dash_text(), " - ")
+    collapse_ws(sanitize_multiline(fixed))
+}
+
+fn handle_from_author_url(author_url: str, fallback: str) -> str {
+    let trimmed = author_url.trim().clone()
+    let no_suffix = strip_query_fragment(trimmed)
+    let end = no_suffix.len()
+    while end > 0u64 && no_suffix.byte(end - 1u64) == 47u8 { end = end - 1u64 }
+    let clean = no_suffix[0u64..end].clone()
+    let seg = match last_slash(clean) {
+        .Some(i) => clean[(i + 1u64)..].clone(),
+        .None => "",
+    }
+    if seg.is_empty() || seg.contains(":") || seg.contains("@") { fallback.trim().clone() } else { seg }
+}
+
+/// Render the publish.twitter.com oEmbed JSON envelope (author plus stripped post text).
+pub fn render_oembed(json: str, fallback_user: str, fallback_id: str) -> Option<str> {
+    let .Ok(v) = try std.json.Value.parse(json.trim()) else { return .None }
+    let author_name = blood_search.util.json_str_at(v, "author_name")
+    let author_url = blood_search.util.json_str_at(v, "author_url")
+    let html = blood_search.util.json_str_at(v, "html")
+    if author_name.trim().is_empty() && html.trim().is_empty() { return .None }
+    let handle = handle_from_author_url(author_url, fallback_user)
+    let url_raw = blood_search.util.json_str_at(v, "url")
+    let url = if url_raw.trim().is_empty() {
+        x_canonical_url(handle.clone(), fallback_id)
+    } else {
+        url_raw.trim().clone()
+    }
+    let name = if author_name.trim().is_empty() { handle.clone() } else { author_name }
+    let text = oembed_text(html)
+    let lines: Vec<str> = Vec.new()
+    lines.push("# ${sanitize_text(name)} (@${sanitize_text(handle)})")
+    lines.push("")
+    lines.push("url: ${sanitize_text(url)}")
+    if !text.is_empty() {
+        lines.push("")
+        lines.push(text)
+    }
+    .Some(sanitize_multiline(std.text.join(lines, "\n")))
+}
+
+/// Fetch one X/Twitter status through FxTwitter first, then the public oEmbed fallback.
+pub fn fetch_x_status(user: str, id: str, requested: str) -> Option<Fetched>
+    needs { std.sys.Process, std.sys.Env } {
+    let ua = user_agent()
+    let api_url = x_status_api_url(user.clone(), id.clone())
+    if curl_get(api_url, "application/json", ua.clone(), X_FETCH_CONNECT_MS, X_FETCH_MAX_MS) is .Some(body) {
+        match render_fxtwitter(body.clone(), user.clone(), id.clone()) {
+            .Some(md) => {
+                let canonical = fxtwitter_canonical(body, user, id)
+                let final_url = if canonical.is_empty() { requested.trim().clone() } else { canonical }
+                return .Some(Fetched { text: md, final_url })
+            },
+            .None => (),
+        }
+    }
+    let oembed = x_oembed_url(requested.clone())
+    if curl_get(oembed, "application/json", ua, X_FETCH_CONNECT_MS, X_FETCH_MAX_MS) is .Some(body) {
+        match render_oembed(body, user, id) {
+            .Some(md) => {
+                return .Some(Fetched { text: md, final_url: requested.trim().clone() })
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
 // ---------------------------------------------------------------- fetch_smart
 
 /// Firecrawl is opt-in (only when `BLOOD_SEARCH_FIRECRAWL_URL` is set), then a direct curl +
@@ -2854,6 +3287,17 @@ pub fn fetch_smart_query(url: str, max_chars: u64, offset: u64, find: str) -> st
         },
         .None => {
             if resolve_url_target(target.clone()) is .Err(why) { return "error: ${why}" }
+            if parse_x_status_url(target.clone()) is .Some(xref) {
+                match fetch_x_status(xref.0, xref.1, target.clone()) {
+                    .Some(f) => {
+                        text = f.text.clone()
+                        final_url = f.final_url.clone()
+                        blood_search.cache.put("fetch_smart", target.clone(), text.clone())
+                        return render_fetch_query(target, final_url, text, cap, offset, find, wayback_url)
+                    },
+                    .None => return "error: could not fetch X/Twitter status (fxtwitter and oembed both failed)",
+                }
+            }
             let fetched: Result<Fetched, str> = match firecrawl_scrape(target.clone()) {
                 .Some(f) => Result.Ok(f),
                 .None => direct_fetch(target.clone()),

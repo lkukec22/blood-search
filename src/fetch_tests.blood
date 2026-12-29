@@ -1246,3 +1246,176 @@ test "wayback availability JSON parses closest snapshot and eligibility rules" {
     assert !blood_search.fetch.wayback_eligible_error("HTTP 500 fetching https://example.com/x")
     assert !blood_search.fetch.wayback_eligible_error("curl failed fetching https://example.com/x")
 }
+
+// ---------------------------------------------------------------- X/Twitter status support
+
+test "x status url parser accepts hosts, path forms and ignores query and media suffixes" {
+    match blood_search.fetch.parse_x_status_url("https://x.com/jack/status/20") {
+        .Some(v) => { assert v.0 == "jack"; assert v.1 == "20" },
+        .None => assert false,
+    }
+    match blood_search.fetch.parse_x_status_url("https://twitter.com/jack/status/20?s=20&t=abc") {
+        .Some(v) => { assert v.0 == "jack"; assert v.1 == "20" },
+        .None => assert false,
+    }
+    match blood_search.fetch.parse_x_status_url("https://mobile.x.com/jack/status/20/photo/1") {
+        .Some(v) => { assert v.0 == "jack"; assert v.1 == "20" },
+        .None => assert false,
+    }
+    match blood_search.fetch.parse_x_status_url("https://x.com/jack/statuses/20") {
+        .Some(v) => { assert v.0 == "jack"; assert v.1 == "20" },
+        .None => assert false,
+    }
+    match blood_search.fetch.parse_x_status_url("https://www.twitter.com/jack/status/20/video/1") {
+        .Some(v) => { assert v.0 == "jack"; assert v.1 == "20" },
+        .None => assert false,
+    }
+    match blood_search.fetch.parse_x_status_url("https://x.com/i/web/status/20") {
+        .Some(v) => { assert v.0 == "i"; assert v.1 == "20" },
+        .None => assert false,
+    }
+    match blood_search.fetch.parse_x_status_url("https://x.com/i/status/20") {
+        .Some(v) => { assert v.0 == "i"; assert v.1 == "20" },
+        .None => assert false,
+    }
+    match blood_search.fetch.parse_x_status_url("https://fxtwitter.com/jack/status/20") {
+        .Some(v) => { assert v.0 == "jack"; assert v.1 == "20" },
+        .None => assert false,
+    }
+    match blood_search.fetch.parse_x_status_url("https://vxtwitter.com/jack/status/20") {
+        .Some(v) => { assert v.0 == "jack"; assert v.1 == "20" },
+        .None => assert false,
+    }
+    match blood_search.fetch.parse_x_status_url("https://fixupx.com/jack/status/20") {
+        .Some(v) => { assert v.0 == "jack"; assert v.1 == "20" },
+        .None => assert false,
+    }
+    match blood_search.fetch.parse_x_status_url("HTTPS://WWW.X.COM/jack/status/20") {
+        .Some(v) => { assert v.0 == "jack"; assert v.1 == "20" },
+        .None => assert false,
+    }
+}
+
+test "x status url parser rejects profiles, search and non-X hosts" {
+    assert blood_search.fetch.parse_x_status_url("https://x.com/home").is_none()
+    assert blood_search.fetch.parse_x_status_url("https://x.com/jack").is_none()
+    assert blood_search.fetch.parse_x_status_url("https://x.com/search?q=raft").is_none()
+    assert blood_search.fetch.parse_x_status_url("https://x.com/jack/status/abc").is_none()
+    assert blood_search.fetch.parse_x_status_url("https://x.com/jack/status/").is_none()
+    assert blood_search.fetch.parse_x_status_url("https://x.com/i/web/status/abc").is_none()
+    assert blood_search.fetch.parse_x_status_url("https://x.com/i/raft/status/20").is_none()
+    assert blood_search.fetch.parse_x_status_url("https://evil-x.com/a/status/1").is_none()
+    assert blood_search.fetch.parse_x_status_url("https://x.com.evil.com/jack/status/20").is_none()
+    assert blood_search.fetch.parse_x_status_url("https://example.com/jack/status/20").is_none()
+    assert blood_search.fetch.parse_x_status_url("file:///etc/passwd").is_none()
+    assert blood_search.fetch.parse_x_status_url("not a url").is_none()
+}
+
+test "fx api url maps i and i/web to the /i/status form" {
+    assert blood_search.fetch.x_status_api_url("jack", "20")
+        == "https://api.fxtwitter.com/jack/status/20"
+    assert blood_search.fetch.x_status_api_url("i", "20")
+        == "https://api.fxtwitter.com/i/status/20"
+    assert blood_search.fetch.x_status_api_url("i/web", "20")
+        == "https://api.fxtwitter.com/i/status/20"
+}
+
+test "fxtwitter normal post renders heading, canonical url, timestamp and engagement" {
+    let json = r#"
+{"code":200,"message":"OK","tweet":{
+ "id":"123","url":"https://x.com/ada/status/123",
+ "text":"Raft is easier when you test it.","created_at":"Mon Jan 02 03:04:05 +0000 2023",
+ "author":{"screen_name":"ada","name":"Ada Lovelace"},
+ "replies":2,"retweets":5,"likes":42,"bookmarks":7,"views":1000,
+ "replying_to":null,"quote":null,"media":null,"article":null,"poll":null
+}}
+"#
+    let md = blood_search.fetch.render_fxtwitter(json, "ada", "123") ?? ""
+    assert md.contains("# Ada Lovelace (@ada)")
+    assert md.contains("url: https://x.com/ada/status/123")
+    assert md.contains("posted: Mon Jan 02 03:04:05 +0000 2023")
+    assert md.contains("Raft is easier when you test it.")
+    assert md.contains("replies: 2")
+    assert md.contains("reposts: 5")
+    assert md.contains("likes: 42")
+    assert md.contains("bookmarks: 7")
+    assert md.contains("views: 1000")
+    assert !md.contains("## Quoted post")
+    assert !md.contains("## Media")
+    assert !md.contains("## Article")
+    assert !md.contains("## Poll")
+}
+
+test "fxtwitter renders quote, media alt text, article body and poll" {
+    let json = r#"
+{"code":200,"message":"OK","tweet":{
+ "id":"555","url":"https://x.com/ada/status/555",
+ "text":"Main post text.","created_at":"Tue Feb 03 04:05:06 +0000 2024",
+ "author":{"screen_name":"ada","name":"Ada Lovelace"},
+ "replies":1,"retweets":2,"likes":3,"bookmarks":4,"views":5,"replying_to":"grace",
+ "quote":{
+   "id":"444","text":"Quoted post text.",
+   "author":{"screen_name":"bob","name":"Bob Builder"}
+ },
+ "media":{"all":[
+   {"type":"photo","url":"https://pbs.twimg.com/media/one.jpg","altText":"A system diagram"},
+   {"type":"video","url":"https://video.twimg.com/clip.mp4"}
+ ]},
+ "article":{"title":"Consensus Notes","preview_text":"A short preview.",
+   "content":{"blocks":[{"text":"First body paragraph."},{"text":"Second body paragraph."}]}},
+ "poll":{"total_votes":15,"choices":[
+   {"label":"Yes","count":10},{"label":"No","count":5}
+ ]}
+}}
+"#
+    let md = blood_search.fetch.render_fxtwitter(json, "ada", "555") ?? ""
+    assert md.contains("replying_to: @grace")
+    assert md.contains("## Quoted post")
+    assert md.contains("Bob Builder")
+    assert md.contains("@bob")
+    assert md.contains("Quoted post text.")
+    assert md.contains("https://x.com/bob/status/444")
+    assert md.contains("## Media")
+    assert md.contains("https://pbs.twimg.com/media/one.jpg")
+    assert md.contains("alt: A system diagram")
+    assert md.contains("https://video.twimg.com/clip.mp4")
+    assert md.contains("## Article")
+    assert md.contains("Consensus Notes")
+    assert md.contains("A short preview.")
+    assert md.contains("First body paragraph.")
+    assert md.contains("Second body paragraph.")
+    assert md.contains("## Poll")
+    assert md.contains("- Yes (10 votes)")
+    assert md.contains("- No (5 votes)")
+    assert md.contains("total_votes: 15")
+}
+
+test "fxtwitter article accepts string content and invalid envelopes are rejected" {
+    let json = r#"
+{"code":200,"tweet":{"id":"7","text":"Body plus article.","author":{"screen_name":"ada","name":"Ada"},
+ "article":{"title":"Long Form","content":"Article body as a string."},"media":null,"quote":null}}
+"#
+    let md = blood_search.fetch.render_fxtwitter(json, "ada", "7") ?? ""
+    assert md.contains("### Long Form")
+    assert md.contains("Article body as a string.")
+    assert blood_search.fetch.render_fxtwitter("not json", "ada", "7").is_none()
+    assert blood_search.fetch.render_fxtwitter("{\"code\":404,\"message\":\"NOT_FOUND\"}", "ada", "7").is_none()
+    assert blood_search.fetch.render_fxtwitter("{\"code\":200}", "ada", "7").is_none()
+}
+
+test "oembed fallback renders author and stripped text without attribution tail" {
+    let json = r#"
+{"url":"https://x.com/jack/status/20","author_name":"jack","author_url":"https://x.com/jack",
+ "html":"\u003Cblockquote class=\"twitter-tweet\"\u003E\u003Cp lang=\"en\" dir=\"ltr\"\u003Ejust setting up my twttr\u003C\/p\u003E&mdash; jack (@jack) \u003Ca href=\"https://x.com/jack/status/20?ref_src=twsrc%5Etfw\"\u003EMarch 21, 2006\u003C\/a\u003E\u003C\/blockquote\u003E",
+ "type":"rich","provider_name":"X"}
+"#
+    let md = blood_search.fetch.render_oembed(json, "i", "20") ?? ""
+    assert md.contains("# jack (@jack)")
+    assert md.contains("url: https://x.com/jack/status/20")
+    assert md.contains("just setting up my twttr")
+    assert !md.contains("March 21, 2006")
+    assert !md.contains("&mdash;")
+    assert !md.contains("blockquote")
+    assert blood_search.fetch.render_oembed("nope", "i", "20").is_none()
+    assert blood_search.fetch.render_oembed("{}", "i", "20").is_none()
+}
