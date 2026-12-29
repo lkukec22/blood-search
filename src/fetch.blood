@@ -805,6 +805,28 @@ pub fn curl_get_args(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u6
     ]
 }
 
+/// One bounded GET without following redirects (for fixed-host JSON endpoints like FxTwitter/oEmbed).
+pub fn curl_get_no_redir(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u64) -> Option<str> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-q",
+        "-fsS",
+        "--globoff",
+        "--compressed",
+        "--proto", "=https",
+        "--max-redirs", "0",
+        "--max-filesize", "5242880",
+        "--connect-timeout", secs_text(connect_ms),
+        "--max-time", secs_text(max_ms),
+        "-H", "User-Agent: ${ua}",
+        "-H", "Accept: ${accept}",
+        "--",
+        url.clone(),
+    ]
+    let body = curl_capture(args, guard_ns(max_ms)) ?? ""
+    if body.trim().is_empty() { return .None }
+    .Some(body)
+}
+
 /// One bounded GET: gzip accepted (StackExchange and GitHub both compress), connect and read
 /// budgets tight. `None` on timeout, HTTP error or offline.
 pub fn curl_get(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u64) -> Option<str> needs { std.sys.Process } {
@@ -3229,7 +3251,7 @@ pub fn fetch_x_status(user: str, id: str, requested: str) -> Option<Fetched>
     needs { std.sys.Process, std.sys.Env } {
     let ua = user_agent()
     let api_url = x_status_api_url(user.clone(), id.clone())
-    if curl_get(api_url, "application/json", ua.clone(), X_FETCH_CONNECT_MS, X_FETCH_MAX_MS) is .Some(body) {
+    if curl_get_no_redir(api_url, "application/json", ua.clone(), X_FETCH_CONNECT_MS, X_FETCH_MAX_MS) is .Some(body) {
         match render_fxtwitter(body.clone(), user.clone(), id.clone()) {
             .Some(md) => {
                 let canonical = fxtwitter_canonical(body, user, id)
@@ -3240,7 +3262,7 @@ pub fn fetch_x_status(user: str, id: str, requested: str) -> Option<Fetched>
         }
     }
     let oembed = x_oembed_url(requested.clone())
-    if curl_get(oembed, "application/json", ua, X_FETCH_CONNECT_MS, X_FETCH_MAX_MS) is .Some(body) {
+    if curl_get_no_redir(oembed, "application/json", ua, X_FETCH_CONNECT_MS, X_FETCH_MAX_MS) is .Some(body) {
         match render_oembed(body, user, id) {
             .Some(md) => {
                 return .Some(Fetched { text: md, final_url: requested.trim().clone() })
