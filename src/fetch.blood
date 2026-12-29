@@ -14,14 +14,14 @@ pub const HTTP_TIMEOUT_NS: u64 = 17_000_000_000u64
 pub const FAST_SEARCH_TIMEOUT_S: u64 = 3u64
 /// Science waits a little longer: Crossref and journal APIs are slower and more variable.
 pub const SCIENCE_SEARCH_TIMEOUT_S: u64 = 4u64
-/// 1.5 s to connect and 2.5 s end to end for the fast engines: no sluggish upstream can drag the
-/// tail latency of a whole fan-out along.
-pub const SEARCH_CONNECT_MS: u64 = 1500u64
-pub const FAST_SEARCH_MAX_MS: u64 = 2500u64
-/// The slower scholarly sources keep the wider 3.5 s ceiling.
-pub const SEARCH_MAX_MS: u64 = 3500u64
-/// Marginalia is often rate-limited, so it gets a 2 s budget.
-pub const MARGINALIA_MAX_MS: u64 = 2000u64
+/// 2.0 s to connect and 3.5 s end to end for the fast engines: healthy engines that occasionally
+/// take ~2.5 s under parallel swarm load must not silently drop.
+pub const SEARCH_CONNECT_MS: u64 = 2000u64
+pub const FAST_SEARCH_MAX_MS: u64 = 3500u64
+/// The slower scholarly sources keep the wider 4.0 s ceiling.
+pub const SEARCH_MAX_MS: u64 = 4000u64
+/// Marginalia is often rate-limited, so it gets the full fast budget.
+pub const MARGINALIA_MAX_MS: u64 = 3500u64
 const FETCH_CONNECT_MS: u64 = 3000u64
 const FETCH_MAX_MS: u64 = 10000u64
 pub const SERVER_NAME: str = "blood_search"
@@ -39,7 +39,7 @@ pub const SNIPPET_SOURCE_MAX: u64 = 1200u64
 pub const EXA_MCP_BASE: str = "https://mcp.exa.ai/mcp"
 pub const EXA_ACCEPT: str = "application/json, text/event-stream"
 /// Exa's fast neural search answers in ~350-450 ms; 1.8 s leaves room for a busy host.
-pub const EXA_BUDGET_MS: u64 = 1800u64
+pub const EXA_BUDGET_MS: u64 = 2500u64
 const HEADER_READ_CAP: u64 = 65536u64
 const PDF_TEXT_CAP: u64 = 524288u64
 const MAX_PDF_BYTES: u64 = 10485760u64
@@ -1372,7 +1372,7 @@ fn hn_primary_url(h: std.json.Value) -> str {
 const LOBSTERS_ANCHOR: str = "<a class=\"u-url\" href=\""
 const LOBSTERS_STORY: str = "<li id=\"story_"
 
-fn last_index_of(s: str, needle: str) -> Option<u64> {
+pub fn last_index_of(s: str, needle: str) -> Option<u64> {
     let found: Option<u64> = .None
     let at: u64 = 0u64
     while at < s.len() {
@@ -2392,7 +2392,7 @@ pub fn exa_payload_with(raw_q: str, site: str) -> str {
         "site:${site} ${raw_q}"
     }
     let q_json = json_str(exa_q)
-    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${q_json},\"numResults\":5,\"objective\":${q_json}}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${q_json},\"numResults\":10,\"objective\":${q_json}}}}"
 }
 
 /// Legacy Exa cooldown helpers delegate to the generalized per-engine breaker for `"exa"`.
@@ -2721,6 +2721,53 @@ pub fn fan_out(upstreams: Vec<Upstream>, ua: str, tmp_dir: str) -> Vec<Option<st
 /// `BLOOD_SEARCH_USER_AGENT` overrides the descriptive default every upstream sees.
 pub fn user_agent() -> str needs { std.sys.Env } {
     blood_search.util.env_or("BLOOD_SEARCH_USER_AGENT", DEFAULT_USER_AGENT)
+}
+
+// ---------------------------------------------------------------- snippet hydration
+
+/// Argument vector for a DNS-pinned, tightly capped GET to stdout (snippet hydration).
+pub fn curl_hydrate_args(url: str, host: str, port: u64, ip: str, ua: str, max_ms: u64) -> Vec<str> {
+    let resolve_arg = if ip.contains(":") {
+        "${host}:${port}:[${ip}]"
+    } else {
+        "${host}:${port}:${ip}"
+    }
+    [
+        "-q",
+        "-fsSL",
+        "--globoff",
+        "--noproxy", "*",
+        "--compressed",
+        "--proto", "=http,https",
+        "--proto-redir", "=http,https",
+        "--max-redirs", "0",
+        "--connect-timeout", "0.4",
+        "--max-time", secs_text(max_ms),
+        "--max-filesize", "2097152",
+        "-H", "User-Agent: ${ua}",
+        "-H", "Accept: text/html,application/xhtml+xml,text/plain;q=0.9",
+        "--resolve", resolve_arg,
+        "--",
+        url.clone(),
+    ]
+}
+
+/// Fetch up to 64 KB of one public page under a tight 900 ms cap, reusing the SSRF guard and DNS
+/// pinning. Any refusal, timeout or failure yields "" so hydration can never fail a search.
+pub fn hydrate_page(url: str, ua: str, max_ms: u64) -> str needs { std.sys.Process } {
+    if url_problem(url.clone()) is .Some(_) { return "" }
+    let (host, port, ip) = match resolve_url_target(url.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    let cap_ms = std.num.clamp(max_ms, 200u64, 900u64)
+    let body = curl_capture(
+        curl_hydrate_args(url.clone(), host, port, ip, ua, cap_ms), guard_ns(cap_ms)
+    ) ?? ""
+    if body.trim().is_empty() { return "" }
+    let raw = if looks_like_html(body.clone()) { html_to_text(body) } else { body }
+    let clean = sanitize_multiline(raw)
+    blood_search.util.truncate_utf8(clean, 65536u64)
 }
 
 // ---------------------------------------------------------------- fetch_smart

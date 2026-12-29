@@ -164,49 +164,209 @@ pub fn write_line(reply: str) needs { std.sys.Stdio } {
 /// OpenAlex + arXiv + Crossref + EuropePMC: preprints, journals and clinical literature at once.
 pub fn search_papers(query: str, limit: u64) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if tool_fast_path("search_papers", query.clone(), limit, "science", blood_search.sources.hydrate_enabled()) is .Some(text) {
+        return text
+    }
     blood_search.sources.search_tool("search_papers", query, limit, "science")
 }
 
 /// Hacker News (Algolia) + Lobsters + Marginalia: engineering blogs and discussion threads.
 pub fn search_blogs(query: str, limit: u64) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if tool_fast_path("search_blogs", query.clone(), limit, "blogs", blood_search.sources.hydrate_enabled()) is .Some(text) {
+        return text
+    }
     blood_search.sources.search_tool("search_blogs", query, limit, "blogs")
 }
 
 /// GitHub repositories and issues, StackOverflow, MDN, crates.io, npm, Unix SE and ArchWiki.
 pub fn search_code(query: str, limit: u64) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if tool_fast_path("search_code", query.clone(), limit, "it", blood_search.sources.hydrate_enabled()) is .Some(text) {
+        return text
+    }
     blood_search.sources.search_tool("search_code", query, limit, "it")
 }
 
 /// The general fan-out: seven fast engines merged into distinct sites (arXiv stays in `science`).
 pub fn search_web(query: str, limit: u64, categories: str) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if tool_fast_path("search_web", query.clone(), limit, categories.clone(), blood_search.sources.hydrate_enabled()) is .Some(text) {
+        return text
+    }
     blood_search.sources.search_tool("search_web", query, limit, categories)
+}
+
+// ---------------------------------------------------------------- daemon coalescing proxy
+
+/// Base URL of the running `serve` daemon, or "" when disabled by `BLOOD_SEARCH_NO_DAEMON=1`.
+pub fn daemon_base() -> str needs { std.sys.Env } {
+    let no = blood_search.util.env_or("BLOOD_SEARCH_NO_DAEMON", "0")
+    if no == "1" || no == "true" { return "" }
+    let raw = blood_search.util.env_or("BLOOD_SEARCH_DAEMON_URL", "http://127.0.0.1:8888")
+    let base = raw.trim().clone()
+    let end: u64 = base.len()
+    while end > 0u64 && base.byte(end - 1u64) == 47u8 { end = end - 1u64 }
+    base[0u64..end].clone()
+}
+
+/// SearXNG-compatible `/search` URL for one proxied request.
+pub fn daemon_request_url(base: str, query: str, limit: u64, category: str, compact: bool) -> str {
+    let cat = blood_search.sources.normalize_category(category)
+    let n = blood_search.sources.clamp_wire_limit(limit)
+    let compact_s = if compact { "1" } else { "0" }
+    "${base}/search?format=json&q=${blood_search.fetch.url_encode(query)}&categories=${blood_search.fetch.url_encode(cat)}&limit=${n}&compact=${compact_s}"
+}
+
+/// True when a daemon body is a JSON search envelope with a `results` array and no `error` key.
+pub fn daemon_body_valid(body: str) -> bool {
+    if !body.trim().starts_with("{") { return false }
+    let .Ok(v) = try std.json.Value.parse(body.trim()) else { return false }
+    if v.get_view("error").is_some() { return false }
+    v.get_view("results").is_some()
+}
+
+/// Proxy one search through the running daemon; `None` means unreachable/invalid so callers fall
+/// back seamlessly to local fan-out.
+pub fn daemon_search_json(
+    query: str, limit: u64, category: str, compact: bool
+) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let base = daemon_base()
+    if base.is_empty() { return .None }
+    let url = daemon_request_url(base, query, limit, category, compact)
+    let body = blood_search.fetch.curl_get(
+        url, "application/json", blood_search.fetch.user_agent(), 500u64, 12000u64
+    ) ?? ""
+    if daemon_body_valid(body.clone()) { .Some(body) } else { .None }
+}
+
+fn json_array_join(v: std.json.Value) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in 0..v.len() {
+        let Some(item) = v.at_view(i) else { break }
+        let s = item.as_str() ?? ""
+        if !s.is_empty() { parts.push(s.clone()) }
+    }
+    std.text.join(parts, ",")
+}
+
+/// Render a daemon wire JSON body into the same Markdown shape as local MCP tools.
+pub fn render_daemon_tool(name: str, query: str, body: str) -> Option<str> {
+    let .Ok(v) = try std.json.Value.parse(body.trim()) else { return .None }
+    let Some(results) = v.get_view("results") else { return .None }
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    for i in 0..results.len() {
+        let Some(r) = results.at_view(i) else { break }
+        let url = blood_search.util.json_str_at(r, "url")
+        if url.trim().is_empty() { continue }
+        let engine = blood_search.util.json_str_at(r, "engine")
+        let engines = match r.get_view("engines") {
+            .Some(list) => json_array_join(list.clone()),
+            .None => "",
+        }
+        let meta = if engines.contains(",") { engines.clone() } else { "" }
+        hits.push(blood_search.fetch.SearchHit {
+            source: if engine.is_empty() { "daemon" } else { engine.clone() },
+            title: blood_search.util.json_str_at(r, "title"),
+            meta,
+            snippet: blood_search.util.json_str_at(r, "content"),
+            urls: [url],
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+    let notes: Vec<str> = Vec.new()
+    match v.get_view("unresponsive_engines") {
+        .Some(un) => {
+            let joined = json_array_join(un.clone())
+            if !joined.is_empty() { notes.push("unavailable: ${joined}") }
+        },
+        .None => (),
+    }
+    match v.get_view("notes") {
+        .Some(ns) => {
+            for i in 0..ns.len() {
+                let Some(item) = ns.at_view(i) else { break }
+                let n = item.as_str() ?? ""
+                if !n.is_empty() { notes.push(n.clone()) }
+            }
+        },
+        .None => (),
+    }
+    .Some(blood_search.fetch.render_hits(name, query, hits, notes))
+}
+
+/// Local disk-cache hit first, then the running daemon (shared RAM cache + single-flight), else
+/// `None` so the caller runs the local fan-out.
+pub fn tool_fast_path(
+    name: str, query: str, limit: u64, category: str, hydrate: bool
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let n = blood_search.fetch.clamp_limit(limit)
+    let cat = blood_search.sources.normalize_category(category.clone())
+    let exa_enabled = blood_search.fetch.exa_enabled()
+    let cache_cat = blood_search.sources.exa_variant_category(cat.clone(), exa_enabled)
+    let cache_key = blood_search.cache.variant_key(name, query.trim().clone(), cache_cat, n, false)
+    let cache_dir = blood_search.cache.dir_path() ?? ""
+    if !cache_dir.is_empty() {
+        if blood_search.cache.lookup_in(
+            cache_dir.clone(), cache_key.clone(), blood_search.util.now_epoch_s()
+        ) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    if !hydrate { return .None }
+    let Some(body) = daemon_search_json(query.clone(), n, category, false) else { return .None }
+    render_daemon_tool(name, query, body)
+}
+
+/// CLI `search --json` fast path: disk cache, then daemon, then local fan-out.
+pub fn search_wire_json_cli(
+    query: str, limit: u64, category: str, compact: bool, cache_dir: str, hydrate: bool
+) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let exa_enabled = blood_search.fetch.exa_enabled()
+    let (cat, n, key) = blood_search.sources.wire_key_parts(
+        query.clone(), category.clone(), limit, compact, exa_enabled
+    )
+    let now_s = blood_search.util.now_epoch_s()
+    if !cache_dir.is_empty() {
+        if blood_search.cache.lookup_in(cache_dir.clone(), key, now_s) is .Some(hit) {
+            return hit
+        }
+    }
+    if hydrate {
+        if daemon_search_json(query.clone(), n, cat, compact) is .Some(body) {
+            return body
+        }
+    }
+    search_wire_json_in_hydrate(query, limit, category, compact, cache_dir, hydrate)
 }
 
 // ---------------------------------------------------------------- SearXNG-compatible fan-out
 
 /// The unified `/search?format=json` answer: category routing, canonical dedup, host diversity
 /// and the compact wire format, cached on disk under a key that covers every knob.
-pub fn search_wire_json_in(query: str, limit: u64, category: str, compact: bool, cache_dir: str) -> str
+/// `search_wire_json_in` with an explicit snippet-hydration switch.
+pub fn search_wire_json_in_hydrate(
+    query: str, limit: u64, category: str, compact: bool, cache_dir: str, hydrate: bool
+) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    search_wire_json_ua(
+    search_wire_json_ua_hydrate(
         query, limit, category, compact, cache_dir, blood_search.fetch.user_agent(),
-        blood_search.fetch.exa_enabled(), blood_search.fetch.exa_api_key()
+        blood_search.fetch.exa_enabled(), blood_search.fetch.exa_api_key(), hydrate
     )
 }
 
-/// `search_wire_json_in` with the user agent and Exa settings already resolved, so a worker thread
-/// that may not read the environment can still answer a request.
-pub fn search_wire_json_ua(
+/// `search_wire_json_in_hydrate` with the user agent and Exa settings already resolved, so a
+/// worker thread that may not read the environment can still answer a request.
+pub fn search_wire_json_ua_hydrate(
     query: str, limit: u64, category: str, compact: bool, cache_dir: str, ua: str,
-    exa_enabled: bool, exa_key: str
+    exa_enabled: bool, exa_key: str, hydrate: bool
 ) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let tmp_dir = blood_search.util.env_or("TMPDIR", "/tmp")
-    search_wire_json_ua_res(
-        query, limit, category, compact, cache_dir, ua, exa_enabled, exa_key, tmp_dir
+    search_wire_json_ua_res_hydrate(
+        query, limit, category, compact, cache_dir, ua, exa_enabled, exa_key, tmp_dir, hydrate
     ).0
 }
 
@@ -215,6 +375,17 @@ pub fn search_wire_json_ua(
 pub fn search_wire_json_ua_res(
     query: str, limit: u64, category: str, compact: bool, cache_dir: str, ua: str,
     exa_enabled: bool, exa_key: str, tmp_dir: str
+) -> (str, bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    search_wire_json_ua_res_hydrate(
+        query, limit, category, compact, cache_dir, ua, exa_enabled, exa_key, tmp_dir, true
+    )
+}
+
+/// `search_wire_json_ua_res` with an explicit snippet-hydration switch.
+pub fn search_wire_json_ua_res_hydrate(
+    query: str, limit: u64, category: str, compact: bool, cache_dir: str, ua: str,
+    exa_enabled: bool, exa_key: str, tmp_dir: str, hydrate: bool
 ) -> (str, bool)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let (cat, n, key) = blood_search.sources.wire_key_parts(
@@ -227,8 +398,8 @@ pub fn search_wire_json_ua_res(
             .None => (),
         }
     }
-    let res = blood_search.sources.collect_wire_result_in(
-        query, n, cat, compact, ua, cache_dir.clone(), exa_enabled, exa_key, tmp_dir
+    let res = blood_search.sources.collect_wire_result_in_hydrate(
+        query, n, cat, compact, ua, cache_dir.clone(), exa_enabled, exa_key, tmp_dir, hydrate
     )
     let cacheable = wire_result_cacheable(res.failed_all, res.degraded, res.json.clone())
     let out = finish_wire_json(cache_dir, key, now_s, res)

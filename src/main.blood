@@ -37,6 +37,7 @@ pub fn usage_text() -> str {
         "  --max-chars N          Maximum characters for fetch, 500-24000 (default 12000).",
         "  --find TERM            Jump to up to 3 context windows around matches in fetch.",
         "  --bind ADDR[,ADDR]     Loopback or private RFC1918 HOST:PORT addresses (default ${DEFAULT_BIND}).",
+        "  --no-hydrate           Skip two-stage top-K snippet hydration (also BLOOD_SEARCH_NO_HYDRATE=1).",
         "",
         "Prerequisites:",
         "  curl                   Required for search and fetch.",
@@ -59,6 +60,9 @@ pub fn usage_text() -> str {
         "  BLOOD_SEARCH_FIRECRAWL_URL  Optional Firecrawl base URL (empty/disabled by default; not a dependency).",
         "  BLOOD_SEARCH_USER_AGENT     User-Agent every upstream sees.",
         "  BLOOD_SEARCH_SERVE_WORKERS  serve worker threads (default 8, max 32).",
+        "  BLOOD_SEARCH_DAEMON_URL     Running serve daemon to proxy/coalesce through (default http://127.0.0.1:8888).",
+        "  BLOOD_SEARCH_NO_DAEMON=1    Never proxy search requests through a daemon.",
+        "  BLOOD_SEARCH_NO_HYDRATE=1   Disable two-stage top-K snippet hydration.",
         "  TMPDIR                      Temporary directory for fetch scratch files (default /tmp).",
     ], "\n")
 }
@@ -82,6 +86,7 @@ pub struct SearchArgs {
     pub compact: bool,
     pub category: str,
     pub limit: u64,
+    pub hydrate: bool = true,
 }
 
 /// Parse `[search] <query> [--json|--compact|--cat=CAT|--limit=N]`.
@@ -91,12 +96,15 @@ pub fn parse_search_args(args: Vec<str>) -> Result<SearchArgs, str> {
     let compact: bool = false
     let category: str = "general"
     let limit: u64 = blood_search.sources.WIRE_DEFAULT_LIMIT
+    let hydrate: bool = true
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i].clone()
         i = i + 1u64
         if a == "--json" {
             json = true
+        } else if a == "--no-hydrate" {
+            hydrate = false
         } else if a == "--compact" {
             compact = true
             json = true
@@ -135,6 +143,7 @@ pub fn parse_search_args(args: Vec<str>) -> Result<SearchArgs, str> {
         compact,
         category,
         limit,
+        hydrate,
     })
 }
 
@@ -255,12 +264,20 @@ pub fn search_is_cached(p: SearchArgs) -> bool needs { std.sys.Env, std.sys.Fs, 
 pub fn search_text(p: SearchArgs) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let n = clamp_limit(p.limit)
+    let hydrate = p.hydrate && blood_search.sources.hydrate_enabled()
     if p.json {
         let dir = blood_search.cache.dir_path() ?? ""
-        return blood_search.rpc.search_wire_json_in(p.query, n, p.category, p.compact, dir)
+        return blood_search.rpc.search_wire_json_cli(
+            p.query, n, p.category, p.compact, dir, hydrate
+        )
     }
     let cap = std.num.min(n, blood_search.fetch.MAX_LIMIT)
-    blood_search.sources.search_tool("search_web", p.query, cap, p.category)
+    if blood_search.rpc.tool_fast_path(
+        "search_web", p.query.clone(), cap, p.category.clone(), hydrate
+    ) is .Some(text) {
+        return text
+    }
+    blood_search.sources.search_tool_hydrate("search_web", p.query, cap, p.category, hydrate)
 }
 
 fn out(text: str) needs { std.sys.Stdio } {

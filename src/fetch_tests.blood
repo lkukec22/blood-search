@@ -246,13 +246,13 @@ test "search upstreams introduce themselves with a descriptive user agent" {
 }
 
 test "fast and scholarly search budgets are pinned" {
-    assert blood_search.fetch.FAST_SEARCH_MAX_MS == 2500u64
-    assert blood_search.fetch.SEARCH_CONNECT_MS == 1500u64
+    assert blood_search.fetch.FAST_SEARCH_MAX_MS == 3500u64
+    assert blood_search.fetch.SEARCH_CONNECT_MS == 2000u64
     assert blood_search.fetch.FAST_SEARCH_TIMEOUT_S == 3u64
     assert blood_search.fetch.SCIENCE_SEARCH_TIMEOUT_S == 4u64
-    assert blood_search.fetch.SEARCH_MAX_MS == 3500u64
-    assert blood_search.fetch.secs_text(blood_search.fetch.SEARCH_CONNECT_MS) == "1.5"
-    assert blood_search.fetch.secs_text(blood_search.fetch.FAST_SEARCH_MAX_MS) == "2.5"
+    assert blood_search.fetch.SEARCH_MAX_MS == 4000u64
+    assert blood_search.fetch.secs_text(blood_search.fetch.SEARCH_CONNECT_MS) == "2.0"
+    assert blood_search.fetch.secs_text(blood_search.fetch.FAST_SEARCH_MAX_MS) == "3.5"
 }
 
 test "marginalia results become personal blog hits with exact URLs" {
@@ -527,7 +527,7 @@ test "search_wire_json_in serves a cached searxng body without any fan-out" {
         let body = "{\"query\":\"raft\",\"results\":[],\"unresponsive_engines\":[]}"
         blood_search.cache.store_in(dir.clone(), key.clone(), body.clone(), blood_search.util.now_epoch_s())
         // A cache hit costs no network at all and returns the stored envelope unchanged.
-        assert blood_search.rpc.search_wire_json_in("raft", 20u64, "general", false, dir.clone()) == body
+        assert blood_search.rpc.search_wire_json_in_hydrate("raft", 20u64, "general", false, dir.clone(), true) == body
         assert blood_search.cache.lookup_in(dir, key, blood_search.util.now_epoch_s()) == .Some(body)
     }
 }
@@ -1127,7 +1127,7 @@ test "Exa URL, key header config, payload, enable switch and 60-second cooldown 
     assert !cfg.contains("\"x-api-key: abc\"")
     let payload = blood_search.fetch.exa_payload_with("raft \"consensus\"", "")
     assert payload.contains("\"name\":\"web_search_exa\"")
-    assert payload.contains("\"numResults\":5")
+    assert payload.contains("\"numResults\":10")
     assert payload.contains("\"query\":\"raft \\\"consensus\\\"\"")
     assert payload.contains("\"objective\":\"raft \\\"consensus\\\"\"")
     assert !payload.contains("includeDomains")

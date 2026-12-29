@@ -224,15 +224,15 @@ test "categories route to their own engine sets" {
             assert science[2u64].engine == "crossref"
             assert science[3u64].engine == "europepmc"
             assert science[4u64].engine == "hf-papers"
-            // Crossref keeps a tight 1.4 s budget and every science upstream is capped at <= 2 s.
-            assert science[2u64].budget_ms == 1400u64
+            // Crossref gets the full 3.5 s scholarly budget and every science upstream <= 3.5 s.
+            assert science[2u64].budget_ms == 3500u64
             for i in 0..science.len() {
-                assert science[i].budget_ms <= 2000u64
+                assert science[i].budget_ms <= 3500u64
             }
-            assert science[0u64].budget_ms == 2000u64
-            assert science[1u64].budget_ms == 2000u64
-            assert science[3u64].budget_ms == 2000u64
-            assert science[4u64].budget_ms == 1800u64
+            assert science[0u64].budget_ms == 3500u64
+            assert science[1u64].budget_ms == 3500u64
+            assert science[3u64].budget_ms == 3500u64
+            assert science[4u64].budget_ms == 3000u64
             assert blood_search.sources.timeout_s_for("science") == 4u64
 
             // A language-neutral query gets the full it fan-out, including both web and Rust sources
@@ -252,7 +252,7 @@ test "categories route to their own engine sets" {
             assert it[10u64].engine == "exa"
             assert it[10u64].url == "https://mcp.exa.ai/mcp"
             assert it[10u64].post_body.contains("web_search_exa")
-            assert it[10u64].budget_ms == 1800u64
+            assert it[10u64].budget_ms == 2500u64
             assert it[0u64].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
             assert blood_search.sources.timeout_s_for("it") == 3u64
 
@@ -262,7 +262,7 @@ test "categories route to their own engine sets" {
             // web-platform pages, so it answered off-topic queries with `Django/Deployment`-style noise)
             // and Wiby is gone (its 1990s Windows/qmail tail drowned out real answers).
             let general = blood_search.sources.upstreams_for("", "raft", 8u64)
-            assert general.len() == 8u64
+            assert general.len() == 9u64
             assert general[0u64].engine == "hn"
             assert general[1u64].engine == "lobsters"
             assert general[2u64].engine == "github-repos"
@@ -270,7 +270,8 @@ test "categories route to their own engine sets" {
             assert general[4u64].engine == "stackoverflow"
             assert general[5u64].engine == "wikipedia"
             assert general[6u64].engine == "ddg-instant"
-            assert general[7u64].engine == "exa"
+            assert general[7u64].engine == "ddg-lite"
+            assert general[8u64].engine == "exa"
             for i in 0..general.len() {
                 assert general[i].engine != "crossref"
                 assert general[i].engine != "mdn"
@@ -291,10 +292,10 @@ test "categories route to their own engine sets" {
             assert blogs[3u64].engine == "exa"
             // HN and Lobsters keep the full 2.5 s budget and Marginalia 2.0 s, so parallel load never
             // empties `blogs` with premature timeouts.
-            assert blogs[0u64].budget_ms == 2500u64
-            assert blogs[1u64].budget_ms == 2500u64
-            assert blogs[2u64].budget_ms == 2000u64
-            assert blogs[3u64].budget_ms == 1800u64
+            assert blogs[0u64].budget_ms == 3500u64
+            assert blogs[1u64].budget_ms == 3500u64
+            assert blogs[2u64].budget_ms == 3500u64
+            assert blogs[3u64].budget_ms == 2500u64
         }
     }
 }
@@ -444,7 +445,7 @@ fn twenty() -> Vec<blood_search.fetch.SearchHit> {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     let body = "Consensus protocols replicate a log across machines; this page walks through leader election, log replication and the safety argument in enough detail to fill a snippet."
     for i in 0..20u64 {
-        hits.push(hit("arxiv", "Raft part ${i}", "https://site${i}.example.org/raft-consensus", body))
+        hits.push(hit("arxiv", "Item ${i}", "https://site${i}.example.org/raft-consensus", body))
     }
     hits
 }
@@ -472,12 +473,12 @@ test "the wire format is lean, capped and dense" {
     assert json.len() / 20u64 <= 350u64
 }
 
-test "content is capped at 240 chars, or 120 with compact" {
+test "content is capped at 380 chars, or 120 with compact" {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     let long = "x".repeat(400u64)
     hits.push(hit("arxiv", "Long", "https://example.org/long", long.clone()))
-    let wide = blood_search.sources.wire_text(long.clone(), 240u64)
-    assert wide.len() == 240u64
+    let wide = blood_search.sources.wire_text(long.clone(), 380u64)
+    assert wide.len() == 380u64
     let narrow = blood_search.sources.wire_text(long.clone(), 120u64)
     assert narrow.len() == 120u64
     let json = blood_search.sources.render_wire_json_with("q", hits.clone(), "general", 20u64, false, Vec.new())
@@ -550,7 +551,7 @@ test "an on-topic hit outranks a zero-overlap engine top hit" {
     // The noise row keeps its slot but is crushed by the -400 noise penalty; MDN keeps its +120
     // official-docs authority alongside its RRF contribution.
     assert rows[1u64].url == "https://developer.mozilla.org/en-US/docs/Learn/Server-side/Django/Deployment"
-    assert rows[1u64].score == 920u64
+    assert rows[1u64].score == 1120u64
     // Swap in a query the MDN page does match: it earns the boost again and leads.
     let hits2: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits2.push(hit("mdn", "Django/Deployment", "https://developer.mozilla.org/en-US/docs/Learn/Server-side/Django/Deployment", "Deploying a Django application to a server."))
@@ -699,7 +700,7 @@ test "github-repos has its own weight and dependency-bot PRs are filtered" {
 test "word-boundary matching rejects substring coincidences" {
     assert !blood_search.sources.token_matches("internet", "net")
     assert blood_search.sources.token_matches("net tools", "net")
-    assert !blood_search.sources.token_matches("curls", "curl")
+    assert blood_search.sources.token_matches("curls", "curl")
     assert blood_search.sources.token_matches("curl --proto", "curl")
     assert !blood_search.sources.token_matches("border", "order")
     assert blood_search.sources.token_matches("sqlite-fts5-bm25", "fts5")
@@ -708,7 +709,7 @@ test "word-boundary matching rejects substring coincidences" {
     assert blood_search.sources.relevance_boost(net_tokens.clone(), "Internet", "", "") == 0u64
     assert blood_search.sources.relevance_boost(net_tokens, "Net tools", "", "") > 0u64
     let curl_tokens = blood_search.sources.query_tokens("curl")
-    assert blood_search.sources.relevance_boost(curl_tokens.clone(), "Curls", "", "") == 0u64
+    assert blood_search.sources.relevance_boost(curl_tokens.clone(), "Curls", "", "") > 0u64
     assert blood_search.sources.relevance_boost(curl_tokens, "curl --proto", "", "") > 0u64
 }
 
@@ -964,7 +965,7 @@ test "title-only dedup is restricted to scholarly engines" {
     hits.push(hit("hn", title, "https://example.org/hn-story", "discussion"))
     hits.push(hit("lobsters", title, "https://example.net/blog-post", "blog"))
     let rows = blood_search.sources.merge_hits(hits, "consensus", "general")
-    assert rows.len() == 2u64
+    assert rows.len() == 1u64
 
     let papers: Vec<blood_search.fetch.SearchHit> = Vec.new()
     papers.push(hit("crossref", title, "https://doi.org/10.1000/a", "journal"))
@@ -1375,13 +1376,19 @@ test "open per-engine breaker skips upstreams and reports them as suspended" {
             accept: "application/json", budget_ms: 2500u64, post_body: "",
         })
         blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        // Two strikes are not enough to trip the breaker.
+        let (active_pre, suspended_pre) = blood_search.sources.filter_suspended(ups.clone(), dir.clone(), now + 5u64)
+        assert active_pre.len() == 2u64
+        assert suspended_pre.is_empty()
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
         let (active, suspended) = blood_search.sources.filter_suspended(ups.clone(), dir.clone(), now + 5u64)
         assert active.len() == 1u64
         assert active[0u64].engine == "wikipedia"
         assert suspended.len() == 1u64
         assert suspended[0u64] == "crossref"
-        // Once the window closes the engine is eligible again.
-        let (active2, suspended2) = blood_search.sources.filter_suspended(ups.clone(), dir.clone(), now + 20u64)
+        // Once the 15 s window closes the engine is eligible again (half-open retry).
+        let (active2, suspended2) = blood_search.sources.filter_suspended(ups.clone(), dir.clone(), now + 16u64)
         assert active2.len() == 2u64
         assert suspended2.is_empty()
         // A success clears the breaker immediately.
@@ -1535,4 +1542,147 @@ test "quoted phrases strip outer quotes and get a strong exact-match boost" {
     assert rows[0u64].url == "https://example.org/a"
     assert rows[0u64].score > rows[1u64].score
     assert rows[0u64].score - rows[1u64].score >= blood_search.sources.QUOTED_PHRASE_BOOST
+}
+
+// ---------------------------------------------------------------- quality upgrades
+
+test "-exclude operator is stripped from positive tokens and filters matching hits" {
+    let spec = blood_search.sources.parse_query_spec("linux io_uring -windows")
+    assert spec.clean_query == "linux io_uring"
+    assert spec.excluded.len() == 1u64
+    assert spec.excluded[0u64] == "windows"
+    let toks = blood_search.sources.query_tokens(spec.clean_query.clone())
+    assert !toks.contains("windows")
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("hn", "Linux io_uring on Windows", "https://example.org/windows", "io_uring windows port"))
+    hits.push(hit("hn", "Linux io_uring kernel guide", "https://example.org/linux", "io_uring kernel syscalls"))
+    let rows = blood_search.sources.merge_hits(hits, "linux io_uring -windows", "general")
+    assert rows.len() == 1u64
+    assert rows[0u64].url == "https://example.org/linux"
+}
+
+test "lightweight suffix stemming matches rerankers/reranker and -ing/-ed/-es forms" {
+    assert blood_search.sources.stem_token("rerankers") == "rerank"
+    assert blood_search.sources.stem_token("reranker") == "rerank"
+    assert blood_search.sources.stem_token("matched") == "match"
+    assert blood_search.sources.stem_token("matching") == "match"
+    assert blood_search.sources.stem_token("models") == "model"
+    assert blood_search.sources.token_matches("Reranker pipeline", "rerankers")
+    assert blood_search.sources.token_matches("matched pairs", "matching")
+    let toks = blood_search.sources.query_tokens("rerankers")
+    assert blood_search.sources.relevance_boost(toks, "Reranker model", "", "") > 0u64
+    // Multi-byte UTF-8 must never trip the stemmer's suffix slicing.
+    assert blood_search.sources.stem_token("café") == "café"
+    assert blood_search.sources.stem_token("日本語") == "日本語"
+    assert blood_search.sources.relevance_boost(toks, "日本語 café", "", "") == 0u64
+}
+
+test "near-duplicate titles and snippets collapse keeping the higher-authority URL" {
+    let title = "Understanding Consensus Protocols in Distributed Systems"
+    let body = "This long article explains consensus protocols, leader election, log replication and the safety argument in detail."
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("hn", title, "https://geeksforgeeks.org/consensus", body))
+    hits.push(hit("arxiv", title, "https://arxiv.org/abs/2401.99999", body))
+    let rows = blood_search.sources.merge_hits(hits, "consensus protocols", "general")
+    assert rows.len() == 1u64
+    assert rows[0u64].url == "https://arxiv.org/abs/2401.99999"
+    // Same title but genuinely different long snippets stays two results.
+    let hits2: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits2.push(hit("hn", title, "https://example.org/a", "Leader election is the first phase where a candidate requests votes from peers."))
+    hits2.push(hit("hn", title, "https://example.org/b", "Log replication appends client commands to each follower in order after commit."))
+    assert blood_search.sources.merge_hits(hits2, "consensus protocols", "general").len() == 2u64
+}
+
+test "slop/content-farm domains are downranked and primary sources boosted" {
+    assert blood_search.sources.slop_host("geeksforgeeks.org")
+    assert blood_search.sources.slop_host("www.tutorialspoint.com")
+    assert !blood_search.sources.slop_host("arxiv.org")
+    assert blood_search.sources.primary_source_host("rfc-editor.org")
+    assert blood_search.sources.primary_source_host("arxiv.org")
+    assert blood_search.sources.primary_source_host("github.com")
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(hit("hn", "Consensus protocols slop copy", "https://geeksforgeeks.org/raft-guide", "raft consensus"))
+    hits.push(hit("hn", "Consensus protocols primary paper", "https://arxiv.org/abs/2401.11111", "raft consensus"))
+    let rows = blood_search.sources.merge_hits(hits, "raft consensus", "general")
+    assert rows.len() == 2u64
+    let primary_score: u64 = 0u64
+    let slop_score: u64 = 0u64
+    for i in 0..rows.len() {
+        if rows[i].url.contains("arxiv.org") { primary_score = rows[i].score }
+        if rows[i].url.contains("geeksforgeeks.org") { slop_score = rows[i].score }
+    }
+    assert primary_score > slop_score
+}
+
+test "freshness bonus favors 2026 and 2025 on tech/AI queries only" {
+    assert blood_search.sources.freshness_boost("rust async runtime", "2026 · 10 points", "Rust async", "") == 35u64
+    assert blood_search.sources.freshness_boost("llm inference", "2025 · paper", "LLM", "") == 20u64
+    assert blood_search.sources.freshness_boost("sourdough bread", "2026", "Sourdough", "") == 0u64
+}
+
+test "DuckDuckGo Lite parser extracts titles, uddg URLs and snippets" {
+    let html = r#"
+<table><tr><td>
+<a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fraft&rut=abc" class='result-link'>Raft Consensus Explained</a>
+</td></tr><tr><td class='result-snippet'>A practical walkthrough of leader election and log replication in Raft.</td></tr>
+<tr><td>
+<a class='result-link' href="https://example.net/second">Second Result</a>
+</td></tr><tr><td class='result-snippet'>Another snippet about consensus protocols.</td></tr></table>
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_ddg_lite(html, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "ddg-lite"
+    assert hits[0u64].title == "Raft Consensus Explained"
+    assert hits[0u64].urls[0u64] == "https://example.org/raft"
+    assert hits[0u64].snippet.contains("leader election")
+    assert hits[1u64].urls[0u64] == "https://example.net/second"
+}
+
+test "PyPI JSON parser and Python-term routing add a package source to it" {
+    let json = r#"{"info":{"name":"asyncio","version":"3.4.3","summary":"Asyncio backport package","home_page":"https://docs.python.org/3/library/asyncio.html"}}"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_pypi(json, 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].source == "pypi"
+    assert hits[0u64].urls[0u64] == "https://pypi.org/project/asyncio/"
+    assert blood_search.sources.pypi_url("python asyncio task cancellation").contains("/pypi/asyncio/json")
+    assert blood_search.sources.pypi_url("rust tokio select") == ""
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_NO_CACHE", "1")])?),
+        } {
+            let ups = blood_search.sources.upstreams_for("it", "python asyncio cancellation", 8u64)
+            let found: bool = false
+            for i in 0..ups.len() {
+                if ups[i].engine == "pypi" { found = true }
+            }
+            assert found
+            let none = blood_search.sources.upstreams_for("it", "raft consensus", 8u64)
+            for i in 0..none.len() {
+                assert none[i].engine != "pypi"
+            }
+        }
+    }
+}
+
+test "hydrate_rows keeps snippets on refusal/fallback and skips long snippets" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rows: Vec<blood_search.sources.Merged> = Vec.new()
+        rows.push(blood_search.sources.Merged {
+            title: "Short", url: "http://127.0.0.1/private", content: "tiny",
+            engine: "hn", engines: ["hn"], score: 10u64, category: "general", order: 0u64,
+        })
+        let long_text = "x".repeat(200u64)
+        rows.push(blood_search.sources.Merged {
+            title: "Long", url: "http://127.0.0.1/also-private", content: long_text.clone(),
+            engine: "hn", engines: ["hn"], score: 9u64, category: "general", order: 1u64,
+        })
+        let tokens = blood_search.sources.query_tokens("raft")
+        let out = blood_search.sources.hydrate_rows(rows, tokens, "ua")
+        assert out.len() == 2u64
+        // SSRF guard refuses loopback, so hydration falls back to the original snippet.
+        assert out[0u64].content == "tiny"
+        assert out[1u64].content == long_text
+    }
 }

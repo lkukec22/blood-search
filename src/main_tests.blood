@@ -389,3 +389,67 @@ test "MCP invalid UTF-8 line yields a parse error and keeps answering later line
         }
     }
 }
+
+// ---------------------------------------------------------------- quality upgrades
+
+test "--no-hydrate is parsed and documented" {
+    match blood_search.parse_search_args(["raft", "--no-hydrate"]) {
+        .Ok(p) => {
+            assert !p.hydrate
+            assert p.query == "raft"
+        },
+        .Err(_) => assert false,
+    }
+    match blood_search.parse_search_args(["raft"]) {
+        .Ok(p) => assert p.hydrate,
+        .Err(_) => assert false,
+    }
+    let text = blood_search.usage_text()
+    assert text.contains("--no-hydrate")
+    assert text.contains("BLOOD_SEARCH_NO_HYDRATE")
+    assert text.contains("BLOOD_SEARCH_DAEMON_URL")
+    assert text.contains("BLOOD_SEARCH_NO_DAEMON")
+}
+
+test "daemon proxy builds URLs, validates bodies, renders tools and falls back when disabled" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let url = blood_search.rpc.daemon_request_url(
+            "http://127.0.0.1:8888", "raft consensus", 10u64, "it", true
+        )
+        assert url == "http://127.0.0.1:8888/search?format=json&q=raft%20consensus&categories=it&limit=10&compact=1"
+        assert blood_search.rpc.daemon_body_valid("{\"results\":[],\"unresponsive_engines\":[]}")
+        assert !blood_search.rpc.daemon_body_valid("{\"error\":\"bad\"}")
+        assert !blood_search.rpc.daemon_body_valid("not json")
+        assert !blood_search.rpc.daemon_body_valid("")
+        let body = "{\"query\":\"raft\",\"results\":[{\"title\":\"Raft\",\"url\":\"https://example.org/raft\",\"content\":\"Leader election and log replication in consensus.\",\"engine\":\"hn\",\"engines\":[\"hn\",\"arxiv\"]}],\"unresponsive_engines\":[\"exa\"]}"
+        let text = blood_search.rpc.render_daemon_tool("search_web", "raft", body) ?? ""
+        assert text.starts_with("## search_web: raft")
+        assert text.contains("Raft")
+        assert text.contains("https://example.org/raft")
+        assert text.contains("unavailable: exa")
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([
+                ("BLOOD_UNUSED", "1"),
+                ("BLOOD_SEARCH_NO_DAEMON", "1"),
+            ])?),
+        } {
+            assert blood_search.rpc.daemon_base() == ""
+            assert blood_search.rpc.daemon_search_json("raft", 8u64, "general", false).is_none()
+        }
+        // Unreachable daemon falls back seamlessly (connection refused -> None).
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([
+                ("BLOOD_SEARCH_DAEMON_URL", "http://127.0.0.1:1"),
+            ])?),
+        } {
+            assert blood_search.rpc.daemon_search_json("raft", 8u64, "general", false).is_none()
+        }
+    }
+}
+
+test "hydrate_page refuses loopback and invalid URLs without network" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert blood_search.fetch.hydrate_page("http://127.0.0.1/secret", "ua", 900u64) == ""
+        assert blood_search.fetch.hydrate_page("file:///etc/passwd", "ua", 900u64) == ""
+    }
+}

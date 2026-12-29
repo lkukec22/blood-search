@@ -18,10 +18,12 @@ const EVICT_COUNTER: str = ".bs-evict-counter"
 const EVICT_LOCK: str = ".bs-evict.lock"
 /// Per-engine circuit-breaker files live beside the cache entries as `bs-breaker-<engine>`.
 pub const BREAKER_PREFIX: str = "bs-breaker-"
-/// Exponential backoff windows: first failure 20 s, second 60 s, third and later 180 s.
-pub const BREAKER_BACKOFF_1: u64 = 20u64
-pub const BREAKER_BACKOFF_2: u64 = 60u64
-pub const BREAKER_BACKOFF_3: u64 = 180u64
+/// Cooldown windows after the breaker trips: 15 s, then 30 s, then capped at 60 s (never 180 s).
+pub const BREAKER_BACKOFF_1: u64 = 15u64
+pub const BREAKER_BACKOFF_2: u64 = 30u64
+pub const BREAKER_BACKOFF_3: u64 = 60u64
+/// Consecutive failures required before a transient timeout may open the breaker.
+pub const BREAKER_MIN_STRIKES: u64 = 3u64
 
 /// One hot response held in RAM: the key, when it was stored, and its ready-to-send body.
 pub struct MemEntry {
@@ -87,9 +89,24 @@ pub fn key_of(tool: str, target: str) -> str {
     hex64(fnv1a64("${tool}\n${target}"))
 }
 
+fn collapse_ws_local(s: str) -> str {
+    let parts = s.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ")
+    let out: Vec<str> = Vec.new()
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() { out.push(parts[i].clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+/// Normalize a cache target: lowercase and collapse whitespace so `"  Raft   Consensus "` and
+/// `"raft consensus"` share one cache entry.
+pub fn normalize_target(target: str) -> str {
+    blood_search.util.ascii_lower(collapse_ws_local(target.trim().clone()))
+}
+
 /// Cache key that also covers what changes the answer: category, result count and compactness.
 pub fn variant_key(tool: str, target: str, category: str, limit: u64, compact: bool) -> str {
-    key_of(tool, "${target}\n${category}\n${limit}\n${compact}")
+    key_of(tool, "${normalize_target(target)}\n${category}\n${limit}\n${compact}")
 }
 
 // ---------------------------------------------------------------- per-engine circuit breaker
@@ -130,28 +147,31 @@ pub fn breaker_open(dir: str, engine: str, now_s: u64) -> bool needs { std.sys.F
     now_s < until
 }
 
-/// Record one failure and open the breaker with exponential backoff. An explicit rate limit
-/// (Exa's documented reply) starts at 60 s; every other first strike starts at 20 s.
+/// Record one failure. A transient failure only opens the breaker on the third consecutive
+/// failure, with cooldowns 15 s -> 30 s -> 60 s (capped, never 180 s); after the cooldown the
+/// engine gets a half-open retry, and a success clears the strikes. An explicit rate limit
+/// (Exa's documented reply) still trips immediately with the 60 s cap.
 pub fn breaker_record_failure(
     dir: str, engine: str, now_s: u64, explicit_rate_limit: bool
 ) needs { std.sys.Fs } {
     if dir.is_empty() || engine.is_empty() { return }
     let (_, strikes) = breaker_state(dir, engine)
-    let next = strikes + 1u64
-    let base = if next == 1u64 {
+    let next: u64 = strikes + 1u64
+    let backoff = if explicit_rate_limit {
+        if next < BREAKER_MIN_STRIKES { next = BREAKER_MIN_STRIKES }
+        BREAKER_BACKOFF_3
+    } else if next < BREAKER_MIN_STRIKES {
+        0u64
+    } else if next == BREAKER_MIN_STRIKES {
         BREAKER_BACKOFF_1
-    } else if next == 2u64 {
+    } else if next == BREAKER_MIN_STRIKES + 1u64 {
         BREAKER_BACKOFF_2
     } else {
         BREAKER_BACKOFF_3
     }
-    let backoff = if explicit_rate_limit && base < BREAKER_BACKOFF_2 {
-        BREAKER_BACKOFF_2
-    } else {
-        base
-    }
     let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
-    let body = "${now_s + backoff}\t${next}"
+    let until = if backoff == 0u64 { 0u64 } else { now_s + backoff }
+    let body = "${until}\t${next}"
     let _ = try { std.sys.Fs.write_atomic(breaker_path(dir, engine), std.bytes.of_str(body))?; true } catch {
         std.sys.IoError { .. } => false,
     }
