@@ -27,7 +27,7 @@ pub fn usage_text() -> str {
         "  fetch <url>            Fetch one public page as Markdown (curl + optional pdftotext).",
         "  serve                  HTTP daemon: /healthz plus SearXNG-compatible /search?format=json.",
         "  mcp                    JSON-RPC 2.0 MCP server on stdio (search_web, search_papers,",
-        "                         search_blogs, search_code, search_rare, fetch_smart).",
+        "                         search_blogs, search_code, search_rare, fetch_smart, compare_pages).",
         "",
         "Options:",
         "  --json                 Lean SearXNG-compatible JSON instead of Markdown.",
@@ -290,15 +290,44 @@ fn err(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
 }
 
-/// Every stdin line answered with the MCP handler, until EOF.
-fn serve_stdio() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    let pending = std.bytes.Bytes.new()
-    while true {
-        let .Some(line) = blood_search.rpc.next_line(mut pending) else { break }
-        if blood_search.rpc.handle_rpc_line(line) is .Some(reply) {
-            blood_search.rpc.write_line(reply)
+fn mcp_worker(settings: Vec<(str, str)>, pending: view std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>, writer: view std.sync.Semaphore)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let .Ok(env) = try std.sys.EnvMap.from(settings.clone()) else { return }
+    provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+        while true {
+            let frame = std.sync.Shared.with_mutex(pending, |mut buf| {
+                blood_search.rpc.next_line(mut buf)
+            })
+            let .Some(line) = frame else { break }
+            if blood_search.rpc.handle_rpc_line(line) is .Some(reply) {
+                writer.acquire(1u64)
+                blood_search.rpc.write_line(reply)
+                writer.release(1u64)
+            }
         }
     }
+}
+
+/// Every stdin line answered with the MCP handler, until EOF.
+fn serve_stdio() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    // One shared reader preserves frame boundaries. Never hold it across network I/O.
+    // Replies can complete out of order, but each JSON-RPC frame must be written atomically.
+    let pending = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move pending)
+    let writer = std.sync.Semaphore.new(1u64)
+    let raw = blood_search.util.env_or("BLOOD_SEARCH_MCP_WORKERS", "4")
+    let workers = std.num.max(1u64, std.num.min(6u64, std.num.parse_u64(raw) ?? 4u64))
+    // Env is not shareable. Snapshot only settings consumed by the MCP handlers.
+    let settings: Vec<(str, str)> = Vec.new()
+    for key in ["HOME", "TMPDIR", "BLOOD_SEARCH_NO_CACHE", "BLOOD_SEARCH_CACHE_DIR",
+        "BLOOD_SEARCH_NO_DAEMON", "BLOOD_SEARCH_DAEMON_URL", "BLOOD_SEARCH_NO_HYDRATE",
+        "BLOOD_SEARCH_WAYBACK", "BLOOD_SEARCH_EXA", "BLOOD_SEARCH_EXA_KEY", "EXA_API_KEY",
+        "BLOOD_SEARCH_USER_AGENT", "BLOOD_SEARCH_TRUST_FIRECRAWL", "BLOOD_SEARCH_FIRECRAWL_URL"] {
+        if std.sys.Env.var(key) is .Some(value) { settings.push((key.clone(), value)) }
+    }
+    std.tasks.parallel_for(workers, |_i| {
+        mcp_worker(settings.clone(), pending, writer)
+    })
 }
 
 fn run_search(args: Vec<str>) -> u8

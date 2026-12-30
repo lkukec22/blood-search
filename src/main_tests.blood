@@ -232,6 +232,17 @@ test "MCP fetch_smart forwards offset to fetch_smart_at" {
         } {
             let url = "https://example.org/long"
             blood_search.cache.put("fetch_smart", url, "0123456789abcdefghij")
+            blood_search.cache.put("fetch_smart", "https://example.org/two", "cde alone")
+            let compared = blood_search.rpc.handle_rpc_line(
+                r#"{"id":11,"method":"tools/call","params":{"name":"compare_pages","arguments":{"urls":["https://example.org/long","https://example.org/two","https://example.org/missing"],"find":"CDEF"}}}"#
+            ) ?? ""
+            assert compared.contains("offset 12")
+            assert compared.contains("[page 2] no exact match")
+            assert compared.contains("[page 3] cache miss")
+            let blocked = blood_search.rpc.handle_rpc_line(
+                r#"{"id":12,"method":"tools/call","params":{"name":"compare_pages","arguments":{"urls":["http://127.0.0.1/"],"find":"test"}}}"#
+            ) ?? ""
+            assert blocked.contains("-32602")
             let call = blood_search.rpc.handle_rpc_line(
                 r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"https://example.org/long","offset":4}}}"#
             ) ?? ""

@@ -3829,3 +3829,16 @@ test "scratch storage is private and removed after use" {
         assert (info.mode & 511u16) == 448u16
     }
 }
+
+/// Exact phrase only. Do not silently substitute a single word when comparing claims.
+pub fn cached_passage(url: str, phrase: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let Some(page) = blood_search.cache.get("fetch_smart", url.clone()) else {
+        return "cache miss (use fetch_smart first)"
+    }
+    let text = sanitize_multiline(page)
+    let needle = blood_search.util.ascii_lower(phrase)
+    let hits = match_positions(blood_search.util.ascii_lower(text.clone()), needle.clone(), 8u64)
+    if hits.is_empty() { return "no exact match in cached text" }
+    let excerpt = render_match_windows(text, hits, needle.len(), 1500u64)
+    "${sanitize_text(url)}\n${excerpt}"
+}

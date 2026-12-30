@@ -445,6 +445,7 @@ pub fn tool_schemas_json() -> str {
         search_schema("search_code", "Free code search across GitHub repositories and issues/PRs, StackOverflow, MDN, crates.io, npm, Unix SE and ArchWiki, all in parallel."),
         search_web_schema(),
         fetch_schema,
+        r#"{"name":"compare_pages","description":"Compare an exact phrase across 1-6 public URLs previously read with fetch_smart. Returns cached passages with byte offsets in input order, no network. ASCII case insensitive. Distinguishes missing cache from no match.","inputSchema":{"type":"object","required":["urls","find"],"properties":{"urls":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"string","maxLength":4096}},"find":{"type":"string","minLength":1,"maxLength":256}}}}"#,
     ], ",")
 }
 
@@ -547,6 +548,7 @@ fn call_tool(msg: std.json.Value, id_json: str) -> str
         }
         return rpc_text(id_json, text, false)
     }
+    if name == "compare_pages" { return compare_pages(msg, id_json) }
     if name == "fetch_smart" {
         let target = arg_str(msg, "url")
         if target.trim().is_empty() {
@@ -566,3 +568,27 @@ fn call_tool(msg: std.json.Value, id_json: str) -> str
     rpc_text(id_json, "error: Unknown tool: ${name}", true)
 }
 
+
+/// Only read the specified public URLs from the existing fetch cache. No network or enumeration.
+fn compare_pages(msg: std.json.Value, id: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let phrase = arg_str(msg, "find").trim()
+    let bad = rpc_error_code(id.clone(), -32602i64, "Expected 1-6 public URLs and a nonempty phrase up to 256 bytes")
+    if phrase.is_empty() || phrase.len() > 256u64 { return bad }
+    let Some(params) = msg.get_view("params") else { return bad }
+    let Some(args) = params.get_view("arguments") else { return bad }
+    let Some(urls) = args.get_view("urls") else { return bad }
+    if !urls.is_array() || urls.len() == 0u64 || urls.len() > 6u64 { return bad }
+    let targets: Vec<str> = Vec.new()
+    for i in 0..urls.len() {
+        let Some(v) = urls.at_view(i) else { return bad }
+        let url = (v.as_str() ?? "").trim()
+        if url.len() > 4096u64 || blood_search.fetch.url_problem(url.clone()).is_some() { return bad }
+        targets.push(url)
+    }
+    let sections: Vec<str> = Vec.new()
+    for i in 0..targets.len() {
+        let passage = blood_search.fetch.cached_passage(targets[i], phrase)
+        sections.push("[page ${i + 1u64}] ${passage}")
+    }
+    rpc_text(id, std.text.join(sections, "\n\n"), false)
+}

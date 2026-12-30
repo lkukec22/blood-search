@@ -105,7 +105,11 @@ Add to Claude Code, OpenCode, Cursor, or any MCP client:
 }
 ```
 
-Exposes 6 tools over stdio JSON-RPC 2.0: `search_web`, `search_papers`, `search_blogs`, `search_code`, `search_rare`, and `fetch_smart` (with `offset` and `find`). Identical in-flight requests coalesce through a running `serve` daemon when one is reachable (`BLOOD_SEARCH_DAEMON_URL`).
+Exposes 7 tools over stdio JSON-RPC 2.0: `search_web`, `search_papers`, `search_blogs`, `search_code`, `search_rare`, `fetch_smart` (with `offset` and `find`), and `compare_pages`. Identical in-flight requests coalesce through a running `serve` daemon when one is reachable (`BLOOD_SEARCH_DAEMON_URL`).
+
+Use `compare_pages` with `{"urls":["https://example.org/a","https://example.org/b"],"find":"write ahead"}` after fetching those pages. It reads only cached text, shows exact phrase matches with byte offsets, and distinguishes missing pages from absent phrases.
+
+The stdio server runs up to four requests concurrently. Set `BLOOD_SEARCH_MCP_WORKERS` from 1 to 6 to tune it. Match replies by JSON-RPC ID. Run `python3 bench/mcp_concurrency.py ./blood_search` after building to check concurrent dispatch against a local fixture.
 
 ### Run as a SearXNG drop-in daemon
 
@@ -124,7 +128,7 @@ The daemon accepts loopback connections only. Run clients in the same network na
 | `blood-search search <query>` | Explicit search subcommand; same flags as the default. |
 | `blood-search fetch <url>` | Fetch one public page as Markdown (`--max-chars`, `--find`); Wayback fallback and X/Twitter status support. |
 | `blood-search serve` | HTTP daemon: `/healthz` plus SearXNG-compatible `/search?format=json`. |
-| `blood-search mcp` | JSON-RPC 2.0 MCP server over stdio (6 tools). |
+| `blood-search mcp` | JSON-RPC 2.0 MCP server over stdio (7 tools). |
 | `blood-search --help` / `--version` | Print usage or the version string. |
 
 | Flag | Purpose |
