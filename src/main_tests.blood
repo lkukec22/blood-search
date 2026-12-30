@@ -608,3 +608,25 @@ test "hydrate_page refuses loopback and invalid URLs without network" {
         assert blood_search.fetch.hydrate_page("file:///etc/passwd", "ua", 900u64) == ""
     }
 }
+
+test "release workflow toolchain pin matches package.blood" {
+    provide { std.sys.Host } {
+        let pkg_opt: Option<str> = try std.sys.Fs.read_text("package.blood")
+        let wf_opt: Option<str> = try std.sys.Fs.read_text(".github/workflows/release.yml")
+        let assert .Some(pkg) = pkg_opt
+        let assert .Some(wf) = wf_opt
+        let tc = ""
+        for line in pkg.split("\n") {
+            let t = line.trim()
+            if t.starts_with("toolchain:") {
+                let parts = t.split("\"")
+                if parts.len() >= 2u64 { tc = parts[1u64].clone() }
+            }
+        }
+        assert !tc.is_empty()
+        assert wf.contains("BLOOD_VERSION: \"v${tc}\"")
+        assert wf.contains("blood-${tc}-linux-x86_64.tar.gz")
+        assert wf.contains("blood-${tc}-linux-arm64.tar.gz")
+        assert wf.contains("blood-${tc}-macos-arm64.tar.gz")
+    }
+}

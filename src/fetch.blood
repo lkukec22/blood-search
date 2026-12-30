@@ -797,20 +797,8 @@ pub fn secs_text(ms: u64) -> str {
     "${whole}.${tenth}"
 }
 
-fn curl_command(args: Vec<str>, hard_ns: u64) -> std.sys.Command {
-    std.sys.Command {
-        program: "curl",
-        args: args.clone(),
-        cwd: "",
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Null,
-        timeout_ns: hard_ns,
-    }
-}
-
 fn curl_capture(args: Vec<str>, hard_ns: u64) -> Option<str> needs { std.sys.Process } {
-    let cmd = curl_command(args, hard_ns)
-    let .Ok(o) = try std.sys.Process.run_status(cmd) else { return .None }
+    let .Ok(o) = run_command("curl", args, hard_ns, false) else { return .None }
     if o.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
     .Some(o.stdout)
 }
@@ -835,8 +823,7 @@ fn find_last(hay: str, needle: str) -> Option<u64> {
 /// Run curl without `-f` and with a trailing HTTP status marker, so the caller can distinguish
 /// transport/timeout failures (status 0), HTTP errors (429/5xx) and healthy empty 200 responses.
 fn curl_probe(args: Vec<str>, hard_ns: u64) -> UpstreamReply needs { std.sys.Process } {
-    let cmd = curl_command(args, hard_ns)
-    let .Ok(o) = try std.sys.Process.run_status(cmd) else {
+    let .Ok(o) = run_command("curl", args, hard_ns, false) else {
         return UpstreamReply { body: .None, status: 0u64, transport_failed: true }
     };
     let out = o.stdout

@@ -24,8 +24,10 @@ lines = [request(1, "search_web", {"query": "q" * 8193}),
          request(2, "fetch_smart", {"url": "http://127.0.0.1/"}),
          json.dumps(dict(jsonrpc="2.0", id=3, method="ping"))]
 result = run("mcp", data="\n".join(lines) + "\n")
-first, second, third = map(json.loads, result.stdout.splitlines())
-if (result.returncode or first["error"]["code"] != -32602
+replies = {r["id"]: r for r in map(json.loads, result.stdout.splitlines())}
+first, second, third = replies.get(1), replies.get(2), replies.get(3)
+if (result.returncode or not first or not second or not third
+        or first["error"]["code"] != -32602
         or second["result"]["isError"] is not True
         or third["id"] != 3 or "result" not in third):
     sys.exit("MCP validation or recovery failed")
