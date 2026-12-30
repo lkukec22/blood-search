@@ -105,7 +105,9 @@ Add to Claude Code, OpenCode, Cursor, or any MCP client:
 }
 ```
 
-Exposes 7 tools over stdio JSON-RPC 2.0: `search_web`, `search_papers`, `search_blogs`, `search_code`, `search_rare`, `fetch_smart` (with `offset` and `find`), and `compare_pages`. Identical in-flight requests coalesce through a running `serve` daemon when one is reachable (`BLOOD_SEARCH_DAEMON_URL`).
+Exposes 8 tools over stdio JSON-RPC 2.0: `search_web`, `search_papers`, `search_blogs`, `search_code`, `search_rare`, `fetch_smart` (with `offset` and `find`), `compare_pages`, and `page_links`. Identical in-flight requests coalesce through a running `serve` daemon when one is reachable (`BLOOD_SEARCH_DAEMON_URL`).
+
+Use `page_links` with `{"url":"https://sqlite.org/docs.html","find":"locking"}` to explore a documentation index, references or issue links. It scans the first 512 KiB of static HTML and returns up to 15 matching destinations. Fetch each destination separately to read its contents.
 
 Use `compare_pages` with `{"urls":["https://example.org/a","https://example.org/b"],"find":"write ahead"}` after fetching those pages. It reads only cached text, shows exact phrase matches with byte offsets, and distinguishes missing pages from absent phrases.
 
@@ -128,7 +130,7 @@ The daemon accepts loopback connections only. Run clients in the same network na
 | `blood-search search <query>` | Explicit search subcommand; same flags as the default. |
 | `blood-search fetch <url>` | Fetch one public page as Markdown (`--max-chars`, `--find`); Wayback fallback and X/Twitter status support. |
 | `blood-search serve` | HTTP daemon: `/healthz` plus SearXNG-compatible `/search?format=json`. |
-| `blood-search mcp` | JSON-RPC 2.0 MCP server over stdio (7 tools). |
+| `blood-search mcp` | JSON-RPC 2.0 MCP server over stdio (8 tools). |
 | `blood-search --help` / `--version` | Print usage or the version string. |
 
 | Flag | Purpose |

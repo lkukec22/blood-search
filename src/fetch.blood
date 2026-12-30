@@ -1175,7 +1175,9 @@ fn normalize_url_path(path: str) -> str {
         }
     }
     if out.is_empty() { return "/" }
-    "/${std.text.join(out, "/")}"
+    let directory = path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..")
+    let suffix = if directory { "/" } else { "" }
+    "/${std.text.join(out, "/")}${suffix}"
 }
 
 /// Resolve a `Location:` header against the URL it came from (absolute, protocol-relative,
@@ -3727,7 +3729,7 @@ struct FetchHop {
     text: str,
 }
 
-fn fetch_one_hop(url: str, host: str, port: u64, ip: str) -> Result<FetchHop, str>
+fn fetch_one_hop(url: str, host: str, port: u64, ip: str, links: bool) -> Result<FetchHop, str>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
     let Some(dir) = scratch_dir() else { return .Err("could not create a temporary directory") }
     let body = "${dir}/body"
@@ -3745,7 +3747,10 @@ fn fetch_one_hop(url: str, host: str, port: u64, ip: str) -> Result<FetchHop, st
     let text = ""
     if status >= 200u64 && status < 300u64 {
         let low_ct = blood_search.util.ascii_lower(ctype.clone())
-        if low_ct.contains("pdf") {
+        if links {
+            let raw = read_text_capped(body.clone(), MAX_PDF_BYTES)
+            if low_ct.contains("html") || looks_like_html(raw) { text = raw }
+        } else if low_ct.contains("pdf") {
             let size = match try std.sys.Fs.stat(body.clone()) {
                 .Ok(st) => st.len,
                 .Err(_) => 0u64,
@@ -3790,12 +3795,16 @@ test "redirects can upgrade to HTTPS but never downgrade" {
 }
 
 fn direct_fetch(url: str) -> Result<Fetched, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    fetch_document(url, false)
+}
+
+fn fetch_document(url: str, links: bool) -> Result<Fetched, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
     let current = url.trim().clone()
     let redirects: u64 = 0u64
     while true {
         if url_problem(current.clone()) is .Some(why) { return .Err(why) }
         let (host, port, ip) = resolve_url_target(current.clone())?
-        let hop = fetch_one_hop(current.clone(), host, port, ip)?
+        let hop = fetch_one_hop(current.clone(), host, port, ip, links)?
         if hop.status == 301u64 || hop.status == 302u64 || hop.status == 303u64
             || hop.status == 307u64 || hop.status == 308u64 {
             let loc = hop.location.trim().clone()
@@ -3841,4 +3850,112 @@ pub fn cached_passage(url: str, phrase: str) -> str needs { std.sys.Fs, std.sys.
     if hits.is_empty() { return "no exact match in cached text" }
     let excerpt = render_match_windows(text, hits, needle.len(), 1500u64)
     "${sanitize_text(url)}\n${excerpt}"
+}
+
+fn skip_link_space(tag: str, offset: u64) -> u64 {
+    let i = offset
+    while i < tag.len() && snippet_ws_byte(tag.byte(i)) { i += 1u64 }
+    i
+}
+
+fn link_value_end(tag: str, offset: u64, quote: u8) -> u64 {
+    let i = offset
+    while i < tag.len() {
+        if quote != 0u8 && tag.byte(i) == quote { break }
+        if quote == 0u8 && snippet_ws_byte(tag.byte(i)) { break }
+        i += 1u64
+    }
+    i
+}
+
+/// Parse attributes in order, skipping quoted values so data-href and title text cannot
+/// masquerade as href. Input starts with the tag name and excludes angle brackets.
+fn link_href(tag: str) -> str {
+    let i: u64 = 0u64
+    while i < tag.len() {
+        i = skip_link_space(tag, i)
+        let start = i
+        while i < tag.len() && !snippet_ws_byte(tag.byte(i)) && tag.byte(i) != 61u8 { i += 1u64 }
+        let key = blood_search.util.ascii_lower(tag[start..i].clone())
+        i = skip_link_space(tag, i)
+        if i >= tag.len() || tag.byte(i) != 61u8 { continue }
+        i += 1u64
+        i = skip_link_space(tag, i)
+        if i >= tag.len() { break }
+        let quote = tag.byte(i)
+        let quoted = quote == 34u8 || quote == 39u8
+        if quoted { i += 1u64 }
+        let value = i
+        i = link_value_end(tag, value, if quoted { quote } else { 0u8 })
+        if key == "href" { return decode_entities(tag[value..i].clone()).trim().clone() }
+        if i < tag.len() { i += 1u64 }
+    }
+    ""
+}
+
+fn public_link(base: str, href: str) -> Option<str> {
+    if href.is_empty() || href.starts_with("#") || href.len() > 2048u64 { return .None }
+    let low = blood_search.util.ascii_lower(href)
+    if !low.starts_with("https://") && !low.starts_with("http://") {
+        let first = low.split("/")
+        if first[0u64].contains(":") { return .None }
+    }
+    let url = resolve_url(base, href)
+    if url_problem(url).is_some() || url.contains(" ") || url.contains("\\") { return .None }
+    .Some(url)
+}
+
+fn anchor_label(s: str, start: u64) -> str {
+    let end = s.floor_char_boundary(std.num.min(s.len(), start + 512u64))
+    let chunk = s[start..end].clone()
+    let stop = blood_search.util.ascii_lower(chunk).find("</a") ?? chunk.len()
+    blood_search.util.truncate_utf8(sanitize_text(decode_entities(strip_tags(chunk[0u64..stop].clone()))), 120u64)
+}
+
+/// Only list destinations. Following a destination always requires a separate validated fetch.
+pub fn page_links(html: str, base: str, find: str, limit: u64) -> str {
+    let s = blood_search.util.truncate_utf8(html, 524288u64)
+    let low = blood_search.util.ascii_lower(s)
+    let bytes = std.bytes.of_str(s)
+    let needle = blood_search.util.ascii_lower(find.trim())
+    let lines: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let current = base.clone()
+    let i: u64 = 0u64
+    while i < s.len() && lines.len() < clamp_limit(limit) {
+        let start = s.find_from("<", i) ?? s.len()
+        if start >= s.len() { break }
+        if start + 4u64 <= s.len() && bytes[start+1u64] == 33u8 && bytes[start+2u64] == 45u8 && bytes[start+3u64] == 45u8 {
+            i = skip_html_comment(bytes, start)
+            continue
+        }
+        let end = find_tag_end(bytes, start)
+        if end >= s.len() { break }
+        i = end + 1u64
+        let tag = s[(start + 1u64)..end].trim().clone()
+        let name = tag_name_of(tag)
+        if name == "script" || name == "style" || name == "template" {
+            i = skip_html_element(low, name, i)
+            continue
+        }
+        if name != "a" && name != "base" { continue }
+        let Some(url) = public_link(current, link_href(tag)) else { continue }
+        if name == "base" { current = url; continue }
+        if seen.contains(url) { continue }
+        let label = anchor_label(s, i)
+        let line = "${url}  ${label}"
+        if !needle.is_empty() && !blood_search.util.ascii_lower(line).contains(needle) { continue }
+        seen.insert(url)
+        lines.push(line)
+    }
+    if lines.is_empty() { return "No matching public links in the first 512 KiB of HTML." }
+    std.text.join(lines, "\n")
+}
+
+pub fn browse_links(url: str, find: str, limit: u64) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    match fetch_document(url, true) {
+        .Err(reason) => "error: ${reason}",
+        .Ok(doc) => page_links(doc.text, doc.final_url, find, limit),
+    }
 }

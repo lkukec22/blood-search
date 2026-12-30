@@ -687,6 +687,7 @@ test "render_hits sanitizes titles, meta and snippets" {
 }
 
 test "redirect locations resolve relative to the current URL" {
+    assert blood_search.fetch.resolve_url("https://example.com/a/b", "/docs/v2/") == "https://example.com/docs/v2/"
     assert blood_search.fetch.resolve_url("https://example.com/a/b?x=1", "/c") == "https://example.com/c"
     assert blood_search.fetch.resolve_url("https://example.com/a/b", "c") == "https://example.com/a/c"
     assert blood_search.fetch.resolve_url("https://example.com/a/b", "../c") == "https://example.com/c"
@@ -1463,4 +1464,12 @@ test "special purpose networks and malformed ports are rejected before delegatio
     for url in ["https://example.com:0/", "https://example.com:65536/", "https://example.com:bad/"] {
         assert blood_search.fetch.url_problem(url).is_some()
     }
+}
+
+test "page links filter and resolve anchors without reading their destinations" {
+    let html = r##"<base href="/docs/v2/"><script><a href="/bad">bugs</a></script><!-- <a href="/bad">bugs</a> --><a data-href="/bad" title="href='/bad'" HREF='../a?x=1&amp;y=2'><b>Bugs</b> here</a><a href="http://127.0.0.1/x">bugs</a><a href="javascript:bad()">bugs</a><a href="//example.org/faq">FAQ</a>"##
+    let got = blood_search.fetch.page_links(html, "https://example.com/", "bugs", 10u64)
+    assert got.contains("https://example.com/docs/a?x=1&y=2")
+    assert !got.contains("bad") && !got.contains("127.0.0.1") && !got.contains("faq")
+    assert blood_search.fetch.page_links(html, "https://example.com/", "faq", 1u64).contains("https://example.org/faq")
 }

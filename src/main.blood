@@ -27,7 +27,7 @@ pub fn usage_text() -> str {
         "  fetch <url>            Fetch one public page as Markdown (curl + optional pdftotext).",
         "  serve                  HTTP daemon: /healthz plus SearXNG-compatible /search?format=json.",
         "  mcp                    JSON-RPC 2.0 MCP server on stdio (search_web, search_papers,",
-        "                         search_blogs, search_code, search_rare, fetch_smart, compare_pages).",
+        "                         search_blogs, search_code, search_rare, fetch_smart, compare_pages, page_links).",
         "",
         "Options:",
         "  --json                 Lean SearXNG-compatible JSON instead of Markdown.",
