@@ -111,7 +111,7 @@ Use `page_links` with `{"url":"https://sqlite.org/docs.html","find":"locking"}` 
 
 Use `compare_pages` with `{"urls":["https://example.org/a","https://example.org/b"],"find":"write ahead"}` after fetching those pages. It reads only cached text, shows exact phrase matches with byte offsets, and distinguishes missing pages from absent phrases.
 
-The stdio server runs up to four requests concurrently. Set `BLOOD_SEARCH_MCP_WORKERS` from 1 to 6 to tune it. Match replies by JSON-RPC ID. Run `python3 bench/mcp_concurrency.py ./blood_search` after building to check concurrent dispatch against a local fixture.
+The stdio server runs up to eight requests concurrently. Set `BLOOD_SEARCH_MCP_WORKERS` from 1 to 16 to tune it. Match replies by JSON-RPC ID. Run `python3 bench/mcp_concurrency.py ./blood_search` after building to check concurrent dispatch against a local fixture.
 
 ### Run as a SearXNG drop-in daemon
 

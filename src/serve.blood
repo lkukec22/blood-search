@@ -6,7 +6,7 @@ namespace blood_search.serve
 // plus the pure-Blood search fan-out, a mutex-guarded 128-entry RAM cache and worker threads.
 
 pub const DEFAULT_BIND: str = "127.0.0.1:8888"
-pub const DEFAULT_WORKERS: u64 = 8u64
+pub const DEFAULT_WORKERS: u64 = 16u64
 const MAX_WORKERS: u64 = 32u64
 const READ_BYTES: u64 = 16384u64
 const DEFAULT_LIMIT: u64 = blood_search.sources.WIRE_DEFAULT_LIMIT

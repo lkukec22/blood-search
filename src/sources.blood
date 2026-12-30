@@ -1980,6 +1980,12 @@ pub fn should_relax(has_hits: bool, unresponsive_count: u64, total: u64) -> bool
     !has_hits && total > 0u64 && unresponsive_count < total
 }
 
+/// Count-based wrapper around `should_relax` so callers pass `hits.len()` directly and cannot
+/// accidentally invert a boolean.
+pub fn should_relax_hits(hit_count: u64, unresponsive_count: u64, total: u64) -> bool {
+    should_relax(hit_count > 0u64, unresponsive_count, total)
+}
+
 fn collect_tracked_with(
     category: str, query: str, limit: u64, ua: str, cache_dir: str,
     exa_enabled: bool, exa_key: str, tmp_dir: str
@@ -1990,7 +1996,7 @@ fn collect_tracked_with(
     let ups = upstreams_for_with(category.clone(), query.trim().clone(), n, exa_enabled, exa_key, cache_dir.clone())
     let (hits, unresponsive, total) = run_upstreams(ups, ua.clone(), n, cache_dir.clone(), tmp_dir.clone())
     let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir.clone(), now_s)
-    if should_relax(hits.is_empty(), unresponsive.len(), total) {
+    if should_relax_hits(hits.len(), unresponsive.len(), total) {
         let relaxed = relaxed_query(query.clone())
         if !relaxed.is_empty() {
             let ups2 = upstreams_for_with(category, relaxed, n, exa_enabled, exa_key, cache_dir.clone())
@@ -2014,7 +2020,7 @@ fn collect_tracked(category: str, query: str, limit: u64, ua: str)
     let tmp_dir = blood_search.util.env_or("TMPDIR", "/tmp")
     let (hits, unresponsive, total) = run_upstreams(ups, ua.clone(), n, cache_dir.clone(), tmp_dir.clone())
     let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir.clone(), now_s)
-    if should_relax(hits.is_empty(), unresponsive.len(), total) {
+    if should_relax_hits(hits.len(), unresponsive.len(), total) {
         let relaxed = relaxed_query(query.clone())
         if !relaxed.is_empty() {
             let ups2 = upstreams_for(category, relaxed, n)

@@ -10,6 +10,17 @@ namespace blood_search
 
 pub const VERSION: str = "0.3.2"
 const DEFAULT_BIND: str = "127.0.0.1:8888"
+pub const DEFAULT_MCP_WORKERS: u64 = 8u64
+pub const MAX_MCP_WORKERS: u64 = 16u64
+
+/// Clamp `BLOOD_SEARCH_MCP_WORKERS` into `1..=MAX_MCP_WORKERS`, defaulting to `DEFAULT_MCP_WORKERS`.
+pub fn mcp_worker_count(raw: str) -> u64 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return DEFAULT_MCP_WORKERS }
+    let parsed = std.num.parse_u64(trimmed) ?? DEFAULT_MCP_WORKERS
+    if parsed == 0u64 { return 1u64 }
+    std.num.min(parsed, MAX_MCP_WORKERS)
+}
 
 pub fn usage_text() -> str {
     std.text.join([
@@ -61,12 +72,12 @@ pub fn usage_text() -> str {
         "  BLOOD_SEARCH_TRUST_FIRECRAWL  Set to 1 only for a trusted local scraper with network isolation.",
         "  BLOOD_SEARCH_WAYBACK        Set to 1 to share dead public links with archive.org.",
         "  BLOOD_SEARCH_USER_AGENT     User-Agent every upstream sees.",
-        "  BLOOD_SEARCH_SERVE_WORKERS  serve worker threads (default 8, max 32).",
+        "  BLOOD_SEARCH_SERVE_WORKERS  serve worker threads (default 16, max 32).",
         "  BLOOD_SEARCH_DAEMON_URL     Running serve daemon to proxy/coalesce through (default http://127.0.0.1:8888).",
         "  BLOOD_SEARCH_NO_DAEMON=1    Never proxy search requests through a daemon.",
         "  BLOOD_SEARCH_NO_HYDRATE=1   Disable two-stage top-K snippet hydration.",
         "  BLOOD_SEARCH_FETCH_BUDGET_MS  Overall fetch_smart wall-clock budget, 3000-25000 (default 12000).",
-        "  BLOOD_SEARCH_MCP_WORKERS    Concurrent MCP requests (default 4, max 6).",
+        "  BLOOD_SEARCH_MCP_WORKERS    Concurrent MCP requests (default 8, max 16).",
         "  TMPDIR                      Temporary directory for fetch scratch files (default /tmp).",
     ], "\n")
 }
@@ -352,8 +363,8 @@ fn serve_stdio() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock
     let mem = std.sync.Shared.new_mutex(blood_search.cache.mem_new())
     defer std.sync.Shared.release_mutex(move mem)
     let writer = std.sync.Semaphore.new(1u64)
-    let raw = blood_search.util.env_or("BLOOD_SEARCH_MCP_WORKERS", "4")
-    let workers = std.num.max(1u64, std.num.min(6u64, std.num.parse_u64(raw) ?? 4u64))
+    let raw = blood_search.util.env_or("BLOOD_SEARCH_MCP_WORKERS", "")
+    let workers = mcp_worker_count(raw)
     // Env is not shareable. Snapshot ALL of it once, then give each worker a Fixed map.
     let settings = env_snapshot_pairs()
     std.tasks.parallel_for(workers, |_i| {

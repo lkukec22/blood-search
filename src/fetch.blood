@@ -922,10 +922,13 @@ pub fn curl_get_no_redir(url: str, accept: str, ua: str, connect_ms: u64, max_ms
     bounded_get(url, accept, ua, connect_ms, max_ms, false)
 }
 
+/// Local daemon proxy budget: tight enough that even a daemon timeout + local fallback
+/// finishes comfortably inside MCP execution deadlines.
+pub const DAEMON_GET_CONNECT_MS: u64 = 500u64
+pub const DAEMON_GET_MAX_MS: u64 = 7000u64
+
 pub fn daemon_get(url: str, ua: str) -> Option<str> needs { std.sys.Process } {
-    // 14 s max-time plus the 1 s guard in `guard_ns`; the daemon's single-flight followers
-    // stop waiting at 10 s, so the client never outlives a served answer by much.
-    bounded_get(url, "application/json", ua, 500u64, 14000u64, true)
+    bounded_get(url, "application/json", ua, DAEMON_GET_CONNECT_MS, DAEMON_GET_MAX_MS, true)
 }
 
 /// Same bounded GET as `curl_get_args`, but keeps error bodies and appends the HTTP status marker

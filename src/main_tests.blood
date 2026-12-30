@@ -609,6 +609,16 @@ test "hydrate_page refuses loopback and invalid URLs without network" {
     }
 }
 
+test "mcp_worker_count and daemon budgets stay bounded for bursty scout waves" {
+    assert blood_search.mcp_worker_count("") == 8u64
+    assert blood_search.mcp_worker_count("not-a-number") == 8u64
+    assert blood_search.mcp_worker_count("0") == 1u64
+    assert blood_search.mcp_worker_count("12") == 12u64
+    assert blood_search.mcp_worker_count("99") == 16u64
+    assert blood_search.serve.DEFAULT_WORKERS == 16u64
+    assert blood_search.fetch.DAEMON_GET_MAX_MS == 7000u64
+}
+
 test "release workflow toolchain pin matches package.blood" {
     provide { std.sys.Host } {
         let pkg_opt: Option<str> = try std.sys.Fs.read_text("package.blood")

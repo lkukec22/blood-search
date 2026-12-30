@@ -2006,6 +2006,12 @@ test "relaxed_query only runs when at least one engine answered cleanly" {
     assert !blood_search.sources.should_relax(false, 5u64, 5u64)
     assert !blood_search.sources.should_relax(false, 6u64, 5u64)
     assert !blood_search.sources.should_relax(false, 0u64, 0u64)
+    // Count-based wrapper prevents inverted empty/non-empty checks at call sites.
+    assert !blood_search.sources.should_relax_hits(1u64, 0u64, 5u64)
+    assert !blood_search.sources.should_relax_hits(12u64, 2u64, 5u64)
+    assert blood_search.sources.should_relax_hits(0u64, 0u64, 5u64)
+    assert blood_search.sources.should_relax_hits(0u64, 4u64, 5u64)
+    assert !blood_search.sources.should_relax_hits(0u64, 5u64, 5u64)
 }
 
 test "Gwern relaxed query trims long and punctuated queries only when eligible" {
