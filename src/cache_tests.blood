@@ -523,48 +523,48 @@ test "per-engine breaker trips on 3 strikes, caps at 15s/30s/60s and clears on s
         assert !blood_search.cache.breaker_open(dir.clone(), "crossref", now)
         // First and second failures are recorded but do not open the breaker.
         blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
-        let (until1, strikes1) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        let (until1, strikes1, _) = blood_search.cache.breaker_state_full(dir.clone(), "crossref")
         assert strikes1 == 1u64
         assert until1 == 0u64
         assert !blood_search.cache.breaker_open(dir.clone(), "crossref", now + 1u64)
         blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now + 1u64, false)
-        let (until2, strikes2) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        let (until2, strikes2, _) = blood_search.cache.breaker_state_full(dir.clone(), "crossref")
         assert strikes2 == 2u64
         assert until2 == 0u64
         assert !blood_search.cache.breaker_open(dir.clone(), "crossref", now + 2u64)
         // Third consecutive failure trips the breaker for 15 s.
         blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now + 2u64, false)
-        let (until3, strikes3) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        let (until3, strikes3, _) = blood_search.cache.breaker_state_full(dir.clone(), "crossref")
         assert strikes3 == 3u64
         assert until3 == now + 2u64 + 15u64
         assert blood_search.cache.breaker_open(dir.clone(), "crossref", now + 16u64)
         assert !blood_search.cache.breaker_open(dir.clone(), "crossref", now + 17u64)
         // Half-open retry fails: next cooldown is 30 s.
         blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now + 17u64, false)
-        let (until4, strikes4) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        let (until4, strikes4, _) = blood_search.cache.breaker_state_full(dir.clone(), "crossref")
         assert strikes4 == 4u64
         assert until4 == now + 17u64 + 30u64
         // Next failure is capped at 60 s, and later failures stay at 60 s (never 180 s).
         blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now + 50u64, false)
-        let (until5, strikes5) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        let (until5, strikes5, _) = blood_search.cache.breaker_state_full(dir.clone(), "crossref")
         assert strikes5 == 5u64
         assert until5 == now + 50u64 + 60u64
         blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now + 200u64, false)
-        let (until6, strikes6) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        let (until6, strikes6, _) = blood_search.cache.breaker_state_full(dir.clone(), "crossref")
         assert strikes6 == 6u64
         assert until6 == now + 200u64 + 60u64
         // A success clears strikes so the next failure starts a fresh 3-strike count.
         blood_search.cache.breaker_clear(dir.clone(), "crossref")
-        let (_, cleared) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        let (_, cleared, _) = blood_search.cache.breaker_state_full(dir.clone(), "crossref")
         assert cleared == 0u64
         assert !blood_search.cache.breaker_open(dir.clone(), "crossref", now + 300u64)
         blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now + 400u64, false)
-        let (until_again, strikes_again) = blood_search.cache.breaker_state(dir.clone(), "crossref")
+        let (until_again, strikes_again, _) = blood_search.cache.breaker_state_full(dir.clone(), "crossref")
         assert strikes_again == 1u64
         assert until_again == 0u64
         // An explicit rate limit (Exa) trips immediately with the 60 s cap.
         blood_search.cache.breaker_record_failure(dir.clone(), "exa", now, true)
-        let (until_exa, strikes_exa) = blood_search.cache.breaker_state(dir.clone(), "exa")
+        let (until_exa, strikes_exa, _) = blood_search.cache.breaker_state_full(dir.clone(), "exa")
         assert strikes_exa == 3u64
         assert until_exa == now + 60u64
         assert blood_search.cache.breaker_open(dir.clone(), "exa", now + 59u64)
@@ -573,6 +573,75 @@ test "per-engine breaker trips on 3 strikes, caps at 15s/30s/60s and clears on s
         assert !blood_search.cache.breaker_open("", "crossref", now)
         blood_search.cache.breaker_record_failure("", "crossref", now, false)
         assert !blood_search.cache.breaker_open("", "crossref", now)
+    }
+}
+
+test "canonical fetch_smart cache keys fold scheme/host case, default ports and fragments" {
+    assert blood_search.cache.canonical_url_key("HTTPS://Example.COM:443/doc#sec1")
+        == "https://example.com/doc"
+    assert blood_search.cache.canonical_url_key("HTTP://Example.COM:80/doc?X=1#frag")
+        == "http://example.com/doc?X=1"
+    // Path and query keep their exact case; non-default ports stay distinct.
+    assert blood_search.cache.canonical_url_key("https://example.com:443/Doc")
+        == "https://example.com/Doc"
+    assert blood_search.cache.canonical_url_key("http://example.com:8080/a")
+        == "http://example.com:8080/a"
+    assert blood_search.cache.canonical_url_key("https://example.com:80/a")
+        == "https://example.com:80/a"
+    assert blood_search.cache.canonical_url_key(" https://example.com/a ")
+        == "https://example.com/a"
+    assert blood_search.cache.canonical_url_key("") == ""
+    assert blood_search.cache.canonical_url_key("ftp://Example.COM/x")
+        == "ftp://Example.COM/x"
+    // Only fetch_smart cache keys use the canonical URL target.
+    assert blood_search.cache.key_of("fetch_smart", "HTTPS://Example.COM:443/doc#sec1")
+        == blood_search.cache.key_of("fetch_smart", "https://example.com/doc")
+    assert blood_search.cache.key_of("search_web", "HTTPS://Example.COM:443/doc#sec1")
+        != blood_search.cache.key_of("search_web", "https://example.com/doc")
+}
+
+test "half-open breaker admits exactly one probe until it resolves" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-breaker-probe")?
+        defer root.close()?
+        let dir = root.path()
+        let now = 1_000_000u64
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        let (until, strikes, probe) = blood_search.cache.breaker_state_full(dir.clone(), "crossref")
+        assert until == now + blood_search.cache.BREAKER_BACKOFF_1
+        assert strikes == 3u64
+        assert probe == 0u64
+        // While the cooldown is still active nobody may run.
+        assert !blood_search.cache.breaker_allow(dir.clone(), "crossref", now + 10u64)
+        // At expiry the first caller claims the single half-open probe.
+        let expiry = now + blood_search.cache.BREAKER_BACKOFF_1
+        assert !blood_search.cache.breaker_open(dir.clone(), "crossref", expiry)
+        assert blood_search.cache.breaker_allow(dir.clone(), "crossref", expiry)
+        // Peers treat the engine as open while that probe is in flight.
+        assert blood_search.cache.breaker_open(dir.clone(), "crossref", expiry)
+        assert !blood_search.cache.breaker_allow(dir.clone(), "crossref", expiry)
+        assert !blood_search.cache.breaker_allow(dir.clone(), "crossref", expiry + 1u64)
+        // A crashed probe expires after BREAKER_PROBE_S and admits a fresh single probe.
+        let after_probe = expiry + blood_search.cache.BREAKER_PROBE_S
+        assert blood_search.cache.breaker_allow(dir.clone(), "crossref", after_probe)
+        assert !blood_search.cache.breaker_allow(dir.clone(), "crossref", after_probe)
+        // A failed probe closes the half-open window and records the next cooldown.
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", after_probe + 1u64, false)
+        let (until2, strikes2, probe2) = blood_search.cache.breaker_state_full(dir.clone(), "crossref")
+        assert strikes2 == 4u64
+        assert until2 == after_probe + 1u64 + blood_search.cache.BREAKER_BACKOFF_2
+        assert probe2 == 0u64
+        assert blood_search.cache.breaker_open(dir.clone(), "crossref", after_probe + 2u64)
+        assert !blood_search.cache.breaker_allow(dir.clone(), "crossref", after_probe + 2u64)
+        // After the next cooldown a probe succeeds and clears the breaker for everyone.
+        let next_expiry = until2
+        assert blood_search.cache.breaker_allow(dir.clone(), "crossref", next_expiry)
+        assert blood_search.cache.breaker_open(dir.clone(), "crossref", next_expiry)
+        blood_search.cache.breaker_clear(dir.clone(), "crossref")
+        assert !blood_search.cache.breaker_open(dir.clone(), "crossref", next_expiry)
+        assert blood_search.cache.breaker_allow(dir.clone(), "crossref", next_expiry)
     }
 }
 

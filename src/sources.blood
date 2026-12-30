@@ -1861,8 +1861,16 @@ fn exa_body_rate_limited(body: Option<str>) -> bool {
     }
 }
 
+/// Only real transport/timeout/HTTP-429/HTTP-5xx errors may advance the breaker. Benign empty
+/// bodies, zero-hit HTTP 200 replies, bot walls and 4xx client errors never trip it.
+pub fn breaker_failure_relevant(status: u64, transport_failed: bool) -> bool {
+    if transport_failed { return true }
+    status == 408u64 || status == 429u64 || status >= 500u64
+}
+
 /// Split a fan-out into engines safe to call now and engines still inside an open breaker window.
 /// Suspended engines are reported back so callers can name them in `unresponsive_engines`.
+/// A cooldown that has expired admits exactly one half-open probe through `breaker_allow`.
 pub fn filter_suspended(
     ups: Vec<blood_search.fetch.Upstream>, cache_dir: str, now_s: u64
 ) -> (Vec<blood_search.fetch.Upstream>, Vec<str>) needs { std.sys.Fs } {
@@ -1870,10 +1878,10 @@ pub fn filter_suspended(
     let suspended: Vec<str> = Vec.new()
     for i in 0..ups.len() {
         let u = ups[i].clone()
-        if blood_search.cache.breaker_open(cache_dir, u.engine.clone(), now_s) {
-            suspended.push(u.engine.clone())
-        } else {
+        if blood_search.cache.breaker_allow(cache_dir, u.engine.clone(), now_s) {
             active.push(u)
+        } else {
+            suspended.push(u.engine.clone())
         }
     }
     (active, suspended)
@@ -1886,7 +1894,9 @@ fn run_upstreams(
     let total = ups.len()
     let now_s = blood_search.util.now_epoch_s()
     let (active, suspended) = filter_suspended(ups.clone(), cache_dir.clone(), now_s)
-    let bodies = blood_search.fetch.fan_out(active.clone(), ua, tmp_dir)
+    let replies = blood_search.fetch.fan_out_replies(active.clone(), ua, tmp_dir)
+    let bodies: Vec<Option<str>> = Vec.new()
+    for i in 0..replies.len() { bodies.push(replies[i].body.clone()) }
     let (hits, failed) = collect_tracked_bodies(active.clone(), bodies.clone(), n)
     let unresponsive: Vec<str> = Vec.new()
     for i in 0..suspended.len() { unresponsive.push(suspended[i].clone()) }
@@ -1895,11 +1905,14 @@ fn run_upstreams(
         for i in 0..active.len() {
             let engine = active[i].engine.clone()
             let body = bodies.get(i) ?? .None
+            let reply = replies.get(i) ?? blood_search.fetch.UpstreamReply {
+                body: .None, status: 0u64, transport_failed: true,
+            }
             if failed.contains(engine.clone()) {
-                let explicit = engine == "exa" && exa_body_rate_limited(body)
+                let explicit = engine == "exa" && (reply.status == 429u64 || exa_body_rate_limited(body))
                 if explicit {
                     blood_search.fetch.mark_exa_cooldown(cache_dir, now_s)
-                } else {
+                } else if breaker_failure_relevant(reply.status, reply.transport_failed) {
                     blood_search.cache.breaker_record_failure(cache_dir, engine, now_s, false)
                 }
             } else {
@@ -2873,43 +2886,194 @@ fn authority_rank(row: Merged) -> u64 {
     if slop_host(host) { if boosted > 10_000u64 { boosted - 10_000u64 } else { 0u64 } } else { boosted }
 }
 
+const NEAR_DUP_MAX_CANDIDATES: u64 = 512u64;
+
+/// Exact O(1) Jaccard pre-filter: two sets can reach 78% overlap only when their sizes are within
+/// the same ratio (min*100 >= max*78).
+fn near_dup_lengths_ok(a_title: u64, b_title: u64, a_content: u64, b_content: u64) -> bool {
+    if a_title == 0u64 || b_title == 0u64 { return false }
+    let tmin = std.num.min(a_title, b_title)
+    let tmax = std.num.max(a_title, b_title)
+    if tmin * 100u64 < tmax * NEAR_DUP_JACCARD_PCT { return false }
+    if a_content >= 24u64 && b_content >= 24u64 {
+        let cmin = std.num.min(a_content, b_content)
+        let cmax = std.num.max(a_content, b_content)
+        if cmin * 100u64 < cmax * NEAR_DUP_JACCARD_PCT { return false }
+    }
+    true
+}
+
+struct NearDupCorpus {
+    titles: Vec<Vec<u64>>,
+    contents: Vec<Vec<u64>>,
+    title_len: Vec<u64>,
+    content_len: Vec<u64>,
+}
+
+fn near_dup_candidates(index: view std.Map<u64, Vec<u64>>, tris: [u64]) -> Vec<u64> {
+    let candidates: Vec<u64> = Vec.new()
+    for t in 0..tris.len() {
+        match index.lookup(tris[t]) {
+            .Some(bucket) => {
+                for b in 0..bucket.len() { candidates.push(bucket[b]) }
+            },
+            .None => (),
+        }
+    }
+    candidates.sort_unstable_by(|a: u64, b: u64| -> std.Ordering {
+        if a < b { return .Less }
+        if a > b { return .Greater }
+        .Equal
+    })
+    let unique: Vec<u64> = Vec.new()
+    for i in 0..candidates.len() {
+        if unique.is_empty() || unique[unique.len() - 1u64] != candidates[i] {
+            unique.push(candidates[i])
+        }
+    }
+    unique
+}
+
+fn near_dup_scan(
+    corpus: view NearDupCorpus,
+    i: u64,
+    candidates: Vec<u64>,
+    kept_idx: view Vec<u64>,
+) -> Option<u64> {
+    let checks: u64 = 0u64
+    let c: u64 = 0u64
+    while c < candidates.len() && checks < NEAR_DUP_MAX_CANDIDATES {
+        let j = candidates[c]
+        c = c + 1u64
+        checks = checks + 1u64
+        let k = kept_idx[j]
+        if near_dup_lengths_ok(
+            corpus.title_len[i], corpus.title_len[k], corpus.content_len[i], corpus.content_len[k]
+        ) {
+            if near_dup_rows(
+                corpus.titles[i].view_of(), corpus.contents[i].view_of(),
+                corpus.titles[k].view_of(), corpus.contents[k].view_of()
+            ) {
+                return .Some(j)
+            }
+        }
+    }
+    .None
+}
+
+fn near_dup_index_add(mut index: std.Map<u64, Vec<u64>>, tris: [u64], pos: u64) {
+    for t in 0..tris.len() {
+        let tri = tris[t]
+        match index.lookup(tri) {
+            .Some(bucket) => {
+                let next_bucket = bucket
+                next_bucket.push(pos)
+                index.insert(tri, move next_bucket)
+            },
+            .None => {
+                let next_bucket: Vec<u64> = Vec.new()
+                next_bucket.push(pos)
+                index.insert(tri, move next_bucket)
+            },
+        }
+    }
+}
+
 /// Collapse syndicated / near-duplicate results (trigram Jaccard >= 0.78 on title or snippet),
-/// keeping the higher-authority canonical URL.
+/// keeping the higher-authority canonical URL. Candidates come from an inverted trigram index
+/// plus an exact length-ratio pre-filter, and checks are capped per row so large multi-engine
+/// merges stay bounded without losing normal dedupe quality.
 pub fn dedupe_near(rows: Vec<Merged>) -> Vec<Merged> {
     if rows.len() < 2u64 { return rows.clone() }
     let titles: Vec<Vec<u64>> = Vec.new()
     let contents: Vec<Vec<u64>> = Vec.new()
+    let title_len: Vec<u64> = Vec.new()
+    let content_len: Vec<u64> = Vec.new()
     for i in 0..rows.len() {
-        titles.push(tri_hash_vec(rows[i].title.clone()))
-        contents.push(tri_hash_vec(rows[i].content.clone()))
+        let t = tri_hash_vec(rows[i].title.clone())
+        let c = tri_hash_vec(rows[i].content.clone())
+        title_len.push(t.len())
+        content_len.push(c.len())
+        titles.push(t)
+        contents.push(c)
     }
+    let corpus = NearDupCorpus { titles, contents, title_len, content_len }
     let kept: Vec<Merged> = Vec.new()
     let kept_idx: Vec<u64> = Vec.new()
+    // Trigram -> kept-row positions. Any pair at/above the Jaccard threshold shares a trigram, so
+    // only rows present in these buckets can ever need an O(n) Jaccard comparison.
+    let index: std.Map<u64, Vec<u64>> = std.Map.new()
     for i in 0..rows.len() {
         let row = rows[i].clone()
-        let merged_into: u64 = 999_999u64
-        let j: u64 = 0u64
-        while j < kept.len() && merged_into == 999_999u64 {
-            let k = kept_idx[j]
-            if near_dup_rows(
-                titles[i].view_of(), contents[i].view_of(), titles[k].view_of(), contents[k].view_of()
-            ) {
-                merged_into = j
-            }
-            j = j + 1u64
-        }
-        if merged_into == 999_999u64 {
-            kept.push(row)
-            kept_idx.push(i)
-        } else {
-            let existing = kept[merged_into].clone()
-            if authority_rank(row.clone()) > authority_rank(existing) {
-                kept[merged_into] = row
-                kept_idx[merged_into] = i
-            }
+        let candidates = near_dup_candidates(index, corpus.titles[i].view_of())
+        let merged_into = near_dup_scan(corpus, i, candidates, kept_idx)
+        match merged_into {
+            .None => {
+                let pos = kept.len()
+                kept.push(row)
+                kept_idx.push(i)
+                near_dup_index_add(mut index, corpus.titles[i].view_of(), pos)
+            },
+            .Some(j) => {
+                let existing = kept[j].clone()
+                if authority_rank(row.clone()) > authority_rank(existing) {
+                    kept[j] = row
+                    kept_idx[j] = i
+                    near_dup_index_add(mut index, corpus.titles[i].view_of(), j)
+                }
+            },
         }
     }
     kept
+}
+
+fn primary_canon(urls: Vec<str>) -> str {
+    let chosen = urls[0u64].clone()
+    for i in 1..urls.len() {
+        chosen = preferred_url(chosen, urls[i].clone())
+    }
+    chosen
+}
+
+/// Normalize and keep every valid URL on the hit, not only the primary one, so a mirror, DOI, or
+/// arXiv alternate URL merges cross-engine duplicates and boosts consensus.
+fn hit_canon_urls(urls: Vec<str>) -> Vec<str> {
+    let canon_urls: Vec<str> = Vec.new()
+    let seen_urls: Set<str> = Set.new()
+    for u in 0..urls.len() {
+        let c = canon_url(urls[u].clone())
+        // The output filter: a relative or schemeless URL is not a citation, so it is dropped
+        // here, the one funnel both the wire format and the Markdown renderer go through.
+        if !is_http_url(c.clone()) { continue }
+        if seen_urls.contains(c.clone()) { continue }
+        seen_urls.insert(c.clone())
+        canon_urls.push(c)
+    }
+    canon_urls
+}
+
+fn hit_excluded_any(title: str, canon_urls: Vec<str>, content: str, excluded: Vec<str>) -> bool {
+    for u in 0..canon_urls.len() {
+        if hit_has_excluded(title, canon_urls[u].clone(), content, excluded) {
+            return true
+        }
+    }
+    false
+}
+
+fn hit_paper_keys(canon_urls: Vec<str>, title: str, engine: str) -> Vec<str> {
+    let keys: Vec<str> = Vec.new()
+    let key_seen: Set<str> = Set.new()
+    for u in 0..canon_urls.len() {
+        let ks = paper_keys(canon_urls[u].clone(), title, engine)
+        for j in 0..ks.len() {
+            if !key_seen.contains(ks[j].clone()) {
+                key_seen.insert(ks[j].clone())
+                keys.push(ks[j].clone())
+            }
+        }
+    }
+    keys
 }
 
 pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category: str) -> Vec<Merged> {
@@ -2919,20 +3083,21 @@ pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category:
     for i in 0..hits.len() {
         let h = hits[i].clone()
         if h.urls.is_empty() { continue }
-        let canon = canon_url(h.urls[0u64].clone())
-        // The output filter: a relative or schemeless URL is not a citation, so it is dropped here,
-        // the one funnel both the wire format and the Markdown renderer go through.
-        if !is_http_url(canon.clone()) { continue }
+        let canon_urls = hit_canon_urls(h.urls.clone())
+        if canon_urls.is_empty() { continue }
+        let canon = primary_canon(canon_urls.clone())
         let engine = h.source.clone()
         let hit_content = content_of(h.snippet.clone(), h.meta.clone())
-        if hit_has_excluded(h.title.clone(), canon.clone(), hit_content, spec.excluded) { continue }
+        if hit_excluded_any(h.title.clone(), canon_urls.clone(), hit_content.clone(), spec.excluded) {
+            continue
+        }
         let pos = acc.ranks.lookup(engine.clone()) ?? 0u64
         acc.ranks.insert(engine.clone(), pos + 1u64)
         let base = base_score(
             tokens, clean_query_for(spec), spec.quoted_phrases,
             h.clone(), canon.clone(), pos
         )
-        let keys = paper_keys(canon.clone(), h.title.clone(), engine.clone())
+        let keys = hit_paper_keys(canon_urls, h.title.clone(), engine.clone())
         absorb_merged(
             mut acc, keys, canon, h.title.clone(),
             content_of(h.snippet.clone(), h.meta.clone()), engine, base,

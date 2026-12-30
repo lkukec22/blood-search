@@ -797,8 +797,8 @@ pub fn secs_text(ms: u64) -> str {
     "${whole}.${tenth}"
 }
 
-fn curl_capture(args: Vec<str>, hard_ns: u64) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.Command {
+fn curl_command(args: Vec<str>, hard_ns: u64) -> std.sys.Command {
+    std.sys.Command {
         program: "curl",
         args: args.clone(),
         cwd: "",
@@ -806,9 +806,60 @@ fn curl_capture(args: Vec<str>, hard_ns: u64) -> Option<str> needs { std.sys.Pro
         stderr: std.sys.Stream.Null,
         timeout_ns: hard_ns,
     }
+}
+
+fn curl_capture(args: Vec<str>, hard_ns: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = curl_command(args, hard_ns)
     let .Ok(o) = try std.sys.Process.run_status(cmd) else { return .None }
     if o.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
     .Some(o.stdout)
+}
+
+const STATUS_MARKER: str = "\n__blood_search_status__:";
+
+fn find_last(hay: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from: u64 = 0u64
+    while from < hay.len() {
+        match try hay.find_from(needle, from) {
+            .Ok(i) => {
+                found = .Some(i)
+                from = i + 1u64
+            },
+            .Err(_) => break,
+        }
+    }
+    found
+}
+
+/// Run curl without `-f` and with a trailing HTTP status marker, so the caller can distinguish
+/// transport/timeout failures (status 0), HTTP errors (429/5xx) and healthy empty 200 responses.
+fn curl_probe(args: Vec<str>, hard_ns: u64) -> UpstreamReply needs { std.sys.Process } {
+    let cmd = curl_command(args, hard_ns)
+    let .Ok(o) = try std.sys.Process.run_status(cmd) else {
+        return UpstreamReply { body: .None, status: 0u64, transport_failed: true }
+    };
+    let out = o.stdout
+    let exited_ok = o.status == (std.sys.Exit.Code { code: 0u8 })
+    let marker = STATUS_MARKER.clone()
+    let Some(pos) = find_last(out.clone(), marker.clone()) else {
+        if !exited_ok || out.trim().is_empty() {
+            return UpstreamReply { body: .None, status: 0u64, transport_failed: !exited_ok }
+        }
+        return UpstreamReply { body: .Some(out), status: 200u64, transport_failed: false }
+    }
+    let code_text = out[(pos + marker.len())..].trim().clone()
+    let status = std.num.parse_u64(code_text) ?? 0u64
+    let body = out[0u64..pos].clone()
+    let transport_failed = !exited_ok || status == 0u64
+    if transport_failed {
+        return UpstreamReply { body: .None, status: status, transport_failed: true }
+    }
+    if status >= 200u64 && status < 300u64 && !body.trim().is_empty() {
+        UpstreamReply { body: .Some(body), status: status, transport_failed: false }
+    } else {
+        UpstreamReply { body: .None, status: status, transport_failed: false }
+    }
 }
 
 /// Run one command and keep its output even on a non-zero exit; a missing program is reported
@@ -890,12 +941,28 @@ pub fn daemon_get(url: str, ua: str) -> Option<str> needs { std.sys.Process } {
     bounded_get(url, "application/json", ua, 500u64, 14000u64, true)
 }
 
-/// One bounded GET: gzip accepted (StackExchange and GitHub both compress), connect and read
-/// budgets tight. `None` on timeout, HTTP error or offline.
-pub fn curl_get(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u64) -> Option<str> needs { std.sys.Process } {
-    let body = curl_capture(curl_get_args(url, accept, ua, connect_ms, max_ms), guard_ns(max_ms)) ?? ""
-    if body.trim().is_empty() { return .None }
-    .Some(body)
+/// Same bounded GET as `curl_get_args`, but keeps error bodies and appends the HTTP status marker
+/// so callers can classify transport/timeout/429/5xx failures separately from benign 200 replies.
+pub fn curl_get_probe_args(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u64) -> Vec<str> {
+    let base = curl_get_args(url, accept, ua, connect_ms, max_ms)
+    let out: Vec<str> = Vec.new()
+    for i in 0..base.len() {
+        let a = base[i].clone()
+        if a == "-fsSL" {
+            out.push("-sSL")
+        } else if a == "--" {
+            out.push("-w")
+            out.push("${STATUS_MARKER}%{http_code}")
+            out.push("--")
+        } else {
+            out.push(a)
+        }
+    }
+    out
+}
+
+pub fn curl_get_reply(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u64) -> UpstreamReply needs { std.sys.Process } {
+    curl_probe(curl_get_probe_args(url, accept, ua, connect_ms, max_ms), guard_ns(max_ms))
 }
 
 /// Argument vector for the Firecrawl JSON POST: no config injection, no redirects and a 5 MiB
@@ -1007,25 +1074,43 @@ fn curl_key_config_write(key: str, tmp_dir: str) -> Option<str>
     .Some(path)
 }
 
-pub fn curl_post_json_budget(
+pub fn curl_post_json_budget_probe_args(
+    url: str, payload: str, accept: str, ua: str, connect_ms: u64, max_ms: u64, config_path: str
+) -> Vec<str> {
+    let base = curl_post_json_budget_args(url, payload, accept, ua, connect_ms, max_ms, config_path)
+    let args: Vec<str> = Vec.new()
+    for i in 0..base.len() {
+        let a = base[i].clone()
+        if a == "-fsSL" {
+            args.push("-sSL")
+        } else if a == "--" {
+            args.push("-w")
+            args.push("${STATUS_MARKER}%{http_code}")
+            args.push("--")
+        } else {
+            args.push(a)
+        }
+    }
+    args
+}
+
+pub fn curl_post_json_budget_reply(
     url: str, payload: str, accept: str, ua: str, connect_ms: u64, max_ms: u64, api_key: str,
     tmp_dir: str
-) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+) -> UpstreamReply needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
     let config_path = if api_key.trim().is_empty() {
         ""
     } else {
         match curl_key_config_write(api_key.clone(), tmp_dir) {
             .Some(p) => p,
-            .None => return .None,
+            .None => return UpstreamReply { body: .None, status: 0u64, transport_failed: true },
         }
     };
     defer cleanup_curl_config(config_path.clone())
-    let body = curl_capture(
-        curl_post_json_budget_args(url, payload, accept, ua, connect_ms, max_ms, config_path),
+    curl_probe(
+        curl_post_json_budget_probe_args(url, payload, accept, ua, connect_ms, max_ms, config_path),
         guard_ns(max_ms),
-    ) ?? ""
-    if body.trim().is_empty() { return .None }
-    .Some(body)
+    )
 }
 
 // ---------------------------------------------------------------- DNS validation & URL hops
@@ -2868,16 +2953,26 @@ pub struct Upstream {
     pub api_key: str = "",
 }
 
+/// One upstream call with enough HTTP status detail for honest breaker accounting: a transport
+/// failure/timeout has `status = 0` and `transport_failed = true`; a healthy HTTP 200 that merely
+/// returned no body is `status = 200, body = None, transport_failed = false`.
+pub struct UpstreamReply {
+    pub body: Option<str>,
+    pub status: u64,
+    pub transport_failed: bool,
+}
+
 /// Run every upstream at once (`std.tasks.par_map`), so a query costs the slowest single call
 /// instead of their sum. Bodies keep request order; a dead source is simply `None` and never fails
-/// the call.
-pub fn fan_out(upstreams: Vec<Upstream>, ua: str, tmp_dir: str) -> Vec<Option<str>>
+/// the call. Each reply keeps the HTTP status and transport outcome so the breaker only counts
+/// real transport/timeout/429/5xx errors and ignores benign empty or zero-hit 200s.
+pub fn fan_out_replies(upstreams: Vec<Upstream>, ua: str, tmp_dir: str) -> Vec<UpstreamReply>
     needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     std.tasks.par_map(upstreams, |u| {
         if u.post_body.is_empty() {
-            curl_get(u.url.clone(), u.accept.clone(), ua.clone(), SEARCH_CONNECT_MS, u.budget_ms)
+            curl_get_reply(u.url.clone(), u.accept.clone(), ua.clone(), SEARCH_CONNECT_MS, u.budget_ms)
         } else {
-            curl_post_json_budget(
+            curl_post_json_budget_reply(
                 u.url.clone(), u.post_body.clone(), u.accept.clone(), ua.clone(),
                 SEARCH_CONNECT_MS, u.budget_ms, u.api_key.clone(), tmp_dir.clone()
             )

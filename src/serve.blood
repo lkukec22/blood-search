@@ -371,15 +371,6 @@ pub fn cacheable_body(body: str) -> bool {
     !body.contains("\"results\":[]")
 }
 
-/// Deferred leader cleanup: if the leader did not finish normally, abort its flight row so no
-/// zombie entry can pin later callers.
-fn abort_unfinished(mut finished: bool, mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>, key: str) {
-    if finished { return }
-    std.sync.Shared.with_mutex(mem, |mut cache| {
-        blood_search.cache.inflight_abort(mut cache.inflight, key.clone())
-    })
-}
-
 /// One `/search` answer: the in-memory tier first, then the disk cache, then the network.
 pub fn answer(
     mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
@@ -476,7 +467,7 @@ pub fn answer_with_canned(
     // Leader: one upstream fan-out serves every waiter. If this path returns or unwinds early
     // before `inflight_finish`, the defer aborts the flight row instead of leaving a zombie.
     let finished = false
-    defer abort_unfinished(mut finished, mem, key.clone())
+    defer blood_search.cache.shared_abort_unfinished(mut finished, mem, key.clone())
     let (body, cacheable) = resolve_body(
         query, n, cat, compact, cache_dir, ua, canned, exa_enabled, exa_key, tmp_dir
     )

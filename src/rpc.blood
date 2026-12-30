@@ -498,8 +498,124 @@ fn arg_u64(msg: std.json.Value, key: str, fallback: u64) -> u64 {
     }
 }
 
-/// Answer one JSON-RPC line for the search server; `None` for blank input or a notification.
-pub fn handle_rpc_line(line: str) -> Option<str>
+/// How long an MCP single-flight follower waits for its leader before answering with a timeout.
+pub const INFLIGHT_TIMEOUT_NS: u64 = 10_000_000_000u64;
+const INFLIGHT_POLL_MS: i64 = 5i64;
+pub const INFLIGHT_TIMEOUT_TEXT: str = "error: timed out waiting for in-flight request";
+
+fn flight_encode(text: str, failed: bool) -> str {
+    if failed { "1${text}" } else { "0${text}" }
+}
+
+fn flight_decode(body: str) -> (str, bool) {
+    if body.starts_with("1") { (body[1u64..].clone(), true) }
+    else if body.starts_with("0") { (body[1u64..].clone(), false) }
+    else { (body.clone(), false) }
+}
+
+fn rpc_flight_enter(
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>, key: str
+) -> blood_search.cache.FlightTicket needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex(mem, |mut cache| {
+        blood_search.cache.inflight_enter(mut cache.inflight, key.clone())
+    })
+}
+
+fn rpc_flight_wait(
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>, key: str
+) -> Option<str> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + INFLIGHT_TIMEOUT_NS
+    while true {
+        let polled = std.sync.Shared.with_mutex(mem, |mut cache| {
+            blood_search.cache.inflight_poll(cache.inflight, key.clone())
+        })
+        match polled {
+            .Some(body) => {
+                std.sync.Shared.with_mutex(mem, |mut cache| {
+                    blood_search.cache.inflight_leave(mut cache.inflight, key.clone())
+                })
+                return .Some(body)
+            },
+            .None => {
+                if std.sys.Clock.now() >= deadline {
+                    std.sync.Shared.with_mutex(mem, |mut cache| {
+                        blood_search.cache.inflight_leave(mut cache.inflight, key.clone())
+                    })
+                    return .None
+                }
+                std.sys.Clock.sleep(std.time.millis(INFLIGHT_POLL_MS))
+            },
+        }
+    }
+    .None
+}
+
+fn rpc_flight_finish(
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+    key: str,
+    text: str,
+    failed: bool,
+) {
+    let body = flight_encode(text, failed)
+    std.sync.Shared.with_mutex(mem, |mut cache| {
+        blood_search.cache.inflight_finish(mut cache.inflight, key.clone(), body.clone())
+    })
+}
+
+fn search_flight_key(name: str, query: str, limit: u64, categories: str) -> str needs { std.sys.Env } {
+    let cat = if name == "search_papers" {
+        "science"
+    } else if name == "search_blogs" {
+        "blogs"
+    } else if name == "search_code" {
+        "it"
+    } else if name == "search_rare" {
+        "rare"
+    } else {
+        blood_search.sources.normalize_category(categories)
+    }
+    let n = blood_search.fetch.clamp_limit(limit)
+    let hydrate = blood_search.sources.hydrate_enabled()
+    let target = "${name}\n${blood_search.cache.normalize_target(query)}\n${cat}\n${n}\n${hydrate}"
+    blood_search.cache.key_of("mcp_search", target)
+}
+
+fn fetch_flight_key(target: str, max_chars: u64, offset: u64, find: str) -> str {
+    let cap = blood_search.fetch.clamp_max_chars(max_chars)
+    let url = blood_search.cache.canonical_url_key(target)
+    blood_search.cache.key_of("mcp_fetch", "${url}\n${cap}\n${offset}\n${find}")
+}
+
+/// Join an in-flight row for `key`: returns the ready/waiting reply when another caller owns the
+/// flight, or `None` when this caller is the leader and must run the work.
+fn flight_join(
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+    key: str,
+    id_json: str,
+) -> Option<str> needs { std.sys.Clock } {
+    let ticket = rpc_flight_enter(mem, key.clone())
+    if ticket.role == 2u8 {
+        let (text, failed) = flight_decode(ticket.body)
+        return .Some(rpc_text(id_json, text, failed))
+    }
+    if ticket.role == 1u8 {
+        match rpc_flight_wait(mem, key.clone()) {
+            .Some(body) => {
+                let (text, failed) = flight_decode(body)
+                return .Some(rpc_text(id_json, text, failed))
+            },
+            .None => return .Some(rpc_text(id_json, INFLIGHT_TIMEOUT_TEXT.clone(), true)),
+        }
+    }
+    .None
+}
+
+/// Answer one JSON-RPC line over a shared in-memory cache/in-flight table, so concurrent identical
+/// MCP search or fetch calls coalesce on one leader and reuse its result.
+pub fn handle_rpc_line_with(
+    line: str,
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+) -> Option<str>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .None }
@@ -528,57 +644,92 @@ pub fn handle_rpc_line(line: str) -> Option<str>
         return .Some(rpc_result(id_json, "{}"))
     }
     if method == "tools/call" {
-        return .Some(call_tool(msg, id_json))
+        return .Some(call_tool(msg, id_json, mem))
     }
     .Some(rpc_error_code(id_json, -32601i64, "Unknown method: ${method}"))
 }
 
-fn call_tool(msg: std.json.Value, id_json: str) -> str
+fn call_search_tool(
+    msg: std.json.Value,
+    name: str,
+    id_json: str,
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let query = arg_str(msg, "query")
+    if query.trim().is_empty() {
+        return rpc_error_code(id_json, -32602i64, "Invalid params: query is required")
+    }
+    if query.len() > 8192u64 || arg_str(msg, "categories").len() > 512u64 {
+        return rpc_error_code(id_json, -32602i64, "Invalid params: search input too long")
+    }
+    let limit = arg_u64(msg, "limit", blood_search.fetch.DEFAULT_LIMIT)
+    let categories = arg_str(msg, "categories")
+    let key = search_flight_key(name.clone(), query.clone(), limit, categories.clone())
+    if flight_join(mem, key.clone(), id_json.clone()) is .Some(reply) { return reply }
+    let finished = false
+    defer blood_search.cache.shared_abort_unfinished(mut finished, mem, key.clone())
+    let text = if name == "search_papers" {
+        search_papers(query, limit)
+    } else if name == "search_blogs" {
+        search_blogs(query, limit)
+    } else if name == "search_code" {
+        search_code(query, limit)
+    } else if name == "search_rare" {
+        search_rare(query, limit)
+    } else {
+        search_web(query, limit, categories)
+    }
+    let failed = false
+    rpc_flight_finish(mem, key.clone(), text.clone(), failed)
+    finished = true
+    rpc_text(id_json, text, failed)
+}
+
+fn call_fetch_tool(
+    msg: std.json.Value,
+    id_json: str,
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let target = arg_str(msg, "url")
+    if target.trim().is_empty() {
+        return rpc_error_code(id_json, -32602i64, "Invalid params: url is required")
+    }
+    let requested = arg_u64(msg, "max_chars", blood_search.fetch.DEFAULT_MAX_CHARS)
+    let max_chars = if requested < 500u64 { 500u64 } else { requested }
+    let offset = arg_u64(msg, "offset", 0u64)
+    let find = arg_str(msg, "find")
+    if find.len() > 8192u64 {
+        return rpc_error_code(id_json, -32602i64, "Invalid params: find input too long")
+    }
+    let key = fetch_flight_key(target.clone(), max_chars, offset, find.clone())
+    if flight_join(mem, key.clone(), id_json.clone()) is .Some(reply) { return reply }
+    let finished = false
+    defer blood_search.cache.shared_abort_unfinished(mut finished, mem, key.clone())
+    let text = blood_search.fetch.fetch_smart_query(target, max_chars, offset, find)
+    let failed = text.starts_with("error:")
+    rpc_flight_finish(mem, key.clone(), text.clone(), failed)
+    finished = true
+    rpc_text(id_json, text, failed)
+}
+
+fn call_tool(
+    msg: std.json.Value,
+    id_json: str,
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let name = param_str(msg, "name")
     if name.trim().is_empty() {
         return rpc_error_code(id_json, -32602i64, "Invalid params: name is required")
     }
-    let query = arg_str(msg, "query")
     if name == "search_papers" || name == "search_blogs" || name == "search_code" || name == "search_rare" || name == "search_web" {
-        if query.trim().is_empty() {
-            return rpc_error_code(id_json, -32602i64, "Invalid params: query is required")
-        }
-        if query.len() > 8192u64 || arg_str(msg, "categories").len() > 512u64 {
-            return rpc_error_code(id_json, -32602i64, "Invalid params: search input too long")
-        }
-        let limit = arg_u64(msg, "limit", blood_search.fetch.DEFAULT_LIMIT)
-        let text = if name == "search_papers" {
-            search_papers(query, limit)
-        } else if name == "search_blogs" {
-            search_blogs(query, limit)
-        } else if name == "search_code" {
-            search_code(query, limit)
-        } else if name == "search_rare" {
-            search_rare(query, limit)
-        } else {
-            search_web(query, limit, arg_str(msg, "categories"))
-        }
-        return rpc_text(id_json, text, false)
+        return call_search_tool(msg, name, id_json, mem)
     }
     if name == "page_links" { return call_links(msg, id_json) }
     if name == "compare_pages" { return compare_pages(msg, id_json) }
-    if name == "fetch_smart" {
-        let target = arg_str(msg, "url")
-        if target.trim().is_empty() {
-            return rpc_error_code(id_json, -32602i64, "Invalid params: url is required")
-        }
-        let requested = arg_u64(msg, "max_chars", blood_search.fetch.DEFAULT_MAX_CHARS)
-        let max_chars = if requested < 500u64 { 500u64 } else { requested }
-        let offset = arg_u64(msg, "offset", 0u64)
-        let find = arg_str(msg, "find")
-        if find.len() > 8192u64 {
-            return rpc_error_code(id_json, -32602i64, "Invalid params: find input too long")
-        }
-        let text = blood_search.fetch.fetch_smart_query(target, max_chars, offset, find)
-        let failed = text.starts_with("error:")
-        return rpc_text(id_json, text, failed)
-    }
+    if name == "fetch_smart" { return call_fetch_tool(msg, id_json, mem) }
     rpc_text(id_json, "error: Unknown tool: ${name}", true)
 }
 

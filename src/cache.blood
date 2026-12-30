@@ -26,6 +26,8 @@ pub const BREAKER_BACKOFF_2: u64 = 30u64
 pub const BREAKER_BACKOFF_3: u64 = 60u64
 /// Consecutive failures required before a transient timeout may open the breaker.
 pub const BREAKER_MIN_STRIKES: u64 = 3u64
+/// How long a single half-open probe owns the breaker before peers may try again.
+pub const BREAKER_PROBE_S: u64 = 15u64
 
 /// One hot response held in RAM: the key, when it was stored, and its ready-to-send body.
 pub struct MemEntry {
@@ -86,9 +88,50 @@ pub fn hex64(n: u64) -> str {
     out.to_str() ?? "0000000000000000"
 }
 
+/// Canonical cache target for `fetch_smart`: lowercase scheme and host, strip default
+/// `:80`/`:443` ports and drop `#fragment`; path and query keep their exact bytes.
+pub fn canonical_url_key(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.is_empty() { return s }
+    let low = blood_search.util.ascii_lower(s.clone())
+    let scheme = if low.starts_with("https://") {
+        "https"
+    } else if low.starts_with("http://") {
+        "http"
+    } else {
+        return s
+    }
+    let rest = if scheme == "https" { s[8u64..].clone() } else { s[7u64..].clone() }
+    let no_frag = match try rest.find("#") {
+        .Ok(i) => rest[0u64..i].clone(),
+        .Err(_) => rest.clone(),
+    }
+    let bytes = std.bytes.of_str(no_frag.clone())
+    let end: u64 = 0u64
+    while end < bytes.len() {
+        let b = bytes[end]
+        if b == 47u8 || b == 63u8 { break }
+        end = end + 1u64
+    }
+    let authority = blood_search.util.ascii_lower(no_frag[0u64..end].clone())
+    let tail = no_frag[end..].clone()
+    let default_port = if scheme == "https" { ":443" } else { ":80" }
+    let host = if authority.ends_with(default_port.clone()) {
+        authority[0u64..(authority.len() - default_port.len())].clone()
+    } else {
+        authority.clone()
+    }
+    "${scheme}://${host}${tail}"
+}
+
 /// Cache key for one tool and its query (or URL).
 pub fn key_of(tool: str, target: str) -> str {
-    hex64(fnv1a64("${tool}\n${target}"))
+    let normalized = if tool == "fetch_smart" {
+        canonical_url_key(target)
+    } else {
+        target
+    }
+    hex64(fnv1a64("${tool}\n${normalized}"))
 }
 
 fn collapse_ws_local(s: str) -> str {
@@ -118,33 +161,61 @@ pub fn breaker_path(dir: str, engine: str) -> str {
     "${dir}/${BREAKER_PREFIX}${engine}"
 }
 
-fn parse_breaker(raw: str) -> (u64, u64) {
+fn parse_breaker(raw: str) -> (u64, u64, u64) {
     let trimmed = raw.trim().clone()
-    if trimmed.is_empty() { return (0u64, 0u64) }
-    match try trimmed.find("\t") {
-        .Ok(tab) => {
-            let until = std.num.parse_u64(trimmed[0u64..tab].trim().clone()) ?? 0u64
-            let strikes = std.num.parse_u64(trimmed[(tab + 1u64)..].trim().clone()) ?? 0u64
-            (until, strikes)
-        },
-        .Err(_) => (std.num.parse_u64(trimmed) ?? 0u64, 1u64),
+    if trimmed.is_empty() { return (0u64, 0u64, 0u64) }
+    let parts = trimmed.split("\t")
+    if parts.len() == 1u64 {
+        return (std.num.parse_u64(trimmed) ?? 0u64, 1u64, 0u64)
     }
+    let until = std.num.parse_u64(parts[0u64].trim().clone()) ?? 0u64
+    let strikes = std.num.parse_u64(parts[1u64].trim().clone()) ?? 0u64
+    let probe = if parts.len() >= 3u64 {
+        std.num.parse_u64(parts[2u64].trim().clone()) ?? 0u64
+    } else {
+        0u64
+    }
+    (until, strikes, probe)
 }
 
-/// The stored `(until_epoch_s, strikes)` for one engine; `(0, 0)` when missing or unreadable.
-pub fn breaker_state(dir: str, engine: str) -> (u64, u64) needs { std.sys.Fs } {
-    if dir.is_empty() || engine.is_empty() { return (0u64, 0u64) }
-    if !private_dir(dir) { return (0u64, 0u64) }
-    let Some(raw) = read_cache_text(breaker_path(dir, engine), 128u64) else { return (0u64, 0u64) }
+/// The stored `(until_epoch_s, strikes, probe_until_epoch_s)` for one engine.
+pub fn breaker_state_full(dir: str, engine: str) -> (u64, u64, u64) needs { std.sys.Fs } {
+    if dir.is_empty() || engine.is_empty() { return (0u64, 0u64, 0u64) }
+    if !private_dir(dir) { return (0u64, 0u64, 0u64) }
+    let Some(raw) = read_cache_text(breaker_path(dir, engine), 128u64) else { return (0u64, 0u64, 0u64) }
     parse_breaker(raw)
 }
 
-/// True while the engine is inside an open breaker window (`now_s < until_epoch_s`).
+/// True while the engine is inside an open breaker window or a half-open probe is in flight.
 pub fn breaker_open(dir: str, engine: str, now_s: u64) -> bool needs { std.sys.Fs } {
     if dir.is_empty() { return false }
-    let (until, strikes) = breaker_state(dir, engine)
-    if until == 0u64 && strikes == 0u64 { return false }
-    now_s < until
+    let (until, strikes, probe_until) = breaker_state_full(dir, engine)
+    if until == 0u64 && strikes == 0u64 && probe_until == 0u64 { return false }
+    if now_s < until { return true }
+    probe_until != 0u64 && now_s < probe_until
+}
+
+/// May this caller run the engine right now? Closed breakers always allow. Once a cooldown has
+/// expired, exactly one caller atomically claims the half-open probe; peers keep treating the
+/// engine as open until the probe succeeds (`breaker_clear`) or fails (`breaker_record_failure`).
+pub fn breaker_allow(dir: str, engine: str, now_s: u64) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || engine.is_empty() { return true }
+    let (until, strikes, probe_until) = breaker_state_full(dir, engine)
+    if until == 0u64 && strikes == 0u64 && probe_until == 0u64 { return true }
+    if now_s < until { return false }
+    if probe_until != 0u64 && now_s < probe_until { return false }
+    if strikes < BREAKER_MIN_STRIKES { return true }
+    let Some(lock) = breaker_lock(dir, engine) else { return true }
+    defer std.sys.Fs.Lock.release(move lock)
+    let (until2, strikes2, probe2) = breaker_state_full(dir, engine)
+    if now_s < until2 { return false }
+    if probe2 != 0u64 && now_s < probe2 { return false }
+    if strikes2 < BREAKER_MIN_STRIKES { return true }
+    let body = "${until2}\t${strikes2}\t${now_s + BREAKER_PROBE_S}"
+    let _ = try { std.sys.Fs.write_atomic(breaker_path(dir, engine), std.bytes.of_str(body))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    true
 }
 
 /// Record one failure. A transient failure only opens the breaker on the third consecutive
@@ -167,7 +238,7 @@ pub fn breaker_record_failure(
     if dir.is_empty() || engine.is_empty() { return }
     let Some(lock) = breaker_lock(dir, engine) else { return }
     defer std.sys.Fs.Lock.release(move lock)
-    let (_, strikes) = breaker_state(dir, engine)
+    let (_, strikes, _) = breaker_state_full(dir, engine)
     let next: u64 = std.num.min(strikes, 1_000_000u64) + 1u64
     let backoff = if explicit_rate_limit {
         if next < BREAKER_MIN_STRIKES { next = BREAKER_MIN_STRIKES }
@@ -182,7 +253,7 @@ pub fn breaker_record_failure(
         BREAKER_BACKOFF_3
     }
     let until = if backoff == 0u64 { 0u64 } else { now_s + backoff }
-    let body = "${until}\t${next}"
+    let body = "${until}\t${next}\t0"
     let _ = try { std.sys.Fs.write_atomic(breaker_path(dir, engine), std.bytes.of_str(body))?; true } catch {
         std.sys.IoError { .. } => false,
     }
@@ -342,6 +413,19 @@ pub fn inflight_abort(mut f: InFlight, key: str) {
         },
         .None => (),
     }
+}
+
+/// Deferred leader cleanup: if the leader did not finish normally, abort its flight row so no
+/// zombie entry can pin later callers.
+pub fn shared_abort_unfinished(
+    mut finished: bool,
+    mem: view std.sync.Shared<std.sync.Mutex<MemCache>>,
+    key: str,
+) {
+    if finished { return }
+    std.sync.Shared.with_mutex(mem, |mut cache| {
+        inflight_abort(mut cache.inflight, key.clone())
+    })
 }
 
 /// A follower stopped waiting (after reading the result or timing out): release its slot, and

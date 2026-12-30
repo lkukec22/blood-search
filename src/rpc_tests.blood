@@ -1,0 +1,9 @@
+namespace blood_search.rpc_tests
+
+/// Test-only convenience wrapper: answer one JSON-RPC line with a private in-flight table.
+pub fn handle_rpc_line(line: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let mem = std.sync.Shared.new_mutex(blood_search.cache.mem_new())
+    defer std.sync.Shared.release_mutex(move mem)
+    blood_search.rpc.handle_rpc_line_with(line, mem)
+}

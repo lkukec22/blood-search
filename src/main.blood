@@ -316,7 +316,12 @@ fn env_snapshot_pairs() -> Vec<(str, str)> needs { std.sys.Env } {
     out
 }
 
-fn mcp_worker(settings: Vec<(str, str)>, pending: view std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>, writer: view std.sync.Semaphore)
+fn mcp_worker(
+    settings: Vec<(str, str)>,
+    pending: view std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+    writer: view std.sync.Semaphore,
+)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let .Ok(env) = try std.sys.EnvMap.from(settings.clone()) else { return }
     provide { std.sys.Env = std.sys.Env.Fixed(env) } {
@@ -325,7 +330,7 @@ fn mcp_worker(settings: Vec<(str, str)>, pending: view std.sync.Shared<std.sync.
                 blood_search.rpc.next_line(mut buf)
             })
             let .Some(line) = frame else { break }
-            if blood_search.rpc.handle_rpc_line(line) is .Some(reply) {
+            if blood_search.rpc.handle_rpc_line_with(line, mem) is .Some(reply) {
                 writer.acquire(1u64)
                 blood_search.rpc.write_line(reply)
                 writer.release(1u64)
@@ -342,13 +347,17 @@ fn serve_stdio() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock
     // Replies can complete out of order, but each JSON-RPC frame must be written atomically.
     let pending = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
     defer std.sync.Shared.release_mutex(move pending)
+    // One shared in-flight table across every MCP worker, so identical concurrent search/fetch
+    // calls coalesce instead of duplicating their upstream fan-out.
+    let mem = std.sync.Shared.new_mutex(blood_search.cache.mem_new())
+    defer std.sync.Shared.release_mutex(move mem)
     let writer = std.sync.Semaphore.new(1u64)
     let raw = blood_search.util.env_or("BLOOD_SEARCH_MCP_WORKERS", "4")
     let workers = std.num.max(1u64, std.num.min(6u64, std.num.parse_u64(raw) ?? 4u64))
     // Env is not shareable. Snapshot ALL of it once, then give each worker a Fixed map.
     let settings = env_snapshot_pairs()
     std.tasks.parallel_for(workers, |_i| {
-        mcp_worker(settings.clone(), pending, writer)
+        mcp_worker(settings.clone(), pending, mem, writer)
     })
 }
 

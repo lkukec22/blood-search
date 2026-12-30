@@ -1380,6 +1380,56 @@ test "weighted RRF k=20 sums across engines and BM25F ranks fields, saturation a
     assert keeps_anchor > no_anchor
 }
 
+test "breaker only counts transport, timeout, 429 and 5xx failures" {
+    assert blood_search.sources.breaker_failure_relevant(0u64, true)
+    assert blood_search.sources.breaker_failure_relevant(429u64, false)
+    assert blood_search.sources.breaker_failure_relevant(408u64, false)
+    assert blood_search.sources.breaker_failure_relevant(500u64, false)
+    assert blood_search.sources.breaker_failure_relevant(503u64, false)
+    // Benign empty results and zero-hit 200s never trip the breaker.
+    assert !blood_search.sources.breaker_failure_relevant(200u64, false)
+    assert !blood_search.sources.breaker_failure_relevant(204u64, false)
+    assert !blood_search.sources.breaker_failure_relevant(400u64, false)
+    assert !blood_search.sources.breaker_failure_relevant(404u64, false)
+}
+
+test "filter_suspended admits one half-open probe and suspends peers" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-breaker-halfopen")?
+        defer root.close()?
+        let dir = root.path()
+        let now = 1_000_000u64
+        let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
+        ups.push(blood_search.fetch.Upstream {
+            engine: "crossref", url: "https://api.crossref.org/works?query=raft",
+            accept: "application/json", budget_ms: 1400u64, post_body: "",
+        })
+        ups.push(blood_search.fetch.Upstream {
+            engine: "wikipedia", url: "https://en.wikipedia.org/w/api.php?action=query",
+            accept: "application/json", budget_ms: 2500u64, post_body: "",
+        })
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        let (a0, s0) = blood_search.sources.filter_suspended(ups.clone(), dir.clone(), now + 5u64)
+        assert a0.len() == 1u64
+        assert s0.len() == 1u64 && s0[0u64] == "crossref"
+        // First call after the cooldown runs the probe.
+        let (a1, s1) = blood_search.sources.filter_suspended(ups.clone(), dir.clone(), now + 16u64)
+        assert a1.len() == 2u64
+        assert s1.is_empty()
+        // A peer arriving while the probe runs is still suspended.
+        let (a2, s2) = blood_search.sources.filter_suspended(ups.clone(), dir.clone(), now + 16u64)
+        assert a2.len() == 1u64
+        assert s2.len() == 1u64 && s2[0u64] == "crossref"
+        // Probe success clears the breaker for every peer.
+        blood_search.cache.breaker_clear(dir.clone(), "crossref")
+        let (a3, s3) = blood_search.sources.filter_suspended(ups, dir, now + 16u64)
+        assert a3.len() == 2u64
+        assert s3.is_empty()
+    }
+}
+
 test "open per-engine breaker skips upstreams and reports them as suspended" {
     provide { std.sys.Host } {
         let root = std.r#test.TempDir.with_prefix("blood-breaker-skip")?
@@ -1595,6 +1645,82 @@ test "lightweight suffix stemming matches rerankers/reranker and -ing/-ed/-es fo
     assert blood_search.sources.stem_token("café") == "café"
     assert blood_search.sources.stem_token("日本語") == "日本語"
     assert blood_search.sources.relevance_boost(toks, "日本語 café", "", "") == 0u64
+}
+
+test "merge_hits checks every hit URL so alternate and mirror URLs merge and boost consensus" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits.push(blood_search.fetch.SearchHit {
+        source: "arxiv", title: "Raft consensus protocol paper", meta: "", snippet: "consensus",
+        urls: ["https://arxiv.org/abs/2401.777", "https://arxiv.org/pdf/2401.777.pdf"],
+        popularity: 0u64, is_accepted: false,
+    })
+    hits.push(blood_search.fetch.SearchHit {
+        source: "hackernews", title: "Mirror thread discussion", meta: "", snippet: "consensus",
+        urls: ["https://example.org/mirror", "https://doi.org/10.48550/arxiv.2401.777"],
+        popularity: 0u64, is_accepted: false,
+    })
+    let rows = blood_search.sources.merge_hits(hits, "raft consensus", "general")
+    assert rows.len() == 1u64
+    assert rows[0u64].url == "https://arxiv.org/abs/2401.777"
+    assert rows[0u64].engines.len() == 2u64
+    assert rows[0u64].engines.contains("arxiv")
+    assert rows[0u64].engines.contains("hackernews")
+    // Canonicalization applies to every URL, so tracking params, trailing slashes and host case
+    // on an alternate URL still merge two engines into one consensus row.
+    let hits2: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    hits2.push(blood_search.fetch.SearchHit {
+        source: "hn", title: "Primary page", meta: "", snippet: "raft",
+        urls: ["https://example.org/guide?utm_source=x#intro"],
+        popularity: 0u64, is_accepted: false,
+    })
+    hits2.push(blood_search.fetch.SearchHit {
+        source: "lobsters", title: "Mirror copy", meta: "", snippet: "raft",
+        urls: ["https://other.example/x", "HTTP://EXAMPLE.ORG/guide/"],
+        popularity: 0u64, is_accepted: false,
+    })
+    let rows2 = blood_search.sources.merge_hits(hits2, "raft", "general")
+    assert rows2.len() == 1u64
+    assert rows2[0u64].engines.len() == 2u64
+    assert rows2[0u64].url == "https://example.org/guide"
+}
+
+test "dedupe_near stays bounded on large merges and still collapses duplicates" {
+    let rows: Vec<blood_search.sources.Merged> = Vec.new()
+    for i in 0..300u64 {
+        let tag = blood_search.cache.hex64(blood_search.cache.fnv1a64("row-${i}"))
+        rows.push(blood_search.sources.Merged {
+            title: "Topic ${tag} ${tag}",
+            url: "https://example.org/${i}",
+            content: "snippet",
+            engine: "hn",
+            engines: ["hn"],
+            score: 100u64 + i,
+            category: "general",
+            order: i,
+        })
+    }
+    let dup_tag = blood_search.cache.hex64(blood_search.cache.fnv1a64("row-10"))
+    let dup_title = "Topic ${dup_tag} ${dup_tag}"
+    rows.push(blood_search.sources.Merged {
+        title: dup_title.clone(),
+        url: "https://arxiv.org/abs/2401.42",
+        content: "snippet",
+        engine: "arxiv",
+        engines: ["arxiv"],
+        score: 999u64,
+        category: "general",
+        order: 300u64,
+    })
+    let out = blood_search.sources.dedupe_near(rows)
+    assert out.len() == 300u64
+    let found_arxiv = false
+    for i in 0..out.len() {
+        if out[i].title == dup_title {
+            assert out[i].url == "https://arxiv.org/abs/2401.42"
+            found_arxiv = true
+        }
+    }
+    assert found_arxiv
 }
 
 test "near-duplicate titles and snippets collapse keeping the higher-authority URL" {

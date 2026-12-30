@@ -391,14 +391,14 @@ test "rendered hits keep every exact URL on its own line" {
 
 test "search server answers initialize, tools/list, ping and tool validation" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let init = blood_search.rpc.handle_rpc_line(
+        let init = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#
         ) ?? ""
         assert init.contains("\"blood_search\"")
         assert init.contains("2024-11-05")
         assert init.contains("\"tools\":{}")
 
-        let list = blood_search.rpc.handle_rpc_line(
+        let list = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
         ) ?? ""
         assert list.contains("\"search_papers\"")
@@ -413,22 +413,22 @@ test "search server answers initialize, tools/list, ping and tool validation" {
         assert list.contains("\"max_chars\"")
         assert list.contains("\"maximum\":24000")
 
-        let ping = blood_search.rpc.handle_rpc_line(
+        let ping = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#
         ) ?? ""
         assert ping.contains("\"result\":{}")
 
         // Blank lines are ignored; malformed JSON gets a JSON-RPC parse error, never garbage.
-        assert blood_search.rpc.handle_rpc_line("   ").is_none()
-        let bad_json = blood_search.rpc.handle_rpc_line("not json") ?? ""
+        assert blood_search.rpc_tests.handle_rpc_line("   ").is_none()
+        let bad_json = blood_search.rpc_tests.handle_rpc_line("not json") ?? ""
         assert bad_json.contains("\"error\"")
         assert bad_json.contains("-32700")
         // A notification (no id) needs no reply.
-        assert blood_search.rpc.handle_rpc_line(
+        assert blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
         ).is_none()
 
-        let unknown_method = blood_search.rpc.handle_rpc_line(
+        let unknown_method = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#
         ) ?? ""
         assert unknown_method.contains("Unknown method: resources/list")
@@ -437,45 +437,45 @@ test "search server answers initialize, tools/list, ping and tool validation" {
 
 test "search tool calls validate arguments before any upstream request" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let missing_query = blood_search.rpc.handle_rpc_line(
+        let missing_query = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"search_papers","arguments":{}}}"#
         ) ?? ""
         assert missing_query.contains("\"error\"")
         assert missing_query.contains("query is required")
 
         // search_web validates its query too, before any upstream is asked.
-        let web_missing = blood_search.rpc.handle_rpc_line(
+        let web_missing = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"search_web","arguments":{}}}"#
         ) ?? ""
         assert web_missing.contains("\"error\"")
         assert web_missing.contains("query is required")
 
-        let rare_missing = blood_search.rpc.handle_rpc_line(
+        let rare_missing = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"search_rare","arguments":{}}}"#
         ) ?? ""
         assert rare_missing.contains("\"error\"")
         assert rare_missing.contains("query is required")
 
-        let missing_url = blood_search.rpc.handle_rpc_line(
+        let missing_url = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"fetch_smart","arguments":{}}}"#
         ) ?? ""
         assert missing_url.contains("\"error\"")
         assert missing_url.contains("url is required")
 
         // SSRF: a private target is refused inside the tool, before curl ever runs.
-        let private = blood_search.rpc.handle_rpc_line(
+        let private = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"http://169.254.169.254/latest/meta-data/"}}}"#
         ) ?? ""
         assert private.contains("\"isError\":true")
         assert private.contains("link-local address")
 
-        let file_url = blood_search.rpc.handle_rpc_line(
+        let file_url = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"file:///etc/passwd"}}}"#
         ) ?? ""
         assert file_url.contains("\"isError\":true")
         assert file_url.contains("only public http:// or https:// URLs are allowed")
 
-        let unknown = blood_search.rpc.handle_rpc_line(
+        let unknown = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"rm_rf","arguments":{}}}"#
         ) ?? ""
         assert unknown.contains("Unknown tool: rm_rf")
@@ -812,6 +812,37 @@ test "fetch_smart_query jumps into a large body and extracts find context" {
             let plain = blood_search.fetch.fetch_smart_at(url, 500u64, 0u64)
             assert plain.contains("needle")
             assert !plain.contains("match around offset")
+        }
+    }
+}
+
+test "fetch_smart cache lookup canonicalizes scheme, host case, default port and fragment" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-fetchcanon")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
+        } {
+            blood_search.cache.put("fetch_smart", "https://example.org/doc", "alpha needle omega")
+            let mixed = blood_search.fetch.fetch_smart_query(
+                "HTTPS://Example.ORG:443/doc#sec1", 500u64, 0u64, ""
+            )
+            assert mixed.contains("alpha needle omega")
+            assert !mixed.contains("error:")
+            let frag = blood_search.fetch.fetch_smart_query(
+                "https://example.org/doc#other", 500u64, 0u64, ""
+            )
+            assert frag.contains("alpha needle omega")
+            blood_search.cache.put("fetch_smart", "http://example.org/plain", "beta gamma delta")
+            let port80 = blood_search.fetch.fetch_smart_query(
+                "HTTP://Example.ORG:80/plain#x", 500u64, 0u64, ""
+            )
+            assert port80.contains("beta gamma delta")
+            assert !port80.contains("error:")
+            // A non-default port is not stripped, so it stays a distinct cache key.
+            assert blood_search.cache.key_of("fetch_smart", "https://example.org:8443/doc")
+                != blood_search.cache.key_of("fetch_smart", "https://example.org/doc")
         }
     }
 }

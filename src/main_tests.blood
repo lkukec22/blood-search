@@ -165,27 +165,27 @@ test "fetch parses its URL and --max-chars" {
 
 test "MCP returns JSON-RPC error codes and negotiates the protocol version" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let parse_err = blood_search.rpc.handle_rpc_line("not json") ?? ""
+        let parse_err = blood_search.rpc_tests.handle_rpc_line("not json") ?? ""
         assert parse_err.contains("\"id\":null")
         assert parse_err.contains("\"code\":-32700")
-        assert blood_search.rpc.handle_rpc_line("   ").is_none()
+        assert blood_search.rpc_tests.handle_rpc_line("   ").is_none()
 
-        let init = blood_search.rpc.handle_rpc_line(
+        let init = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#
         ) ?? ""
         assert init.contains("\"protocolVersion\":\"2025-03-26\"")
         assert init.contains("\"version\":\"0.3.2\"")
-        let init_old = blood_search.rpc.handle_rpc_line(
+        let init_old = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#
         ) ?? ""
         assert init_old.contains("\"protocolVersion\":\"2024-11-05\"")
-        let init_future = blood_search.rpc.handle_rpc_line(
+        let init_future = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#
         ) ?? ""
         assert init_future.contains("\"protocolVersion\":\"2024-11-05\"")
         assert !init_future.contains("2099")
 
-        let list = blood_search.rpc.handle_rpc_line(
+        let list = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#
         ) ?? ""
         assert list.contains("\"enum\":[\"general\",\"it\",\"science\",\"blogs\",\"facts\",\"rare\"]")
@@ -193,19 +193,19 @@ test "MCP returns JSON-RPC error codes and negotiates the protocol version" {
         assert list.contains("\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0")
         assert list.contains("\"find\":{\"type\":\"string\"")
 
-        let unknown_method = blood_search.rpc.handle_rpc_line(
+        let unknown_method = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":5,"method":"resources/list"}"#
         ) ?? ""
         assert unknown_method.contains("\"code\":-32601")
         assert unknown_method.contains("Unknown method: resources/list")
 
-        let missing_query = blood_search.rpc.handle_rpc_line(
+        let missing_query = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"search_papers","arguments":{}}}"#
         ) ?? ""
         assert missing_query.contains("\"code\":-32602")
         assert missing_query.contains("query is required")
 
-        let unknown_tool = blood_search.rpc.handle_rpc_line(
+        let unknown_tool = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rm_rf","arguments":{}}}"#
         ) ?? ""
         assert unknown_tool.contains("\"isError\":true")
@@ -233,27 +233,27 @@ test "MCP fetch_smart forwards offset to fetch_smart_at" {
             let url = "https://example.org/long"
             blood_search.cache.put("fetch_smart", url, "0123456789abcdefghij")
             blood_search.cache.put("fetch_smart", "https://example.org/two", "cde alone")
-            let compared = blood_search.rpc.handle_rpc_line(
+            let compared = blood_search.rpc_tests.handle_rpc_line(
                 r#"{"id":11,"method":"tools/call","params":{"name":"compare_pages","arguments":{"urls":["https://example.org/long","https://example.org/two","https://example.org/missing"],"find":"CDEF"}}}"#
             ) ?? ""
             assert compared.contains("offset 12")
             assert compared.contains("[page 2] no exact match")
             assert compared.contains("[page 3] cache miss")
-            let blocked = blood_search.rpc.handle_rpc_line(
+            let blocked = blood_search.rpc_tests.handle_rpc_line(
                 r#"{"id":12,"method":"tools/call","params":{"name":"compare_pages","arguments":{"urls":["http://127.0.0.1/"],"find":"test"}}}"#
             ) ?? ""
             assert blocked.contains("-32602")
-            let call = blood_search.rpc.handle_rpc_line(
+            let call = blood_search.rpc_tests.handle_rpc_line(
                 r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"https://example.org/long","offset":4}}}"#
             ) ?? ""
             assert call.contains("456789")
             assert !call.contains("0123")
-            let found = blood_search.rpc.handle_rpc_line(
+            let found = blood_search.rpc_tests.handle_rpc_line(
                 r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"https://example.org/long","find":"cde"}}}"#
             ) ?? ""
             assert found.contains("... [match around offset 12] ...")
             assert found.contains("cdefgh")
-            let missing = blood_search.rpc.handle_rpc_line(
+            let missing = blood_search.rpc_tests.handle_rpc_line(
                 r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"fetch_smart","arguments":{"url":"https://example.org/long","find":"zzzz"}}}"#
             ) ?? ""
             assert missing.contains("not found; showing from offset 0")
@@ -484,6 +484,121 @@ test "daemon proxy builds URLs, validates bodies, renders tools and falls back w
         } {
             assert blood_search.rpc.daemon_search_json("raft", 8u64, "general", false).is_none()
         }
+    }
+}
+
+test "compare_pages cache hits ignore host case, default ports and fragments" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-compare-canon")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
+        } {
+            blood_search.cache.put("fetch_smart", "https://example.org/doc", "alpha needle omega")
+            blood_search.cache.put("fetch_smart", "http://example.org/plain", "beta needle delta")
+            let compared = blood_search.rpc_tests.handle_rpc_line(
+                r#"{"id":21,"method":"tools/call","params":{"name":"compare_pages","arguments":{"urls":["HTTPS://Example.ORG:443/doc#sec1","https://example.org/doc#frag","HTTP://EXAMPLE.ORG:80/plain#top","https://example.org:80/plain"],"find":"needle"}}}"#
+            ) ?? ""
+            assert compared.contains("[page 1] ")
+            assert compared.contains("needle")
+            assert !compared.contains("[page 1] cache miss")
+            assert !compared.contains("[page 2] cache miss")
+            assert !compared.contains("[page 3] cache miss")
+            // https on port 80 is not the default port, so it must not alias the https cache key.
+            assert compared.contains("[page 4] cache miss")
+        }
+    }
+}
+
+const COALESCE_DAEMON_BODY: str = "{\"query\":\"coalesce\",\"results\":[{\"title\":\"Coalesced\",\"url\":\"https://example.org/coalesced\",\"content\":\"fixture result\",\"engine\":\"hn\"}],\"unresponsive_engines\":[]}"
+
+/// A tiny counting search daemon: counts accepted requests, answers with a valid search envelope
+/// after a short delay, then exits after a brief idle window and returns the count as its status.
+fn coalesce_daemon(move fd: std.os.Fd) -> u64
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    let count: u64 = 0u64
+    let last_ns = std.sys.Clock.now()
+    while true {
+        let client = try {
+            std.sys.Net.accept(fd)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    if count > 0u64 && std.sys.Clock.now() - last_ns > 500_000_000u64 { break }
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                    continue
+                }
+                break
+            },
+        }
+        count = count + 1u64
+        last_ns = std.sys.Clock.now()
+        std.sys.Clock.sleep(std.time.millis(250i64))
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${COALESCE_DAEMON_BODY.len()}\r\nConnection: close\r\n\r\n${COALESCE_DAEMON_BODY}"
+        let _ = try { std.sys.Net.send(client, std.bytes.of_str(response))?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move client)
+    }
+    std.sys.Net.close_quiet(move fd)
+    count
+}
+
+fn coalesce_mcp_worker(
+    w: u64,
+    mem: view std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>,
+    settings: Vec<(str, str)>,
+    ok: view std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let .Ok(env) = try std.sys.EnvMap.from(settings.clone()) else { return }
+    provide { std.sys.Env = std.sys.Env.Fixed(env) } {
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":${w},\"method\":\"tools/call\",\"params\":{\"name\":\"search_web\",\"arguments\":{\"query\":\"coalesce identical query\",\"limit\":4}}}"
+        if blood_search.rpc.handle_rpc_line_with(line, mem) is .Some(reply) {
+            if reply.contains("Coalesced") && reply.contains("\"id\":${w}") {
+                std.sync.Shared.with_mutex(ok, |mut n| { n += 1u64 })
+            }
+        }
+    }
+}
+
+test "concurrent identical MCP search calls coalesce into one upstream execution" {
+    provide {
+        std.sys.Host,
+        std.sys.Threads = std.sys.Threads.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), blood_search.serve.listen_options())?
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        if port == 0u16 {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+            return
+        }
+        let spawned = std.sys.Thread.spawn(move listener, std.sys.Thread.Options {}, coalesce_daemon)
+        let handle = match spawned {
+            .Ok(t) => t,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move e.arg)
+                assert false
+                return
+            },
+        }
+        let mem = blood_search.serve.new_mem()
+        defer std.sync.Shared.release_mutex(move mem)
+        let ok = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move ok)
+        let settings: Vec<(str, str)> = [
+            ("BLOOD_SEARCH_NO_CACHE", "1"),
+            ("BLOOD_SEARCH_DAEMON_URL", "http://127.0.0.1:${port}"),
+            ("BLOOD_SEARCH_MCP_WORKERS", "4"),
+        ]
+        std.tasks.parallel_for(4u64, |w| {
+            coalesce_mcp_worker(w, mem, settings.clone(), ok)
+        })
+        let replies = std.sync.Shared.with_mutex(ok, |mut n| n)
+        let upstream = std.sys.Thread.join(move handle)
+        assert replies == 4u64
+        assert upstream == 1u64
     }
 }
 
