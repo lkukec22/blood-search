@@ -1961,6 +1961,12 @@ pub fn relaxed_query(raw: str) -> str {
     result
 }
 
+/// Only relax a zero-hit query when at least one engine answered cleanly: on a total outage or
+/// when every engine is suspended, a second full fan-out would just double the timeout latency.
+pub fn should_relax(has_hits: bool, unresponsive_count: u64, total: u64) -> bool {
+    !has_hits && total > 0u64 && unresponsive_count < total
+}
+
 fn collect_tracked_with(
     category: str, query: str, limit: u64, ua: str, cache_dir: str,
     exa_enabled: bool, exa_key: str, tmp_dir: str
@@ -1971,7 +1977,7 @@ fn collect_tracked_with(
     let ups = upstreams_for_with(category.clone(), query.trim().clone(), n, exa_enabled, exa_key, cache_dir.clone())
     let (hits, unresponsive, total) = run_upstreams(ups, ua.clone(), n, cache_dir.clone(), tmp_dir.clone())
     let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir.clone(), now_s)
-    if hits.is_empty() {
+    if should_relax(hits.is_empty(), unresponsive.len(), total) {
         let relaxed = relaxed_query(query.clone())
         if !relaxed.is_empty() {
             let ups2 = upstreams_for_with(category, relaxed, n, exa_enabled, exa_key, cache_dir.clone())
@@ -1995,7 +2001,7 @@ fn collect_tracked(category: str, query: str, limit: u64, ua: str)
     let tmp_dir = blood_search.util.env_or("TMPDIR", "/tmp")
     let (hits, unresponsive, total) = run_upstreams(ups, ua.clone(), n, cache_dir.clone(), tmp_dir.clone())
     let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir.clone(), now_s)
-    if hits.is_empty() {
+    if should_relax(hits.is_empty(), unresponsive.len(), total) {
         let relaxed = relaxed_query(query.clone())
         if !relaxed.is_empty() {
             let ups2 = upstreams_for(category, relaxed, n)
@@ -3358,8 +3364,15 @@ pub fn search_tool_hydrate(name: str, query: str, limit: u64, category: str, hyd
     }
     if !relax_note.is_empty() { notes.push(relax_note) }
     let out = blood_search.fetch.render_hits(name, query, to_search_hits(rows), notes)
-    if !failed_all && !degraded && has_rows && !cache_dir.is_empty() {
-        blood_search.cache.store_in(cache_dir, cache_key, out.clone(), blood_search.util.now_epoch_s())
+    if !failed_all && has_rows && !cache_dir.is_empty() {
+        if !degraded {
+            blood_search.cache.store_in(cache_dir, cache_key, out.clone(), blood_search.util.now_epoch_s())
+        } else {
+            blood_search.cache.store_in_ttl(
+                cache_dir, cache_key, out.clone(), blood_search.util.now_epoch_s(),
+                blood_search.cache.DEGRADED_TTL_S
+            )
+        }
     }
     out
 }

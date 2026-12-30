@@ -53,11 +53,35 @@ test "limits are clamped to the documented defaults and caps" {
     assert blood_search.fetch.clamp_limit(0u64) == 8u64
     assert blood_search.fetch.clamp_limit(5u64) == 5u64
     assert blood_search.fetch.clamp_limit(99u64) == 15u64
+    // page_links has its own schema clamp: default 8, max 15, never 0.
+    assert blood_search.fetch.clamp_links_limit(0u64) == 8u64
+    assert blood_search.fetch.clamp_links_limit(1u64) == 1u64
+    assert blood_search.fetch.clamp_links_limit(15u64) == 15u64
+    assert blood_search.fetch.clamp_links_limit(16u64) == 15u64
+    assert blood_search.fetch.clamp_links_limit(99u64) == 15u64
     assert blood_search.fetch.clamp_max_chars(0u64) == 12000u64
     assert blood_search.fetch.clamp_max_chars(1u64) == 500u64
     assert blood_search.fetch.clamp_max_chars(499u64) == 500u64
     assert blood_search.fetch.clamp_max_chars(500u64) == 500u64
     assert blood_search.fetch.clamp_max_chars(99_999u64) == 24000u64
+}
+
+test "fetch wall-clock budget defaults to 12s and clamps 3..25s" {
+    assert blood_search.fetch.clamp_fetch_budget_ms("") == 12000u64
+    assert blood_search.fetch.clamp_fetch_budget_ms("abc") == 12000u64
+    assert blood_search.fetch.clamp_fetch_budget_ms("0") == 3000u64
+    assert blood_search.fetch.clamp_fetch_budget_ms("100") == 3000u64
+    assert blood_search.fetch.clamp_fetch_budget_ms("3000") == 3000u64
+    assert blood_search.fetch.clamp_fetch_budget_ms("12000") == 12000u64
+    assert blood_search.fetch.clamp_fetch_budget_ms("25000") == 25000u64
+    assert blood_search.fetch.clamp_fetch_budget_ms("999999") == 25000u64
+}
+
+test "same-host redirect hops reuse the validated DNS target" {
+    assert blood_search.fetch.same_dns_target("example.com", 443u64, "example.com", 443u64)
+    assert blood_search.fetch.same_dns_target("Example.COM", 443u64, "example.com", 443u64)
+    assert !blood_search.fetch.same_dns_target("example.com", 443u64, "cdn.example.com", 443u64)
+    assert !blood_search.fetch.same_dns_target("example.com", 443u64, "example.com", 8443u64)
 }
 
 test "openalex works become title, year, citations, authors and exact URLs" {
@@ -837,6 +861,8 @@ test "curl argument vectors start with -q and isolate proxy and redirects" {
     assert get_args.len() > 0u64
     assert get_args[0u64] == "-q"
     assert get_args.contains("--globoff")
+    assert get_args.contains("--noproxy")
+    assert get_args.contains("*")
     assert get_args.contains("--proto-redir")
     assert get_args.contains("=https")
     assert !get_args.contains("=http,https")

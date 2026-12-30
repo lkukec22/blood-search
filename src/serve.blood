@@ -16,7 +16,10 @@ const DEFAULT_IO_TIMEOUT_S: u64 = 5u64
 const HEADER_TIMEOUT_NS: u64 = 2_000_000_000u64
 const ACCEPT_ERROR_SLEEP_MS: i64 = 10i64
 const INFLIGHT_POLL_MS: i64 = 5i64
-const INFLIGHT_TIMEOUT_NS: u64 = 15_000_000_000u64
+const INFLIGHT_TIMEOUT_NS: u64 = 10_000_000_000u64
+/// Returned to a single-flight follower whose leader missed the 10 s wait: never re-run the
+/// upstream fan-out locally (that would duplicate an outage storm). `route` maps it to HTTP 504.
+pub const INFLIGHT_TIMEOUT_BODY: str = "{\"error\":\"search timed out waiting for in-flight request\"}"
 
 // The process-wide hot cache: one shared, mutex-guarded in-memory tier every worker reads.
 // Its type is spelled out at each use: `std.sync.Shared<std.sync.Mutex<blood_search.cache.MemCache>>`.
@@ -331,6 +334,7 @@ fn status_text(status: u16) -> str {
     if status == 405u16 { return "Method Not Allowed" }
     if status == 408u16 { return "Request Timeout" }
     if status == 414u16 { return "URI Too Long" }
+    if status == 504u16 { return "Gateway Timeout" }
     "OK"
 }
 
@@ -461,21 +465,13 @@ pub fn answer_with_canned(
                         std.sync.Shared.with_mutex(mem, |mut cache| {
                             blood_search.cache.inflight_leave(mut cache.inflight, key.clone())
                         })
-                        waiting = false
-                    } else {
-                        std.sys.Clock.sleep(std.time.millis(INFLIGHT_POLL_MS))
+                        return INFLIGHT_TIMEOUT_BODY.clone()
                     }
+                    std.sys.Clock.sleep(std.time.millis(INFLIGHT_POLL_MS))
                 },
             }
         }
-        let (body, cacheable) = resolve_body(
-            query.clone(), n, cat.clone(), compact, cache_dir.clone(), ua.clone(),
-            canned.clone(), exa_enabled, exa_key.clone(), tmp_dir.clone()
-        )
-        if cache_on && cacheable {
-            mem_store(mem, key, body.clone(), blood_search.util.now_epoch_s())
-        }
-        return body
+        return INFLIGHT_TIMEOUT_BODY.clone()
     }
     // Leader: one upstream fan-out serves every waiter. If this path returns or unwinds early
     // before `inflight_finish`, the defer aborts the flight row instead of leaving a zombie.
@@ -578,6 +574,9 @@ pub fn route(
             mem, q, cats, n, compact, cfg.cache_dir.clone(), cfg.user_agent.clone(),
             cfg.canned_json.clone(), cfg.exa_enabled, cfg.exa_key.clone(), cfg.tmp_dir.clone()
         )
+    }
+    if body == INFLIGHT_TIMEOUT_BODY {
+        return finish_head(json_response(504u16, body), req.method)
     }
     finish_head(json_response(200u16, body), req.method)
 }

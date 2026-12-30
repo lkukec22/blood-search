@@ -8,7 +8,6 @@ pub const DEFAULT_LIMIT: u64 = 8u64
 pub const MAX_LIMIT: u64 = 15u64
 pub const DEFAULT_MAX_CHARS: u64 = 12000u64
 pub const MAX_CHARS_CAP: u64 = 24000u64
-pub const HTTP_TIMEOUT_NS: u64 = 17_000_000_000u64
 /// Budget promised to the fast categories (`general`, `it`): every one of their engines answers
 /// in well under a second on a healthy host, so three seconds is already a generous stall guard.
 pub const FAST_SEARCH_TIMEOUT_S: u64 = 3u64
@@ -24,6 +23,12 @@ pub const SEARCH_MAX_MS: u64 = 4000u64
 pub const MARGINALIA_MAX_MS: u64 = 3500u64
 const FETCH_CONNECT_MS: u64 = 3000u64
 const FETCH_MAX_MS: u64 = 10000u64
+/// Overall wall-clock budget for one `fetch_smart` call (Firecrawl, direct hops, Wayback,
+/// pdftotext), so one fetch can never outlive a 30 s MCP timeout. Override with
+/// `BLOOD_SEARCH_FETCH_BUDGET_MS`, clamped to 3-25 s.
+pub const DEFAULT_FETCH_BUDGET_MS: u64 = 12000u64
+pub const MIN_FETCH_BUDGET_MS: u64 = 3000u64
+pub const MAX_FETCH_BUDGET_MS: u64 = 25000u64
 pub const SERVER_NAME: str = "blood_search"
 pub const SERVER_VERSION: str = "0.3.2"
 /// Wikipedia answers `429` to a generic or missing agent and `200` in ~175 ms to a descriptive
@@ -75,6 +80,12 @@ pub fn clamp_limit(n: u64) -> u64 {
 pub fn clamp_max_chars(n: u64) -> u64 {
     if n == 0u64 { return DEFAULT_MAX_CHARS }
     std.num.clamp(n, 500u64, MAX_CHARS_CAP)
+}
+
+/// `page_links` schema: default 8, maximum 15, never 0.
+pub fn clamp_links_limit(n: u64) -> u64 {
+    if n == 0u64 { return DEFAULT_LIMIT }
+    std.num.clamp(n, 1u64, MAX_LIMIT)
 }
 
 /// Percent-encode everything outside the RFC 3986 unreserved set, so a query is one safe token.
@@ -751,6 +762,34 @@ fn guard_ns(max_ms: u64) -> u64 {
     (max_ms / 1000u64 + 1u64) * 1_000_000_000u64
 }
 
+/// Parse and clamp `BLOOD_SEARCH_FETCH_BUDGET_MS` (default 12 s, range 3-25 s).
+pub fn clamp_fetch_budget_ms(raw: str) -> u64 {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() { return DEFAULT_FETCH_BUDGET_MS }
+    let n = std.num.parse_u64(trimmed) ?? DEFAULT_FETCH_BUDGET_MS
+    std.num.clamp(n, MIN_FETCH_BUDGET_MS, MAX_FETCH_BUDGET_MS)
+}
+
+pub fn fetch_budget_ms() -> u64 needs { std.sys.Env } {
+    clamp_fetch_budget_ms(blood_search.util.env_or(
+        "BLOOD_SEARCH_FETCH_BUDGET_MS", "${DEFAULT_FETCH_BUDGET_MS}"
+    ))
+}
+
+/// Milliseconds left before `deadline_ns`, or 0 when the wall-clock budget is spent.
+fn remaining_ms(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return 0u64 }
+    (deadline_ns - now) / 1_000_000u64
+}
+
+/// The smaller of the remaining budget and `cap_ms`; 0 means skip the optional step.
+fn step_budget_ms(deadline_ns: u64, cap_ms: u64) -> u64 needs { std.sys.Clock } {
+    let rem = remaining_ms(deadline_ns)
+    if rem == 0u64 { return 0u64 }
+    std.num.min(rem, cap_ms)
+}
+
 /// `1500` as the `1.5` seconds `curl --connect-timeout` expects.
 pub fn secs_text(ms: u64) -> str {
     let whole = ms / 1000u64
@@ -803,6 +842,7 @@ pub fn curl_get_args(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u6
         "-fsSL",
         "--globoff",
         "--compressed",
+        "--noproxy", "*",
         "--proto", "=https",
         "--proto-redir", "=https",
         "--max-redirs", "2",
@@ -845,7 +885,9 @@ pub fn curl_get_no_redir(url: str, accept: str, ua: str, connect_ms: u64, max_ms
 }
 
 pub fn daemon_get(url: str, ua: str) -> Option<str> needs { std.sys.Process } {
-    bounded_get(url, "application/json", ua, 500u64, 12000u64, true)
+    // 14 s max-time plus the 1 s guard in `guard_ns`; the daemon's single-flight followers
+    // stop waiting at 10 s, so the client never outlives a served answer by much.
+    bounded_get(url, "application/json", ua, 500u64, 14000u64, true)
 }
 
 /// One bounded GET: gzip accepted (StackExchange and GitHub both compress), connect and read
@@ -859,6 +901,10 @@ pub fn curl_get(url: str, accept: str, ua: str, connect_ms: u64, max_ms: u64) ->
 /// Argument vector for the Firecrawl JSON POST: no config injection, no redirects and a 5 MiB
 /// response ceiling.
 pub fn curl_post_json_args(url: str, payload: str, ua: str) -> Vec<str> {
+    curl_post_json_args_ms(url, payload, ua, FETCH_MAX_MS)
+}
+
+fn curl_post_json_args_ms(url: str, payload: str, ua: str, max_ms: u64) -> Vec<str> {
     [
         "-q",
         "-fsSL",
@@ -868,8 +914,8 @@ pub fn curl_post_json_args(url: str, payload: str, ua: str) -> Vec<str> {
         "--proto", "=http,https",
         "--max-redirs", "0",
         "--max-filesize", "5242880",
-        "--connect-timeout", secs_text(FETCH_CONNECT_MS),
-        "--max-time", secs_text(FETCH_MAX_MS),
+        "--connect-timeout", secs_text(std.num.min(FETCH_CONNECT_MS, max_ms)),
+        "--max-time", secs_text(max_ms),
         "-X", "POST",
         "-H", "User-Agent: ${ua}",
         "-H", "Content-Type: application/json",
@@ -881,6 +927,16 @@ pub fn curl_post_json_args(url: str, payload: str, ua: str) -> Vec<str> {
 
 pub fn curl_post_json(url: str, payload: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
     let body = curl_capture(curl_post_json_args(url, payload, user_agent()), guard_ns(FETCH_MAX_MS)) ?? ""
+    if body.trim().is_empty() { return .None }
+    .Some(body)
+}
+
+fn curl_post_json_within(url: str, payload: str, max_ms: u64) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    if max_ms == 0u64 { return .None }
+    let body = curl_capture(
+        curl_post_json_args_ms(url, payload, user_agent(), max_ms),
+        guard_ns(max_ms),
+    ) ?? ""
     if body.trim().is_empty() { return .None }
     .Some(body)
 }
@@ -1080,11 +1136,20 @@ fn resolve_url_target(url: str) -> Result<(str, u64, str), str> needs { std.sys.
     let Some((host, port)) = host_port_of(url) else {
         return .Err("the URL has an invalid host or port")
     }
-    let dns_host = normalize_host_for_dns(host.clone())
-    match resolve_public_ip(dns_host) {
-        .Ok(ip) => .Ok((host, port, ip)),
-        .Err(why) => .Err(why),
-    }
+    let ip = resolve_target_ip(host.clone())?
+    .Ok((host, port, ip))
+}
+
+/// Resolve one already-parsed host to a public IP (normalized for DNS).
+fn resolve_target_ip(host: str) -> Result<str, str> needs { std.sys.Process } {
+    resolve_public_ip(normalize_host_for_dns(host))
+}
+
+/// True when a redirect hop targets the same host:port as the previous hop, so its validated
+/// IP can be reused instead of paying for another DNS lookup.
+pub fn same_dns_target(cached_host: str, cached_port: u64, host: str, port: u64) -> bool {
+    cached_port == port && blood_search.util.ascii_lower(cached_host.trim().clone())
+        == blood_search.util.ascii_lower(host.trim().clone())
 }
 
 /// `(host, port)` from an absolute http(s) URL, defaulting the port by scheme.
@@ -1416,13 +1481,14 @@ pub fn wayback_should_try(err: str, target: str) -> bool needs { std.sys.Env } {
     wayback_eligible_error(err) && url_problem(target) is .None
 }
 
-fn wayback_lookup(raw: str) -> str needs { std.sys.Process, std.sys.Env } {
+fn wayback_lookup_within(raw: str, max_ms: u64) -> str needs { std.sys.Process, std.sys.Env } {
+    if max_ms == 0u64 { return "" }
     let body = curl_get_no_redir(
         wayback_available_url(raw),
         "application/json",
         user_agent(),
-        2000u64,
-        4000u64,
+        std.num.min(2000u64, max_ms),
+        max_ms,
     ) ?? ""
     if body.trim().is_empty() { return "" }
     parse_wayback_available(body)
@@ -3278,11 +3344,14 @@ pub fn render_oembed(json: str, fallback_user: str, fallback_id: str) -> Option<
 }
 
 /// Fetch one X/Twitter status through FxTwitter first, then the public oEmbed fallback.
-pub fn fetch_x_status(user: str, id: str, requested: str) -> Option<Fetched>
-    needs { std.sys.Process, std.sys.Env } {
+fn fetch_x_status_within(user: str, id: str, requested: str, deadline_ns: u64) -> Option<Fetched>
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
     let ua = user_agent()
     let api_url = x_status_api_url(user.clone(), id.clone())
-    if curl_get_no_redir(api_url, "application/json", ua.clone(), X_FETCH_CONNECT_MS, X_FETCH_MAX_MS) is .Some(body) {
+    let first_ms = step_budget_ms(deadline_ns, X_FETCH_MAX_MS)
+    if first_ms > 0u64 && curl_get_no_redir(
+        api_url, "application/json", ua.clone(), std.num.min(X_FETCH_CONNECT_MS, first_ms), first_ms
+    ) is .Some(body) {
         match render_fxtwitter(body.clone(), user.clone(), id.clone()) {
             .Some(md) => {
                 let canonical = fxtwitter_canonical(body, user, id)
@@ -3293,7 +3362,10 @@ pub fn fetch_x_status(user: str, id: str, requested: str) -> Option<Fetched>
         }
     }
     let oembed = x_oembed_url(requested.clone())
-    if curl_get_no_redir(oembed, "application/json", ua, X_FETCH_CONNECT_MS, X_FETCH_MAX_MS) is .Some(body) {
+    let second_ms = step_budget_ms(deadline_ns, X_FETCH_MAX_MS)
+    if second_ms > 0u64 && curl_get_no_redir(
+        oembed, "application/json", ua, std.num.min(X_FETCH_CONNECT_MS, second_ms), second_ms
+    ) is .Some(body) {
         match render_oembed(body, user, id) {
             .Some(md) => {
                 return .Some(Fetched { text: md, final_url: requested.trim().clone() })
@@ -3320,6 +3392,51 @@ pub fn fetch_smart_at(url: str, max_chars: u64, offset: u64) -> str
     fetch_smart_query(url, max_chars, offset, "")
 }
 
+/// One fetch_smart target, either the special X/Twitter path or the normal Firecrawl/direct path,
+/// plus the Wayback snapshot URL when recovery produced it.
+fn fetch_smart_target(target: str, deadline_ns: u64) -> Result<(Fetched, str), str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    if parse_x_status_url(target.clone()) is .Some(xref) {
+        // The X path never contacts the target host directly, so validate its DNS here.
+        if resolve_url_target(target.clone()) is .Err(why) { return .Err(why) }
+        match fetch_x_status_within(xref.0, xref.1, target, deadline_ns) {
+            .Some(f) => return .Ok((f, "")),
+            .None => return .Err("could not fetch X/Twitter status (fxtwitter and oembed both failed)"),
+        }
+    }
+    let firecrawl_ms = step_budget_ms(deadline_ns, FETCH_MAX_MS)
+    let scraped = if firecrawl_ms >= FETCH_MAX_MS {
+        firecrawl_scrape(target.clone())
+    } else {
+        firecrawl_scrape_within(target.clone(), firecrawl_ms)
+    }
+    match scraped {
+        .Some(f) => .Ok((f, "")),
+        .None => match fetch_document(target.clone(), false, deadline_ns) {
+            .Ok(f) => .Ok((f, "")),
+            .Err(why) => fetch_smart_recover(target, why, deadline_ns),
+        },
+    }
+}
+
+/// Gwern-style dead-link recovery: on 404/410/empty, try a Wayback snapshot (both the target and
+/// the snapshot URL are SSRF-checked) within the remaining wall-clock budget.
+fn fetch_smart_recover(target: str, why: str, deadline_ns: u64) -> Result<(Fetched, str), str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    if !wayback_should_try(why.clone(), target.clone()) { return .Err(why.clone()) }
+    let wb_ms = step_budget_ms(deadline_ns, 4000u64)
+    if wb_ms == 0u64 { return .Err(why.clone()) }
+    let snap = wayback_lookup_within(target, wb_ms)
+    if snap.is_empty() || url_problem(snap.clone()).is_some() { return .Err(why.clone()) }
+    match fetch_document(snap, false, deadline_ns) {
+        .Ok(f) => {
+            let wb = f.final_url.clone()
+            .Ok((f, wb))
+        },
+        .Err(_) => .Err(why.clone()),
+    }
+}
+
 /// Like `fetch_smart_at`, but when `find` is non-empty it searches the whole page case-
 /// insensitively and returns up to three context windows around matches instead of the first
 /// slice. A multi-word `find` that misses falls back to its longest token; a miss overall slices
@@ -3327,70 +3444,28 @@ pub fn fetch_smart_at(url: str, max_chars: u64, offset: u64) -> str
 pub fn fetch_smart_query(url: str, max_chars: u64, offset: u64, find: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
     let cap = clamp_max_chars(max_chars)
-    if url_problem(url.clone()) is .Some(why) {
-        return "error: ${why}"
-    }
+    if url_problem(url.clone()) is .Some(why) { return "error: ${why}" }
     let target = url.trim().clone()
-    let text = ""
-    let final_url = target.clone()
     let wayback_url = ""
-    match blood_search.cache.get("fetch_smart", target.clone()) {
-        .Some(cached) => {
-            text = cached
-        },
+    let fetched: Result<Fetched, str> = match blood_search.cache.get("fetch_smart", target.clone()) {
+        .Some(cached) => .Ok(Fetched { text: cached, final_url: target.clone() }),
         .None => {
-            if resolve_url_target(target.clone()) is .Err(why) { return "error: ${why}" }
-            if parse_x_status_url(target.clone()) is .Some(xref) {
-                match fetch_x_status(xref.0, xref.1, target.clone()) {
-                    .Some(f) => {
-                        text = f.text.clone()
-                        final_url = f.final_url.clone()
-                        blood_search.cache.put("fetch_smart", target.clone(), text.clone())
-                        return render_fetch_query(target, final_url, text, cap, offset, find, wayback_url)
-                    },
-                    .None => return "error: could not fetch X/Twitter status (fxtwitter and oembed both failed)",
-                }
-            }
-            let fetched: Result<Fetched, str> = match firecrawl_scrape(target.clone()) {
-                .Some(f) => Result.Ok(f),
-                .None => direct_fetch(target.clone()),
-            }
-            match fetched {
-                .Ok(f) => {
-                    text = f.text.clone()
-                    final_url = f.final_url.clone()
-                    blood_search.cache.put("fetch_smart", target.clone(), text.clone())
+            let deadline_ns = std.sys.Clock.now() + fetch_budget_ms() * 1_000_000u64
+            match fetch_smart_target(target.clone(), deadline_ns) {
+                .Ok((f, wb)) => {
+                    wayback_url = wb
+                    blood_search.cache.put("fetch_smart", target.clone(), f.text.clone())
+                    .Ok(f)
                 },
-                .Err(why) => {
-                    // Gwern-style dead-link recovery: on 404/410/empty, try a Wayback snapshot
-                    // (both the target and the snapshot URL are SSRF-checked).
-                    let recovered: Option<Fetched> = if wayback_should_try(why.clone(), target.clone()) {
-                        let snap = wayback_lookup(target.clone())
-                        if !snap.is_empty() && url_problem(snap.clone()) is .None {
-                            match direct_fetch(snap.clone()) {
-                                .Ok(f) => Option.Some(f),
-                                .Err(_) => Option.None,
-                            }
-                        } else {
-                            .None
-                        }
-                    } else {
-                        .None
-                    };
-                    match recovered {
-                        .Some(f) => {
-                            text = f.text.clone()
-                            final_url = f.final_url.clone()
-                            wayback_url = f.final_url.clone()
-                            blood_search.cache.put("fetch_smart", target.clone(), text.clone())
-                        },
-                        .None => return "error: ${why}",
-                    }
-                },
+                .Err(why) => .Err(why),
             }
         },
     }
-    render_fetch_query(target, final_url, text, cap, offset, find, wayback_url)
+    let doc = match fetched {
+        .Ok(f) => f,
+        .Err(why) => return "error: ${why}",
+    }
+    render_fetch_query(target, doc.final_url, doc.text, cap, offset, find, wayback_url)
 }
 
 fn offset_start(text: str, offset: u64) -> u64 {
@@ -3556,11 +3631,20 @@ pub fn local_base(raw: str) -> str {
 }
 
 pub fn firecrawl_scrape(url: str) -> Option<Fetched> needs { std.sys.Env, std.sys.Process } {
+    firecrawl_scrape_within(url, FETCH_MAX_MS)
+}
+
+fn firecrawl_scrape_within(url: str, max_ms: u64) -> Option<Fetched> needs { std.sys.Env, std.sys.Process } {
+    if max_ms == 0u64 { return .None }
     if !shareable_url(url.clone()) || blood_search.util.env_or("BLOOD_SEARCH_TRUST_FIRECRAWL", "0") != "1" { return .None }
     let trimmed = local_base(blood_search.util.env_or("BLOOD_SEARCH_FIRECRAWL_URL", DEFAULT_FIRECRAWL_URL))
     if trimmed.is_empty() { return .None }
     let payload = "{\"url\":${json_str(url.clone())},\"formats\":[\"markdown\"]}"
-    let raw = curl_post_json("${trimmed}/v2/scrape", payload) ?? ""
+    let raw = if max_ms >= FETCH_MAX_MS {
+        curl_post_json("${trimmed}/v2/scrape", payload) ?? ""
+    } else {
+        curl_post_json_within("${trimmed}/v2/scrape", payload, max_ms) ?? ""
+    }
     parse_firecrawl(raw, url.clone())
 }
 
@@ -3641,14 +3725,15 @@ fn looks_like_html(s: str) -> bool {
         || t.starts_with("<body") || t.starts_with("<meta") || t.starts_with("<div")
 }
 
-fn pdf_to_text(path: str) -> Result<str, str> needs { std.sys.Process } {
-    let text = pdftotext_run(path)?
-    if text.trim().is_empty() { return .Err("could not extract text from PDF (empty output)") }
+fn pdf_to_text_within(path: str, max_ms: u64) -> Result<str, str> needs { std.sys.Process } {
+    if max_ms == 0u64 { return .Err("fetch budget exhausted before PDF extraction") }
+    let text = pdftotext_run_within(path, max_ms)?
+    if text.trim().is_empty() { return .Err("pdftotext produced no text") }
     .Ok(text)
 }
 
-fn pdftotext_run(path: str) -> Result<str, str> needs { std.sys.Process } {
-    let out = match run_command("pdftotext", ["-q", "--", path.clone(), "-"], HTTP_TIMEOUT_NS, false) {
+fn pdftotext_run_within(path: str, max_ms: u64) -> Result<str, str> needs { std.sys.Process } {
+    let out = match run_command("pdftotext", ["-q", "--", path.clone(), "-"], guard_ns(max_ms), false) {
         .Ok(o) => o,
         .Err(e) => {
             if e == "missing:pdftotext" {
@@ -3668,6 +3753,10 @@ fn pdftotext_run(path: str) -> Result<str, str> needs { std.sys.Process } {
 /// makes sure `http_proxy`/`ALL_PROXY` can never bypass `--resolve` pinning; `--max-redirs 0`
 /// and `--proto-redir` keep redirects in the caller's validated loop.
 pub fn curl_to_file_args(url: str, path: str, header_path: str, host: str, port: u64, ip: str, ua: str) -> Vec<str> {
+    curl_to_file_args_ms(url, path, header_path, host, port, ip, ua, FETCH_MAX_MS)
+}
+
+fn curl_to_file_args_ms(url: str, path: str, header_path: str, host: str, port: u64, ip: str, ua: str, max_ms: u64) -> Vec<str> {
     let resolve_arg = if ip.contains(":") {
         "${host}:${port}:[${ip}]"
     } else {
@@ -3682,8 +3771,8 @@ pub fn curl_to_file_args(url: str, path: str, header_path: str, host: str, port:
         "--proto", "=http,https",
         "--proto-redir", "=http,https",
         "--max-redirs", "0",
-        "--connect-timeout", secs_text(FETCH_CONNECT_MS),
-        "--max-time", secs_text(FETCH_MAX_MS),
+        "--connect-timeout", secs_text(std.num.min(FETCH_CONNECT_MS, max_ms)),
+        "--max-time", secs_text(max_ms),
         "--max-filesize", "10485760",
         "-H", "User-Agent: ${ua}",
         "--resolve", resolve_arg,
@@ -3698,14 +3787,15 @@ pub fn curl_to_file_args(url: str, path: str, header_path: str, host: str, port:
 /// `curl` into a file so PDFs stay binary, reporting HTTP status, content type and final URL.
 /// The connection is pinned to a resolved public address with `--resolve`; redirects are handled
 /// by the caller so every hop is re-validated.
-fn curl_to_file(url: str, path: str, header_path: str, host: str, port: u64, ip: str) -> Result<str, str>
+fn curl_to_file_within(url: str, path: str, header_path: str, host: str, port: u64, ip: str, max_ms: u64) -> Result<str, str>
     needs { std.sys.Process, std.sys.Env } {
-    let out = match run_command(
-        "curl",
-        curl_to_file_args(url.clone(), path, header_path, host, port, ip, user_agent()),
-        guard_ns(FETCH_MAX_MS),
-        true,
-    ) {
+    if max_ms == 0u64 { return .Err("fetch budget exhausted fetching ${url}") }
+    let argv = if max_ms >= FETCH_MAX_MS {
+        curl_to_file_args(url.clone(), path, header_path, host, port, ip, user_agent())
+    } else {
+        curl_to_file_args_ms(url.clone(), path, header_path, host, port, ip, user_agent(), max_ms)
+    }
+    let out = match run_command("curl", argv, guard_ns(max_ms), true) {
         .Ok(o) => o,
         .Err(e) => {
             if e == "missing:curl" { return .Err("curl not found in PATH") }
@@ -3729,12 +3819,35 @@ struct FetchHop {
     text: str,
 }
 
-fn fetch_one_hop(url: str, host: str, port: u64, ip: str, links: bool) -> Result<FetchHop, str>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+/// Extract the usable text from a 2xx hop body: link HTML, PDF via pdftotext, or HTML/text.
+fn read_hop_text(body: str, low_ct: str, links: bool, deadline_ns: u64) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if links {
+        let raw = read_text_capped(body, MAX_PDF_BYTES)
+        if low_ct.contains("html") || looks_like_html(raw.clone()) { return .Ok(raw) }
+        return .Ok("")
+    }
+    if low_ct.contains("pdf") {
+        let size = match try std.sys.Fs.stat(body.clone()) {
+            .Ok(st) => st.len,
+            .Err(_) => 0u64,
+        }
+        if size > MAX_PDF_BYTES { return .Err("PDF is too large (${size} bytes, limit ${MAX_PDF_BYTES})") }
+        let pdf_ms = step_budget_ms(deadline_ns, FETCH_MAX_MS)
+        if pdf_ms == 0u64 { return .Err("fetch budget exhausted before PDF extraction") }
+        return pdf_to_text_within(body, pdf_ms)
+    }
+    let raw = read_text_capped(body, MAX_PDF_BYTES)
+    if low_ct.contains("html") || looks_like_html(raw.clone()) { return .Ok(html_to_text(raw)) }
+    .Ok(raw)
+}
+
+fn fetch_one_hop(url: str, host: str, port: u64, ip: str, links: bool, max_ms: u64, deadline_ns: u64) -> Result<FetchHop, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
     let Some(dir) = scratch_dir() else { return .Err("could not create a temporary directory") }
     let body = "${dir}/body"
     let headers = "${dir}/headers"
-    let meta = match curl_to_file(url.clone(), body.clone(), headers.clone(), host, port, ip) {
+    let meta = match curl_to_file_within(url.clone(), body.clone(), headers.clone(), host, port, ip, max_ms) {
         .Ok(m) => m,
         .Err(e) => {
             let _ = try std.sys.Fs.remove_tree(dir.clone())
@@ -3747,35 +3860,15 @@ fn fetch_one_hop(url: str, host: str, port: u64, ip: str, links: bool) -> Result
     let text = ""
     if status >= 200u64 && status < 300u64 {
         let low_ct = blood_search.util.ascii_lower(ctype.clone())
-        if links {
-            let raw = read_text_capped(body.clone(), MAX_PDF_BYTES)
-            if low_ct.contains("html") || looks_like_html(raw) { text = raw }
-        } else if low_ct.contains("pdf") {
-            let size = match try std.sys.Fs.stat(body.clone()) {
-                .Ok(st) => st.len,
-                .Err(_) => 0u64,
-            }
-            if size > MAX_PDF_BYTES {
+        match read_hop_text(body.clone(), low_ct, links, deadline_ns) {
+            .Ok(t) => text = t,
+            .Err(e) => {
                 let _ = try std.sys.Fs.remove_tree(dir.clone())
-                return .Err("PDF is too large (${size} bytes, limit ${MAX_PDF_BYTES})")
-            }
-            match pdf_to_text(body.clone()) {
-                .Ok(t) => text = t,
-                .Err(e) => {
-                    let _ = try std.sys.Fs.remove_tree(dir.clone())
-                    return .Err(e)
-                },
-            }
-        } else {
-            let raw = read_text_capped(body.clone(), MAX_PDF_BYTES)
-            if low_ct.contains("html") || looks_like_html(raw.clone()) {
-                text = html_to_text(raw)
-            } else {
-                text = raw
-            }
+                return .Err(e)
+            },
         }
     }
-    text = sanitize_multiline(text)
+    let text = sanitize_multiline(text)
     let _ = try std.sys.Fs.remove_tree(dir.clone())
     .Ok(FetchHop { status, ctype, location, effective, text })
 }
@@ -3794,38 +3887,67 @@ test "redirects can upgrade to HTTPS but never downgrade" {
     assert redirect_target("http://example.com", "https://example.com/") == .Ok("https://example.com/")
 }
 
-fn direct_fetch(url: str) -> Result<Fetched, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
-    fetch_document(url, false)
+fn hop_is_redirect(status: u64) -> bool {
+    status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64
 }
 
-fn fetch_document(url: str, links: bool) -> Result<Fetched, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+fn redirect_next_url(current: str, status: u64, location: str, redirects: u64) -> Result<str, str> {
+    let loc = location.trim().clone()
+    if loc.is_empty() { return .Err("HTTP ${status} redirect without Location fetching ${current}") }
+    if redirects >= 3u64 { return .Err("too many redirects fetching ${current}") }
+    redirect_target(current, loc)
+}
+
+fn document_result(current: str, hop: FetchHop) -> Result<Fetched, str> {
+    if hop.status < 200u64 || hop.status >= 300u64 {
+        return .Err("HTTP ${hop.status} fetching ${current}")
+    }
+    if hop.text.trim().is_empty() { return .Err("empty response fetching ${current}") }
+    let resolved = if hop.effective.trim().is_empty() { current } else { hop.effective.trim().clone() }
+    .Ok(Fetched { text: hop.text.clone(), final_url: resolved })
+}
+
+fn resolve_document_hop(current: str, cached_host: str, cached_port: u64, cached_ip: str, have_cache: bool)
+    -> Result<(str, u64, str), str> needs { std.sys.Process } {
+    let Some((host, port)) = host_port_of(current) else {
+        return .Err("the URL has an invalid host or port")
+    }
+    if have_cache && same_dns_target(cached_host, cached_port, host.clone(), port) {
+        return .Ok((host, port, cached_ip.clone()))
+    }
+    let ip = resolve_target_ip(host.clone())?
+    .Ok((host, port, ip))
+}
+
+fn fetch_document(url: str, links: bool, deadline_ns: u64) -> Result<Fetched, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
     let current = url.trim().clone()
     let redirects: u64 = 0u64
+    let cached_host = ""
+    let cached_port: u64 = 0u64
+    let cached_ip = ""
+    let have_cache = false
     while true {
         if url_problem(current.clone()) is .Some(why) { return .Err(why) }
-        let (host, port, ip) = resolve_url_target(current.clone())?
-        let hop = fetch_one_hop(current.clone(), host, port, ip, links)?
-        if hop.status == 301u64 || hop.status == 302u64 || hop.status == 303u64
-            || hop.status == 307u64 || hop.status == 308u64 {
-            let loc = hop.location.trim().clone()
-            if loc.is_empty() {
-                return .Err("HTTP ${hop.status} redirect without Location fetching ${current}")
-            }
-            if redirects >= 3u64 { return .Err("too many redirects fetching ${url}") }
+        let hop_ms = step_budget_ms(deadline_ns, FETCH_MAX_MS)
+        if hop_ms == 0u64 { return .Err("fetch budget exhausted fetching ${url}") }
+        let (host, port, ip) = resolve_document_hop(
+            current.clone(), cached_host.clone(), cached_port, cached_ip.clone(), have_cache
+        )?
+        if !have_cache || !same_dns_target(cached_host.clone(), cached_port, host.clone(), port) {
+            cached_host = host.clone()
+            cached_port = port
+            cached_ip = ip.clone()
+            have_cache = true
+        }
+        let hop = fetch_one_hop(current.clone(), host, port, ip, links, hop_ms, deadline_ns)?
+        if hop_is_redirect(hop.status) {
+            let next = redirect_next_url(current.clone(), hop.status, hop.location.clone(), redirects)?
             redirects = redirects + 1u64
-            current = redirect_target(current.clone(), loc)?
+            current = next
             continue
         }
-        if hop.status < 200u64 || hop.status >= 300u64 {
-            return .Err("HTTP ${hop.status} fetching ${current}")
-        }
-        if hop.text.trim().is_empty() { return .Err("empty response fetching ${current}") }
-        let resolved = if hop.effective.trim().is_empty() {
-            current.clone()
-        } else {
-            hop.effective.trim().clone()
-        }
-        return .Ok(Fetched { text: hop.text, final_url: resolved })
+        return document_result(current, hop)
     }
     .Err("too many redirects fetching ${url}")
 }
@@ -3922,7 +4044,7 @@ pub fn page_links(html: str, base: str, find: str, limit: u64) -> str {
     let seen: Set<str> = Set.new()
     let current = base.clone()
     let i: u64 = 0u64
-    while i < s.len() && lines.len() < clamp_limit(limit) {
+    while i < s.len() && lines.len() < clamp_links_limit(limit) {
         let start = s.find_from("<", i) ?? s.len()
         if start >= s.len() { break }
         if start + 4u64 <= s.len() && bytes[start+1u64] == 33u8 && bytes[start+2u64] == 45u8 && bytes[start+3u64] == 45u8 {
@@ -3953,8 +4075,9 @@ pub fn page_links(html: str, base: str, find: str, limit: u64) -> str {
 }
 
 pub fn browse_links(url: str, find: str, limit: u64) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
-    match fetch_document(url, true) {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + fetch_budget_ms() * 1_000_000u64
+    match fetch_document(url, true, deadline_ns) {
         .Err(reason) => "error: ${reason}",
         .Ok(doc) => page_links(doc.text, doc.final_url, find, limit),
     }

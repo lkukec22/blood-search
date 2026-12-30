@@ -302,7 +302,10 @@ test "rpc wire finishing propagates unresponsive_engines and skips caching failu
         let key_deg = blood_search.cache.variant_key("search_all", "raft", "general", 20u64, false)
         let out_deg = blood_search.rpc.finish_wire_json(dir.clone(), key_deg.clone(), now, degraded)
         assert out_deg == degraded_json
-        assert blood_search.cache.lookup_in(dir.clone(), key_deg, now).is_none()
+        // Degraded partial answers are cached briefly (45 s), never for the full ten minutes.
+        assert blood_search.cache.lookup_in(dir.clone(), key_deg.clone(), now) == .Some(degraded_json.clone())
+        assert blood_search.cache.lookup_in(dir.clone(), key_deg.clone(), now + 45u64) == .Some(degraded_json.clone())
+        assert blood_search.cache.lookup_in(dir.clone(), key_deg, now + 47u64).is_none()
         // A non-empty healthy result is cached and still carries its engine list.
         let one: Vec<blood_search.fetch.SearchHit> = Vec.new()
         one.push(blood_search.fetch.SearchHit {
@@ -326,6 +329,31 @@ test "rpc wire finishing propagates unresponsive_engines and skips caching failu
         let out3 = blood_search.rpc.finish_wire_json(dir.clone(), key3.clone(), now, good)
         assert out3 == good_json
         assert blood_search.cache.lookup_in(dir, key3, now) == .Some(good_json)
+    }
+}
+
+test "MCP env snapshot carries every variable including new BLOOD_SEARCH knobs" {
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([
+                ("PATH", "/usr/bin:/bin"),
+                ("HOME", "/home/tester"),
+                ("BLOOD_SEARCH_FETCH_BUDGET_MS", "7000"),
+                ("BLOOD_SEARCH_SOME_FUTURE_KNOB", "yes"),
+            ])?),
+        } {
+            let pairs = blood_search.env_snapshot_pairs()
+            let seen = false
+            for i in 0..pairs.len() {
+                if pairs[i].0 == "BLOOD_SEARCH_FETCH_BUDGET_MS" && pairs[i].1 == "7000" { seen = true }
+            }
+            assert seen
+            let seen_path = false
+            for i in 0..pairs.len() {
+                if pairs[i].0 == "PATH" { seen_path = true }
+            }
+            assert seen_path
+        }
     }
 }
 

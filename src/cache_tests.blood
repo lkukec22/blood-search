@@ -67,6 +67,35 @@ test "cache entries keep a timestamp and key header and their payload byte for b
     assert blood_search.cache.decode_entry("1000\nbody").is_none()
 }
 
+test "short-TTL entries expire at 45s while healthy entries keep 600s" {
+    provide { std.sys.Host } {
+        let root = cache_dir("blood-cache-degraded")?
+        defer root.close()?
+        let dir = "${root.path()}/search"
+        let key = blood_search.cache.key_of("search_all", "raft")
+        blood_search.cache.store_in_ttl(dir.clone(), key.clone(), "degraded-body", 1000u64, blood_search.cache.DEGRADED_TTL_S)
+        assert blood_search.cache.DEGRADED_TTL_S == 45u64
+        assert blood_search.cache.lookup_in(dir.clone(), key.clone(), 1000u64) == .Some("degraded-body")
+        assert blood_search.cache.lookup_in(dir.clone(), key.clone(), 1044u64) == .Some("degraded-body")
+        assert blood_search.cache.lookup_in(dir.clone(), key.clone(), 1046u64).is_none()
+        // The header carries the explicit TTL and decodes back to the same key/body.
+        blood_search.cache.store_in_ttl(dir.clone(), key.clone(), "degraded-body", 2000u64, 45u64)
+        let raw = std.sys.Fs.read_text(blood_search.cache.entry_path(dir.clone(), key.clone()))?
+        assert raw.starts_with("2000\t${key}\t45\n")
+        let decoded = blood_search.cache.decode_entry_key_ttl(raw)
+        assert decoded.is_some()
+        match decoded {
+            .Some(parts) => {
+                assert parts.0 == 2000u64
+                assert parts.1 == key
+                assert parts.2 == "degraded-body"
+                assert parts.3 == 45u64
+            },
+            .None => assert false,
+        }
+    }
+}
+
 test "an entry stays fresh for exactly its ttl, in both clock directions" {
     let ttl = blood_search.cache.TTL_S
     assert ttl == 600u64

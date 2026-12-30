@@ -558,6 +558,24 @@ test "BLOOD_SEARCH_NO_CACHE skips both the RAM and disk tiers" {
     }
 }
 
+test "an in-flight follower timeout maps to HTTP 504 instead of a duplicate fan-out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let mem = blood_search.serve.new_mem()
+        defer std.sync.Shared.release_mutex(move mem)
+        let cfg = blood_search.serve.ServeCfg {
+            workers: 1u64, max_conns: 0u64, cache_dir: "",
+            user_agent: "ua", canned_json: blood_search.serve.INFLIGHT_TIMEOUT_BODY.clone(), limit: 8u64,
+        }
+        let res = blood_search.serve.route(
+            blood_search.serve.Request { method: "GET", path: "/search", query: "format=json&q=raft" }, cfg, mem
+        )
+        assert res.status == 504u16
+        assert res.body.contains("in-flight")
+        let rendered = blood_search.serve.render(res)
+        assert rendered.starts_with("HTTP/1.1 504 Gateway Timeout\r\n")
+    }
+}
+
 test "empty failed responses are not cached in RAM" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let mem = blood_search.serve.new_mem()

@@ -65,6 +65,8 @@ pub fn usage_text() -> str {
         "  BLOOD_SEARCH_DAEMON_URL     Running serve daemon to proxy/coalesce through (default http://127.0.0.1:8888).",
         "  BLOOD_SEARCH_NO_DAEMON=1    Never proxy search requests through a daemon.",
         "  BLOOD_SEARCH_NO_HYDRATE=1   Disable two-stage top-K snippet hydration.",
+        "  BLOOD_SEARCH_FETCH_BUDGET_MS  Overall fetch_smart wall-clock budget, 3000-25000 (default 12000).",
+        "  BLOOD_SEARCH_MCP_WORKERS    Concurrent MCP requests (default 4, max 6).",
         "  TMPDIR                      Temporary directory for fetch scratch files (default /tmp).",
     ], "\n")
 }
@@ -290,6 +292,30 @@ fn err(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
 }
 
+/// Snapshot every environment variable as `(key, value)` pairs so MCP workers see new
+/// BLOOD_SEARCH_* knobs without a hand-maintained allowlist.
+fn env_snapshot_pairs() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = Vec.new()
+    let entries = std.os.environ_bytes()
+    for entry in move entries {
+        let text = match try entry.to_str() {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        match try text.find("=") {
+            .Ok(eq) => {
+                if eq > 0u64 {
+                    let key = text[0u64..eq].clone()
+                    let value = text[(eq + 1u64)..].clone()
+                    out.push((key, value))
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    out
+}
+
 fn mcp_worker(settings: Vec<(str, str)>, pending: view std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>, writer: view std.sync.Semaphore)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let .Ok(env) = try std.sys.EnvMap.from(settings.clone()) else { return }
@@ -308,7 +334,9 @@ fn mcp_worker(settings: Vec<(str, str)>, pending: view std.sync.Shared<std.sync.
     }
 }
 
-/// Every stdin line answered with the MCP handler, until EOF.
+/// Every stdin line answered with the MCP handler, until EOF. PoolTasks lends a parked worker's
+/// token while it waits on stdin/Mutex/Process, so long-lived workers do not starve the fan_out
+/// and hydrate_rows tasks that run inside a request (verified with BLOOD_THREADS=1).
 fn serve_stdio() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     // One shared reader preserves frame boundaries. Never hold it across network I/O.
     // Replies can complete out of order, but each JSON-RPC frame must be written atomically.
@@ -317,14 +345,8 @@ fn serve_stdio() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock
     let writer = std.sync.Semaphore.new(1u64)
     let raw = blood_search.util.env_or("BLOOD_SEARCH_MCP_WORKERS", "4")
     let workers = std.num.max(1u64, std.num.min(6u64, std.num.parse_u64(raw) ?? 4u64))
-    // Env is not shareable. Snapshot only settings consumed by the MCP handlers.
-    let settings: Vec<(str, str)> = Vec.new()
-    for key in ["HOME", "TMPDIR", "BLOOD_SEARCH_NO_CACHE", "BLOOD_SEARCH_CACHE_DIR",
-        "BLOOD_SEARCH_NO_DAEMON", "BLOOD_SEARCH_DAEMON_URL", "BLOOD_SEARCH_NO_HYDRATE",
-        "BLOOD_SEARCH_WAYBACK", "BLOOD_SEARCH_EXA", "BLOOD_SEARCH_EXA_KEY", "EXA_API_KEY",
-        "BLOOD_SEARCH_USER_AGENT", "BLOOD_SEARCH_TRUST_FIRECRAWL", "BLOOD_SEARCH_FIRECRAWL_URL"] {
-        if std.sys.Env.var(key) is .Some(value) { settings.push((key.clone(), value)) }
-    }
+    // Env is not shareable. Snapshot ALL of it once, then give each worker a Fixed map.
+    let settings = env_snapshot_pairs()
     std.tasks.parallel_for(workers, |_i| {
         mcp_worker(settings.clone(), pending, writer)
     })

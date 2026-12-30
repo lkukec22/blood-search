@@ -1871,6 +1871,17 @@ test "Gwern unreliable hosts are penalised in slop scoring" {
     assert primary_score > scribd_score
 }
 
+test "relaxed_query only runs when at least one engine answered cleanly" {
+    // One clean zero-hit engine out of several: safe to relax.
+    assert blood_search.sources.should_relax(true, 0u64, 5u64) == false
+    assert blood_search.sources.should_relax(false, 0u64, 5u64)
+    assert blood_search.sources.should_relax(false, 4u64, 5u64)
+    // Total outage or all engines suspended: never double the timeout latency.
+    assert !blood_search.sources.should_relax(false, 5u64, 5u64)
+    assert !blood_search.sources.should_relax(false, 6u64, 5u64)
+    assert !blood_search.sources.should_relax(false, 0u64, 0u64)
+}
+
 test "Gwern relaxed query trims long and punctuated queries only when eligible" {
     assert blood_search.sources.relaxed_query("one two three four five six") == "one two three four five"
     assert blood_search.sources.relaxed_query("std::expected error") == "std expected error"

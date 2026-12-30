@@ -414,13 +414,25 @@ fn wire_result_cacheable(failed_all: bool, degraded: bool, json: str) -> bool {
     !failed_all && !degraded && !json.contains("\"results\":[]")
 }
 
-/// Store a tracked wire result unless every upstream failed, at least half degraded or the result
-/// set is empty, then return its JSON unchanged so `unresponsive_engines` reaches the client.
+/// A partial outage with some results may be cached briefly so repeated scout queries do not
+/// retry-storm, while a total outage or an empty result is never cached.
+fn wire_result_short_cacheable(failed_all: bool, degraded: bool, json: str) -> bool {
+    !failed_all && degraded && !json.contains("\"results\":[]")
+}
+
+/// Store a tracked wire result: healthy answers for the full TTL, degraded partial answers for
+/// the short TTL, and failures/empty answers not at all; returns JSON unchanged so
+/// `unresponsive_engines` reaches the client.
 pub fn finish_wire_json(cache_dir: str, key: str, now_s: u64, res: blood_search.sources.WireResult) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
-    // Never cache an outage: a total or partial upstream failure must not stick for ten minutes.
-    if !cache_dir.is_empty() && wire_result_cacheable(res.failed_all, res.degraded, res.json.clone()) {
-        blood_search.cache.store_in(cache_dir, key, res.json.clone(), now_s)
+    if !cache_dir.is_empty() {
+        if wire_result_cacheable(res.failed_all, res.degraded, res.json.clone()) {
+            blood_search.cache.store_in(cache_dir, key, res.json.clone(), now_s)
+        } else if wire_result_short_cacheable(res.failed_all, res.degraded, res.json.clone()) {
+            blood_search.cache.store_in_ttl(
+                cache_dir, key, res.json.clone(), now_s, blood_search.cache.DEGRADED_TTL_S
+            )
+        }
     }
     res.json.clone()
 }
@@ -596,12 +608,13 @@ fn compare_pages(msg: std.json.Value, id: str) -> str needs { std.sys.Fs, std.sy
 }
 
 fn call_links(msg: std.json.Value, id_json: str) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
     let url = arg_str(msg, "url")
     let find = arg_str(msg, "find")
     if find.len() > 256u64 || blood_search.fetch.url_problem(url).is_some() {
         return rpc_error_code(id_json, -32602i64, "Expected public URL and find up to 256 bytes")
     }
-    let text = blood_search.fetch.browse_links(url, find, arg_u64(msg, "limit", 8u64))
+    let limit = blood_search.fetch.clamp_links_limit(arg_u64(msg, "limit", 8u64))
+    let text = blood_search.fetch.browse_links(url, find, limit)
     return rpc_text(id_json, text, text.starts_with("error:"))
 }

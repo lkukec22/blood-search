@@ -5,6 +5,8 @@ namespace blood_search.cache
 // the same question pay one network round trip and every other call reads a few hundred bytes.
 
 pub const TTL_S: u64 = 600u64
+/// Partial-outage answers are cached briefly so repeated scout queries do not retry-storm.
+pub const DEGRADED_TTL_S: u64 = 45u64
 pub const MAX_FILES: u64 = 256u64
 /// The in-memory tier: 128 pre-serialized responses, ten minutes each, no disk I/O at all.
 pub const MEM_MAX: u64 = 128u64
@@ -149,10 +151,22 @@ pub fn breaker_open(dir: str, engine: str, now_s: u64) -> bool needs { std.sys.F
 /// failure, with cooldowns 15 s -> 30 s -> 60 s (capped, never 180 s); after the cooldown the
 /// engine gets a half-open retry, and a success clears the strikes. An explicit rate limit
 /// (Exa's documented reply) still trips immediately with the 60 s cap.
+fn breaker_lock(dir: str, engine: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    if dir.is_empty() || engine.is_empty() { return .None }
+    if !ensure_dir(dir) { return .None }
+    let path = "${dir}/.bs-breaker-${engine}.lock"
+    match try std.sys.Fs.lock_path(path) {
+        .Ok(lock) => .Some(lock),
+        .Err(_) => .None,
+    }
+}
+
 pub fn breaker_record_failure(
     dir: str, engine: str, now_s: u64, explicit_rate_limit: bool
 ) needs { std.sys.Fs } {
     if dir.is_empty() || engine.is_empty() { return }
+    let Some(lock) = breaker_lock(dir, engine) else { return }
+    defer std.sys.Fs.Lock.release(move lock)
     let (_, strikes) = breaker_state(dir, engine)
     let next: u64 = std.num.min(strikes, 1_000_000u64) + 1u64
     let backoff = if explicit_rate_limit {
@@ -167,7 +181,6 @@ pub fn breaker_record_failure(
     } else {
         BREAKER_BACKOFF_3
     }
-    if !ensure_dir(dir) { return }
     let until = if backoff == 0u64 { 0u64 } else { now_s + backoff }
     let body = "${until}\t${next}"
     let _ = try { std.sys.Fs.write_atomic(breaker_path(dir, engine), std.bytes.of_str(body))?; true } catch {
@@ -178,6 +191,8 @@ pub fn breaker_record_failure(
 /// Clear an engine's breaker after a healthy reply (`strikes = 0` by removing the state file).
 pub fn breaker_clear(dir: str, engine: str) needs { std.sys.Fs } {
     if dir.is_empty() || engine.is_empty() { return }
+    let Some(lock) = breaker_lock(dir, engine) else { return }
+    defer std.sys.Fs.Lock.release(move lock)
     if private_dir(dir) { remove_quiet(breaker_path(dir, engine)) }
 }
 
@@ -454,12 +469,43 @@ fn split_keyed(raw: str) -> Option<(u64, str, str)> {
     .Some((stamp, head[(tab + 1u64)..].clone(), raw[(nl + 1u64)..].clone()))
 }
 
+/// `${stored_at_epoch_s}\t${escaped_key}\t${ttl_s}\n${body}`: like `encode_entry_key` with an
+/// explicit per-entry TTL (used for short-lived degraded answers).
+pub fn encode_entry_key_ttl(stored_s: u64, key: str, body: str, ttl_s: u64) -> str {
+    "${stored_s}\t${escape_key(key)}\t${ttl_s}\n${body}"
+}
+
+/// The header text after the first tab (`key[<tab>ttl]`) of a keyed cache file.
+fn header_rest(raw: str) -> Option<str> {
+    let Some(parts) = split_keyed(raw) else { return .None }
+    .Some(parts.1)
+}
+
 /// Split a cache file into `(stored_s, key, body)`; `None` for legacy or corrupt headers.
 pub fn decode_entry_key(raw: str) -> Option<(u64, str, str)> {
     let Some((stamp, body)) = decode_entry(raw.clone()) else { return .None }
-    let Some(parts) = split_keyed(raw) else { return .None }
-    let Some(key) = unescape_key(parts.1) else { return .None }
+    let rest = header_rest(raw)?
+    let key_part = match try rest.find("\t") {
+        .Ok(tab) => rest[0u64..tab].clone(),
+        .Err(_) => rest.clone(),
+    }
+    let Some(key) = unescape_key(key_part) else { return .None }
     .Some((stamp, key, body))
+}
+
+/// Split a cache file into `(stored_s, key, body, ttl_s)`; a missing TTL field means `TTL_S`.
+pub fn decode_entry_key_ttl(raw: str) -> Option<(u64, str, str, u64)> {
+    let Some((stamp, key, body)) = decode_entry_key(raw.clone()) else { return .None }
+    let rest = header_rest(raw)?
+    let ttl_s = match try rest.find("\t") {
+        .Ok(tab) => {
+            let digits = rest[(tab + 1u64)..].trim().clone()
+            if !blood_search.util.is_digits(digits.clone()) { return .None }
+            std.num.parse_u64(digits) ?? return .None
+        },
+        .Err(_) => TTL_S,
+    }
+    .Some((stamp, key, body, ttl_s))
 }
 
 /// `${stored_at_epoch_s}\t\n${body}` helper for callers that need no key (the keyed format with
@@ -490,12 +536,12 @@ pub fn lookup_in(dir: str, key: str, now_s: u64) -> Option<str> needs { std.sys.
     if !private_dir(dir) { return .None }
     let path = entry_path(dir, key)
     let Some(raw) = read_cache_text(path.clone(), 16777216u64) else { return .None }
-    let Some((stamp, stored_key, body)) = decode_entry_key(raw) else {
+    let Some((stamp, stored_key, body, ttl_s)) = decode_entry_key_ttl(raw) else {
         remove_quiet(path)
         return .None
     }
     if stored_key != key { return .None }
-    if !fresh(stamp, now_s, TTL_S) {
+    if !fresh(stamp, now_s, ttl_s) {
         remove_quiet(path)
         return .None
     }
@@ -533,6 +579,18 @@ fn ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
 /// Write one entry atomically (temp file in the same directory, then rename).
 pub fn store_in(dir: str, key: str, body: str, now_s: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     if dir.is_empty() || key.is_empty() || body.is_empty() { return }
+    write_entry(dir, key, encode_entry_key(now_s, key, body))
+}
+
+/// Write one entry with a custom TTL (short-lived degraded cache answers).
+pub fn store_in_ttl(
+    dir: str, key: str, body: str, now_s: u64, ttl_s: u64
+) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if dir.is_empty() || key.is_empty() || body.is_empty() { return }
+    write_entry(dir, key, encode_entry_key_ttl(now_s, key, body, ttl_s))
+}
+
+fn write_entry(dir: str, key: str, encoded: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     if !ensure_dir(dir) { return }
     let nonce = blood_search.util.rand_hex(16u64)
     if nonce.is_empty() { return }
@@ -543,7 +601,7 @@ pub fn store_in(dir: str, key: str, body: str, now_s: u64) needs { std.sys.Fs, s
         .Err(_) => return,
     }
     let wrote = try {
-        std.sys.Fs.write_all(fd, std.bytes.of_str(encode_entry_key(now_s, key, body)))?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(encoded))?
         true
     } catch {
         std.sys.IoError { .. } => false,
