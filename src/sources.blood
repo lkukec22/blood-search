@@ -2214,7 +2214,7 @@ fn ends_with_bytes(tok: str, suffix: str) -> bool {
 /// Strip one lightweight English suffix (-ing, -ed, -es, -s, -er) when the stem stays >= 3 chars.
 fn strip_one_suffix(tok: str) -> Option<str> {
     let n = tok.len()
-    if n > 4u64 && ends_with_bytes(tok.clone(), "ing") { return .Some(tok[0u64..(n - 3u64)].clone()) }
+    if n > 5u64 && ends_with_bytes(tok.clone(), "ing") { return .Some(tok[0u64..(n - 3u64)].clone()) }
     if n > 4u64 && ends_with_bytes(tok.clone(), "ed") { return .Some(tok[0u64..(n - 2u64)].clone()) }
     if n > 4u64 && ends_with_bytes(tok.clone(), "es") { return .Some(tok[0u64..(n - 2u64)].clone()) }
     if n > 3u64 && ends_with_bytes(tok.clone(), "s") { return .Some(tok[0u64..(n - 1u64)].clone()) }

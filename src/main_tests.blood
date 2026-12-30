@@ -128,6 +128,13 @@ test "serve rejects a missing --bind value and unknown flags with exit 2" {
     }
 }
 
+test "serve rejects an empty or whitespace --bind value in both forms" {
+    assert blood_search.parse_serve_args(["--bind", ""]).is_err()
+    assert blood_search.parse_serve_args(["--bind", "   "]).is_err()
+    assert blood_search.parse_serve_args(["--bind="]).is_err()
+    assert blood_search.parse_serve_args(["--bind=   "]).is_err()
+}
+
 test "fetch parses its URL and --max-chars" {
     match blood_search.parse_fetch_args(["https://example.com/page"]) {
         .Ok(p) => {

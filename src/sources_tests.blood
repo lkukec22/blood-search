@@ -1647,6 +1647,12 @@ test "lightweight suffix stemming matches rerankers/reranker and -ing/-ed/-es fo
     assert blood_search.sources.relevance_boost(toks, "日本語 café", "", "") == 0u64
 }
 
+test "stemmer never strips an -ing suffix down below a three-character stem" {
+    assert blood_search.sources.stem_token("using") == "using"
+    assert blood_search.sources.stem_token("bring") == "bring"
+    assert !blood_search.sources.token_matches("us", "using")
+}
+
 test "merge_hits checks every hit URL so alternate and mirror URLs merge and boost consensus" {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(blood_search.fetch.SearchHit {
