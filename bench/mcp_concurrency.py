@@ -25,6 +25,7 @@ def run(binary):
         thread.start()
         try:
             env = dict(os.environ, BLOOD_SEARCH_MCP_WORKERS="4", BLOOD_SEARCH_NO_CACHE="1", BLOOD_SEARCH_NO_HYDRATE="0",
+                       BLOOD_SEARCH_NO_DAEMON="0",
                        BLOOD_SEARCH_DAEMON_URL=f"http://127.0.0.1:{server.server_port}")
             requests = [{"jsonrpc":"2.0","id":i,"method":"tools/call",
                          "params":{"name":"search_web","arguments":{"query":f"test {time.time_ns()} {i}"}}}
