@@ -335,6 +335,7 @@ test "is_http_url keeps only clickable absolute URLs" {
 }
 
 test "merge_hits drops rows whose URL cannot be opened" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(hit("mdn", "Relative", "/en-US/docs/Web/API/Window", ""))
     hits.push(hit("hn", "Schemeless", "news.ycombinator.com/item?id=1", ""))
@@ -342,6 +343,7 @@ test "merge_hits drops rows whose URL cannot be opened" {
     let rows = blood_search.sources.merge_hits(hits, "raft", "general")
     assert rows.len() == 1u64
     assert rows[0u64].url == "https://en.wikipedia.org/wiki/Raft"
+    }
 }
 
 test "wire limits, categories and per-engine counts are clamped" {
@@ -392,6 +394,7 @@ test "the host of a URL ignores scheme, case and www" {
 }
 
 test "one canonical URL from two engines merges into one boosted row" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(hit("arxiv", "Raft explained", "http://arxiv.org/abs/2401.1/", "consensus"))
     hits.push(hit("hackernews", "Raft explained (dup)", "https://arxiv.org/abs/2401.1?utm_source=hn", ""))
@@ -415,6 +418,7 @@ test "one canonical URL from two engines merges into one boosted row" {
         popularity: 0u64, is_accepted: false,
     })
     assert blood_search.sources.merge_hits(bare, "raft", "general").is_empty()
+    }
 }
 
 /// Ten GitHub links and four other sites: the diversity cap must float the other sites up.
@@ -431,6 +435,7 @@ fn crowded() -> Vec<blood_search.fetch.SearchHit> {
 }
 
 test "the host cap is hard and drops overflow instead of flooding the tail" {
+    provide { std.sys.Clock.Fixed } {
     let hits = crowded()
     // An empty query keeps this test on the diversity pass alone, with no relevance in play.
     let merged = blood_search.sources.merge_hits(hits, "", "general")
@@ -458,6 +463,7 @@ test "the host cap is hard and drops overflow instead of flooding the tail" {
     let hits3 = crowded()
     let merged3 = blood_search.sources.merge_hits(hits3, "", "general")
     assert blood_search.sources.diversify(mut merged3, 2u64, 3u64).len() == 3u64
+    }
 }
 
 /// Twenty hits on twenty hosts with a realistic 140-char snippet each: the bytes/hit budget.
@@ -471,6 +477,7 @@ fn twenty() -> Vec<blood_search.fetch.SearchHit> {
 }
 
 test "the wire format is lean, capped and dense" {
+    provide { std.sys.Clock.Fixed } {
     let json = blood_search.sources.render_wire_json_with("raft", twenty(), "general", 20u64, false, Vec.new())
     assert json.starts_with("{\"query\":\"raft\",\"results\":[")
     assert json.ends_with("],\"unresponsive_engines\":[]}")
@@ -491,9 +498,11 @@ test "the wire format is lean, capped and dense" {
     // 20 distinct sites, and no more than 350 bytes each on average.
     assert count_of(json.clone(), "\"url\":") == 20u64
     assert json.len() / 20u64 <= 350u64
+    }
 }
 
 test "content is capped at 380 chars, or 120 with compact" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     let long = "x".repeat(400u64)
     hits.push(hit("arxiv", "Long", "https://example.org/long", long.clone()))
@@ -508,9 +517,11 @@ test "content is capped at 380 chars, or 120 with compact" {
     assert compact.len() < 600u64
     // Markup and newlines never reach the wire.
     assert blood_search.sources.wire_text("<b>bold</b>\n\n  text", 240u64) == "bold text"
+    }
 }
 
 test "the result count and quoting survive the wire format" {
+    provide { std.sys.Clock.Fixed } {
     let json = blood_search.sources.render_wire_json_with("raft", twenty(), "general", 3u64, false, Vec.new())
     assert count_of(json.clone(), "\"url\":") == 3u64
     let quoted: Vec<blood_search.fetch.SearchHit> = Vec.new()
@@ -519,9 +530,11 @@ test "the result count and quoting survive the wire format" {
     assert one.contains("Why \\\"Raft\\\" is hard")
     assert blood_search.sources.render_wire_json_with("raft", Vec.new(), "general", 20u64, false, Vec.new())
         .contains("\"results\":[]")
+    }
 }
 
 test "merged rows render as two crisp Markdown lines per hit" {
+    provide { std.sys.Clock.Fixed } {
     let merged = blood_search.sources.merge_hits(crowded(), "raft", "general")
     let rows = blood_search.sources.diversify(mut merged, 2u64, 6u64)
     let hits = blood_search.sources.to_search_hits(rows)
@@ -535,6 +548,7 @@ test "merged rows render as two crisp Markdown lines per hit" {
         if line.trim().starts_with("https://") { numbered = numbered + 1u64 }
     }
     assert numbered == 6u64
+    }
 }
 
 test "query tokens drop stop words, short words and duplicates" {
@@ -555,6 +569,7 @@ test "query tokens drop stop words, short words and duplicates" {
 }
 
 test "an on-topic hit outranks a zero-overlap engine top hit" {
+    provide { std.sys.Clock.Fixed } {
     // The real pollution: MDN answers `sqlite fts5 bm25` with Django/Deployment, ranked #1 by MDN
     // itself. It shares not one query token, so relevance has to demote it below a real match.
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
@@ -580,6 +595,7 @@ test "an on-topic hit outranks a zero-overlap engine top hit" {
     let rows2 = blood_search.sources.diversify(mut merged2, 2u64, 2u64)
     assert rows2[0u64].engine == "mdn"
     assert rows2[0u64].score > rows2[1u64].score
+    }
 }
 
 test "mdn is in the it category only" {
@@ -753,6 +769,7 @@ test "technical symbols stay intact as tokens and boost exact matches" {
 }
 
 test "low coverage on a multi-term query is strongly penalised" {
+    provide { std.sys.Clock.Fixed } {
     let tokens = blood_search.sources.query_tokens("sqlite fts5 bm25")
     assert blood_search.sources.matched_token_count(tokens, "SQLite", "https://example.org/sqlite", "") == 1u64
     let single: Vec<blood_search.fetch.SearchHit> = Vec.new()
@@ -770,11 +787,13 @@ test "low coverage on a multi-term query is strongly penalised" {
     let rows = blood_search.sources.diversify(mut merged, 3u64, 2u64)
     assert rows[0u64].engine == "hn"
     assert rows[0u64].score > rows[1u64].score
+    }
 }
 
 // ---------------------------------------------------------------- dedup & diversity
 
 test "arXiv abs/pdf, arXiv DOI and normalized titles merge into one paper hit" {
+    provide { std.sys.Clock.Fixed } {
     let title = "DeepSeek R1 GRPO reinforcement learning"
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(hit("arxiv", title, "https://arxiv.org/abs/2501.12948v1", "short"))
@@ -795,9 +814,11 @@ test "arXiv abs/pdf, arXiv DOI and normalized titles merge into one paper hit" {
     let merged = blood_search.sources.merge_hits(pair, "paper", "science")
     assert merged.len() == 1u64
     assert merged[0u64].url == "https://arxiv.org/abs/2501.55555"
+    }
 }
 
 test "the hard host cap and arXiv/DOI family cap hold" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     for i in 0..10u64 {
         hits.push(hit("github", "repo ${i}", "https://github.com/x/repo${i}", "a repo"))
@@ -845,6 +866,7 @@ test "the hard host cap and arXiv/DOI family cap hold" {
     let merged_small = blood_search.sources.merge_hits(small, "", "science")
     let kept = blood_search.sources.diversify(mut merged_small, blood_search.sources.HOST_CAP, 20u64)
     assert kept.len() == 5u64
+    }
 }
 
 // ---------------------------------------------------------------- cache, wire & compact
@@ -872,6 +894,7 @@ test "search_tool cache keys separate category and limit" {
 }
 
 test "wire JSON reports unresponsive engines and WireResult tracks failure" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(hit("arxiv", "Raft", "https://arxiv.org/abs/2401.1", "consensus"))
     let json = blood_search.sources.render_wire_json_with(
@@ -887,9 +910,11 @@ test "wire JSON reports unresponsive engines and WireResult tracks failure" {
     assert !wr.degraded
     assert wr.unresponsive.len() == 1u64
     assert wr.json == json
+    }
 }
 
 test "compact wire output trims category and single-engine engines, and titles are clean" {
+    provide { std.sys.Clock.Fixed } {
     let one: Vec<blood_search.fetch.SearchHit> = Vec.new()
     one.push(hit("arxiv", "<b>Raft</b> title", "https://arxiv.org/abs/2401.9", "consensus"))
     let full = blood_search.sources.render_wire_json_with("raft", one.clone(), "general", 20u64, false, Vec.new())
@@ -906,6 +931,7 @@ test "compact wire output trims category and single-engine engines, and titles a
     let both = blood_search.sources.render_wire_json_with("raft", two, "general", 20u64, true, Vec.new())
     assert both.contains("\"engines\":[\"arxiv\",\"hn\"]")
     assert !both.contains("\"category\"")
+    }
 }
 
 
@@ -980,6 +1006,7 @@ test "single-char technical tokens and c++/c# tokenize cleanly" {
 }
 
 test "title-only dedup is restricted to scholarly engines" {
+    provide { std.sys.Clock.Fixed } {
     let title = "A Very Long Shared Title About Consensus Protocols"
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(hit("hn", title, "https://example.org/hn-story", "discussion"))
@@ -992,6 +1019,7 @@ test "title-only dedup is restricted to scholarly engines" {
     papers.push(hit("europepmc", title, "https://europepmc.org/article/MED/1", "clinic"))
     let prows = blood_search.sources.merge_hits(papers, "consensus", "science")
     assert prows.len() == 1u64
+    }
 }
 
 test "is_dep_noise keeps legitimate bump and renovated topics" {
@@ -1035,6 +1063,7 @@ test "archwiki encodes special chars and omits missing word counts" {
 }
 
 test "diversify treats per_host zero as uncapped" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(hit("hn", "a", "https://a.example/x", ""))
     hits.push(hit("hn", "b", "https://b.example/x", ""))
@@ -1042,6 +1071,7 @@ test "diversify treats per_host zero as uncapped" {
     let merged = blood_search.sources.merge_hits(hits, "", "general")
     let rows = blood_search.sources.diversify(mut merged, 0u64, 0u64)
     assert rows.len() == 3u64
+    }
 }
 
 // ---------------------------------------------------------------- content quality upgrades
@@ -1082,6 +1112,7 @@ test "popularity boost is capped logarithmic and accepted plus docs authority st
 }
 
 test "21k-citation papers outrank 128-citation derivatives" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(ranked_hit("openalex", "DeepSeek R1 reasoning", "https://openalex.org/W1", "abstract", 21322u64, false))
     hits.push(ranked_hit("openalex", "DeepSeek distil derivative", "https://openalex.org/W2", "abstract", 128u64, false))
@@ -1089,9 +1120,11 @@ test "21k-citation papers outrank 128-citation derivatives" {
     let rows = blood_search.sources.diversify(mut merged, 2u64, 2u64)
     assert rows[0u64].title == "DeepSeek R1 reasoning"
     assert rows[0u64].score > rows[1u64].score
+    }
 }
 
 test "accepted stackoverflow answers outrank zero-vote noise" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(ranked_hit("stackoverflow", "Raft zero-vote noise", "https://stackoverflow.com/questions/1", "noise", 0u64, false))
     hits.push(ranked_hit("stackoverflow", "Raft accepted answer", "https://stackoverflow.com/questions/2", "answer", 10u64, true))
@@ -1099,9 +1132,11 @@ test "accepted stackoverflow answers outrank zero-vote noise" {
     let rows = blood_search.sources.diversify(mut merged, 2u64, 2u64)
     assert rows[0u64].url == "https://stackoverflow.com/questions/2"
     assert rows[0u64].score > rows[1u64].score
+    }
 }
 
 test "official docs hosts outrank random demo pages" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(ranked_hit("hn", "Fetch random notes", "https://random.example/fetch", "notes", 0u64, false))
     hits.push(ranked_hit("hn", "Fetch docs reference", "https://developer.mozilla.org/en-US/docs/Web/API/Fetch", "docs", 0u64, false))
@@ -1109,6 +1144,7 @@ test "official docs hosts outrank random demo pages" {
     let rows = blood_search.sources.diversify(mut merged, 2u64, 2u64)
     assert rows[0u64].url == "https://developer.mozilla.org/en-US/docs/Web/API/Fetch"
     assert rows[0u64].score > rows[1u64].score
+    }
 }
 
 test "it routing keeps MDN/npm for web queries and excludes them for Rust" {
@@ -1220,6 +1256,7 @@ test "lobsters relaxes long queries to three distinctive tokens" {
 }
 
 test "exact man-page stem outranks a lookalike page" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(ranked_hit("man-arch", "buf-curl(1)", "https://man.archlinux.org/man/extra/buf/buf-curl.1.en", "buf curl tool", 0u64, false))
     hits.push(ranked_hit("man-arch", "curl(1)", "https://man.archlinux.org/man/core/curl/curl.1.en", "curl transfer", 0u64, false))
@@ -1232,9 +1269,11 @@ test "exact man-page stem outranks a lookalike page" {
     bwrap.push(ranked_hit("man-arch", "bwrap(1)", "https://man.archlinux.org/man/extra/bubblewrap/bwrap.1.en", "bubblewrap unshare net sandbox", 0u64, false))
     let bmerged = blood_search.sources.merge_hits(bwrap, "bubblewrap unshare net", "general")
     assert bmerged[0u64].score > 30u64
+    }
 }
 
 test "exact docs.rs crate stem outranks a lookalike crate" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(ranked_hit("docs-rs", "tokio-util", "https://docs.rs/tokio-util/latest/tokio_util/", "tokio utilities", 0u64, false))
     hits.push(ranked_hit("docs-rs", "tokio", "https://docs.rs/tokio/latest/tokio/", "async runtime", 0u64, false))
@@ -1243,9 +1282,11 @@ test "exact docs.rs crate stem outranks a lookalike crate" {
     assert rows[0u64].title == "tokio"
     assert rows[0u64].url == "https://docs.rs/tokio/latest/tokio"
     assert rows[0u64].score > rows[1u64].score
+    }
 }
 
 test "Wikipedia TCP and UDP results stay in the top three for a comparison query" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(ranked_hit("stackoverflow", "What is the difference between TCP and UDP?", "https://stackoverflow.com/questions/1", "TCP is reliable, UDP is not", 500u64, true))
     hits.push(ranked_hit("stackoverflow", "Difference between TCP and UDP", "https://stackoverflow.com/questions/2", "TCP and UDP compared", 400u64, false))
@@ -1263,6 +1304,7 @@ test "Wikipedia TCP and UDP results stay in the top three for a comparison query
     assert blood_search.sources.query_tokens("difference between TCP and UDP").len() == 2u64
     let udp = blood_search.sources.wikipedia_url("difference between TCP and UDP", 5u64)
     assert udp.contains("srlimit=8")
+    }
 }
 
 test "Exa upstream is default-on, disableable, key-aware and skipped during cooldown" {
@@ -1341,6 +1383,7 @@ test "Exa upstream is default-on, disableable, key-aware and skipped during cool
 // ---------------------------------------------------------------- SOTA ranking, breaker & operators
 
 test "weighted RRF k=20 sums across engines and BM25F ranks fields, saturation and anchor coverage" {
+    provide { std.sys.Clock.Fixed } {
     assert blood_search.sources.rrf_score("wikipedia", 0u64) == 1500u64
     assert blood_search.sources.rrf_score("wikipedia", 1u64) == 1428u64
     assert blood_search.sources.rrf_score("hn", 0u64) == 950u64
@@ -1378,6 +1421,7 @@ test "weighted RRF k=20 sums across engines and BM25F ranks fields, saturation a
     let no_anchor = blood_search.sources.relevance_boost(q.clone(), "fts5 bm25 guide", "", "")
     assert all > keeps_anchor
     assert keeps_anchor > no_anchor
+    }
 }
 
 test "breaker only counts transport, timeout, 429 and 5xx failures" {
@@ -1474,6 +1518,7 @@ test "open per-engine breaker skips upstreams and reports them as suspended" {
 }
 
 test "site: operator parses GitHub repo, Exa site query, URL filtering and relaxation" {
+    provide { std.sys.Clock.Fixed } {
     let spec = blood_search.sources.parse_query_spec("site:github.com/searxng/searxng rate limit")
     assert spec.raw == "site:github.com/searxng/searxng rate limit"
     assert spec.clean_query == "rate limit"
@@ -1573,6 +1618,7 @@ test "site: operator parses GitHub repo, Exa site query, URL filtering and relax
     for i in 0..path_kept.len() {
         assert !path_kept[i].url.contains("searxng-docker")
     }
+    }
 }
 
 test "parse_query_spec never traps on multi-byte UTF-8 at token boundaries" {
@@ -1600,6 +1646,7 @@ test "parse_query_spec never traps on multi-byte UTF-8 at token boundaries" {
 }
 
 test "quoted phrases strip outer quotes and get a strong exact-match boost" {
+    provide { std.sys.Clock.Fixed } {
     let spec = blood_search.sources.parse_query_spec("\"consensus protocol\" raft")
     assert spec.clean_query == "consensus protocol raft"
     assert spec.quoted_phrases.len() == 1u64
@@ -1612,11 +1659,13 @@ test "quoted phrases strip outer quotes and get a strong exact-match boost" {
     assert rows[0u64].url == "https://example.org/a"
     assert rows[0u64].score > rows[1u64].score
     assert rows[0u64].score - rows[1u64].score >= blood_search.sources.QUOTED_PHRASE_BOOST
+    }
 }
 
 // ---------------------------------------------------------------- quality upgrades
 
 test "-exclude operator is stripped from positive tokens and filters matching hits" {
+    provide { std.sys.Clock.Fixed } {
     let spec = blood_search.sources.parse_query_spec("linux io_uring -windows")
     assert spec.clean_query == "linux io_uring"
     assert spec.excluded.len() == 1u64
@@ -1629,6 +1678,7 @@ test "-exclude operator is stripped from positive tokens and filters matching hi
     let rows = blood_search.sources.merge_hits(hits, "linux io_uring -windows", "general")
     assert rows.len() == 1u64
     assert rows[0u64].url == "https://example.org/linux"
+    }
 }
 
 test "lightweight suffix stemming matches rerankers/reranker and -ing/-ed/-es forms" {
@@ -1654,6 +1704,7 @@ test "stemmer never strips an -ing suffix down below a three-character stem" {
 }
 
 test "merge_hits checks every hit URL so alternate and mirror URLs merge and boost consensus" {
+    provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
     hits.push(blood_search.fetch.SearchHit {
         source: "arxiv", title: "Raft consensus protocol paper", meta: "", snippet: "consensus",
@@ -1688,6 +1739,7 @@ test "merge_hits checks every hit URL so alternate and mirror URLs merge and boo
     assert rows2.len() == 1u64
     assert rows2[0u64].engines.len() == 2u64
     assert rows2[0u64].url == "https://example.org/guide"
+    }
 }
 
 test "dedupe_near stays bounded on large merges and still collapses duplicates" {
@@ -1730,6 +1782,7 @@ test "dedupe_near stays bounded on large merges and still collapses duplicates" 
 }
 
 test "near-duplicate titles and snippets collapse keeping the higher-authority URL" {
+    provide { std.sys.Clock.Fixed } {
     let title = "Understanding Consensus Protocols in Distributed Systems"
     let body = "This long article explains consensus protocols, leader election, log replication and the safety argument in detail."
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
@@ -1743,9 +1796,11 @@ test "near-duplicate titles and snippets collapse keeping the higher-authority U
     hits2.push(hit("hn", title, "https://example.org/a", "Leader election is the first phase where a candidate requests votes from peers."))
     hits2.push(hit("hn", title, "https://example.org/b", "Log replication appends client commands to each follower in order after commit."))
     assert blood_search.sources.merge_hits(hits2, "consensus protocols", "general").len() == 2u64
+    }
 }
 
 test "slop/content-farm domains are downranked and primary sources boosted" {
+    provide { std.sys.Clock.Fixed } {
     assert blood_search.sources.slop_host("geeksforgeeks.org")
     assert blood_search.sources.slop_host("www.tutorialspoint.com")
     assert !blood_search.sources.slop_host("arxiv.org")
@@ -1764,12 +1819,38 @@ test "slop/content-farm domains are downranked and primary sources boosted" {
         if rows[i].url.contains("geeksforgeeks.org") { slop_score = rows[i].score }
     }
     assert primary_score > slop_score
+    }
 }
 
-test "freshness bonus favors 2026 and 2025 on tech/AI queries only" {
-    assert blood_search.sources.freshness_boost("rust async runtime", "2026 · 10 points", "Rust async", "") == 35u64
-    assert blood_search.sources.freshness_boost("llm inference", "2025 · paper", "LLM", "") == 20u64
-    assert blood_search.sources.freshness_boost("sourdough bread", "2026", "Sourdough", "") == 0u64
+test "freshness bonus follows the current year at runtime" {
+    assert blood_search.sources.year_from_epoch_s(1767225600u64) == 2026u64
+    assert blood_search.sources.year_from_epoch_s(1798761599u64) == 2026u64
+    assert blood_search.sources.year_from_epoch_s(1798761600u64) == 2027u64
+    assert blood_search.sources.year_from_epoch_s(1893456000u64) == 2030u64
+
+    let (c2026, p2026) = blood_search.sources.boosted_years(2026u64)
+    assert c2026 == "2026"
+    assert p2026 == "2025"
+    assert blood_search.sources.freshness_boost_for_year("rust async runtime", "2026 · 10 points", "Rust async", "", 2026u64) == 35u64
+    assert blood_search.sources.freshness_boost_for_year("llm inference", "2025 · paper", "LLM", "", 2026u64) == 20u64
+    assert blood_search.sources.freshness_boost_for_year("rust async runtime", "2024 · 10 points", "Rust async", "", 2026u64) == 0u64
+    assert blood_search.sources.freshness_boost_for_year("sourdough bread", "2026", "Sourdough", "", 2026u64) == 0u64
+
+    let (c2027, p2027) = blood_search.sources.boosted_years(2027u64)
+    assert c2027 == "2027"
+    assert p2027 == "2026"
+    assert blood_search.sources.freshness_boost_for_year("rust async runtime", "2027 · 10 points", "Rust async", "", 2027u64) == 35u64
+    assert blood_search.sources.freshness_boost_for_year("llm inference", "2026 · paper", "LLM", "", 2027u64) == 20u64
+    assert blood_search.sources.freshness_boost_for_year("rust async runtime", "2025 · 10 points", "Rust async", "", 2027u64) == 0u64
+    assert blood_search.sources.freshness_boost_for_year("llm inference", "20270 · paper", "LLM", "", 2027u64) == 0u64
+
+    let (c2030, p2030) = blood_search.sources.boosted_years(2030u64)
+    assert c2030 == "2030"
+    assert p2030 == "2029"
+    assert blood_search.sources.freshness_boost_for_year("rust async runtime", "2030 · 10 points", "Rust async", "", 2030u64) == 35u64
+    assert blood_search.sources.freshness_boost_for_year("llm inference", "2029 · paper", "LLM", "", 2030u64) == 20u64
+    assert blood_search.sources.freshness_boost_for_year("rust async runtime", "2028 · 10 points", "Rust async", "", 2030u64) == 0u64
+    assert blood_search.sources.freshness_boost_for_year("sourdough bread", "2030", "Sourdough", "", 2030u64) == 0u64
 }
 
 test "DuckDuckGo Lite parser extracts titles, uddg URLs and snippets" {
@@ -1979,6 +2060,7 @@ test "rare source URLs hit the documented zero-key endpoints" {
 }
 
 test "Gwern unreliable hosts are penalised in slop scoring" {
+    provide { std.sys.Clock.Fixed } {
     assert blood_search.sources.unreliable_host("scribd.com")
     assert blood_search.sources.unreliable_host("www.scribd.com")
     assert blood_search.sources.unreliable_host("researchgate.net")
@@ -2001,6 +2083,7 @@ test "Gwern unreliable hosts are penalised in slop scoring" {
         if rows[i].url.contains("scribd.com") { scribd_score = rows[i].score }
     }
     assert primary_score > scribd_score
+    }
 }
 
 test "relaxed_query only runs when at least one engine answered cleanly" {
