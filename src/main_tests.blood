@@ -647,3 +647,46 @@ test "release workflow toolchain pin matches package.blood" {
         assert wf.contains("blood-${tc}-macos-arm64.tar.gz")
     }
 }
+
+test "README docs match package.blood and code defaults" {
+    provide { std.sys.Host } {
+        let pkg_opt: Option<str> = try std.sys.Fs.read_text("package.blood")
+        let readme_opt: Option<str> = try std.sys.Fs.read_text("README.md")
+        let examples_opt: Option<str> = try std.sys.Fs.read_text("examples/README.md")
+        let assert .Some(pkg) = pkg_opt
+        let assert .Some(readme) = readme_opt
+        let assert .Some(examples) = examples_opt
+        let tc = ""
+        let version = ""
+        for line in pkg.split("\n") {
+            let t = line.trim()
+            if t.starts_with("toolchain:") {
+                let parts = t.split("\"")
+                if parts.len() >= 2u64 { tc = parts[1u64].clone() }
+            }
+            if t.starts_with("version:") {
+                let parts = t.split("\"")
+                if parts.len() >= 2u64 { version = parts[1u64].clone() }
+            }
+        }
+        assert !tc.is_empty()
+        assert !version.is_empty()
+        // Toolchain pin is documented identically in both READMEs.
+        let tc_tick = "`${tc}`"
+        let tc_pin = "toolchain: \"${tc}\""
+        assert readme.contains(tc_tick)
+        assert readme.contains(tc_pin)
+        assert examples.contains("Blood ${tc}")
+        // Serve worker default matches serve.DEFAULT_WORKERS.
+        let workers = "${blood_search.serve.DEFAULT_WORKERS}"
+        let serve_row = "`BLOOD_SEARCH_SERVE_WORKERS` | `${workers}`"
+        assert readme.contains(serve_row)
+        // User-Agent example matches the package version and code default.
+        let ua = "blood-search/${version}"
+        assert readme.contains(ua)
+        assert blood_search.fetch.DEFAULT_USER_AGENT.contains(ua)
+        // Newly documented knobs are present in the Configuration table.
+        assert readme.contains("BLOOD_SEARCH_FETCH_BUDGET_MS")
+        assert readme.contains("BLOOD_SEARCH_MCP_WORKERS")
+    }
+}
