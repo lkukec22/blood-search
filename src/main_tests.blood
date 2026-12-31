@@ -609,6 +609,78 @@ test "concurrent identical MCP search calls coalesce into one upstream execution
     }
 }
 
+fn search_mcp_flight_key(name: str, query: str, limit: u64, categories: str) -> str
+    needs { std.sys.Env } {
+    let cat = blood_search.sources.normalize_category(categories)
+    let n = blood_search.fetch.clamp_limit(limit)
+    let hydrate = blood_search.sources.hydrate_enabled()
+    let target = "${name}\n${blood_search.cache.normalize_target(query)}\n${cat}\n${n}\n${hydrate}"
+    blood_search.cache.key_of("mcp_search", target)
+}
+
+test "coalesced MCP search followers inherit isError from an error leader result" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-rpc-search-error")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([
+                ("BLOOD_SEARCH_CACHE_DIR", dir.clone()),
+                ("BLOOD_SEARCH_NO_HYDRATE", "1"),
+            ])?),
+        } {
+            let mem = blood_search.serve.new_mem()
+            defer std.sync.Shared.release_mutex(move mem)
+            let now = blood_search.util.now_epoch_s()
+            let cat = blood_search.sources.normalize_category("")
+            let cache_cat = blood_search.sources.exa_variant_category(cat.clone(), blood_search.fetch.exa_enabled())
+
+            // Leader returns an error result from cache; it must be flagged isError true.
+            let query = "coalesce shared failure"
+            let error_text = "error: leader upstream failed"
+            let cache_key = blood_search.cache.variant_key("search_web", query.clone(), cache_cat.clone(), 4u64, false)
+            blood_search.cache.store_in(dir.clone(), cache_key, error_text.clone(), now)
+            let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_web\",\"arguments\":{\"query\":\"${query}\",\"limit\":4}}}"
+            let leader = blood_search.rpc.handle_rpc_line_with(line.clone(), mem) ?? ""
+            assert leader.contains("\"isError\":true")
+            assert leader.contains(error_text)
+
+            // A follower coalesces onto the leader's shared failed flight and must also see isError true.
+            let key = search_mcp_flight_key("search_web", query.clone(), 4u64, "")
+            std.sync.Shared.with_mutex(mem, |mut cache| {
+                let _ = blood_search.cache.inflight_enter(mut cache.inflight, key.clone())
+                let _ = blood_search.cache.inflight_enter(mut cache.inflight, key.clone())
+                blood_search.cache.inflight_finish(mut cache.inflight, key.clone(), "1${error_text}".clone())
+            })
+            let follower_line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_web\",\"arguments\":{\"query\":\"${query}\",\"limit\":4}}}"
+            let follower = blood_search.rpc.handle_rpc_line_with(follower_line, mem) ?? ""
+            assert follower.contains("\"id\":2")
+            assert follower.contains("\"isError\":true")
+            assert follower.contains(error_text)
+
+            // A successful search stays isError false.
+            let ok_query = "coalesce shared success"
+            let ok_text = "## search_web: ${ok_query}\n1. **Result** (hn) - ok"
+            let ok_key = blood_search.cache.variant_key("search_web", ok_query.clone(), cache_cat.clone(), 4u64, false)
+            blood_search.cache.store_in(dir.clone(), ok_key, ok_text.clone(), now)
+            let ok_line = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search_web\",\"arguments\":{\"query\":\"${ok_query}\",\"limit\":4}}}"
+            let ok = blood_search.rpc.handle_rpc_line_with(ok_line, mem) ?? ""
+            assert ok.contains("\"isError\":false")
+            assert ok.contains("Result")
+
+            // The word error later in non-error text is not misclassified.
+            let mention_query = "coalesce mention error later"
+            let mention_text = "## search_web: ${mention_query}\n- note: upstream error later"
+            let mention_key = blood_search.cache.variant_key("search_web", mention_query.clone(), cache_cat, 4u64, false)
+            blood_search.cache.store_in(dir.clone(), mention_key, mention_text.clone(), now)
+            let mention_line = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"search_web\",\"arguments\":{\"query\":\"${mention_query}\",\"limit\":4}}}"
+            let mention = blood_search.rpc.handle_rpc_line_with(mention_line, mem) ?? ""
+            assert mention.contains("\"isError\":false")
+            assert mention.contains("upstream error later")
+        }
+    }
+}
+
 test "hydrate_page refuses loopback and invalid URLs without network" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         assert blood_search.fetch.hydrate_page("http://127.0.0.1/secret", "ua", 900u64) == ""

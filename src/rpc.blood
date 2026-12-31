@@ -680,7 +680,7 @@ fn call_search_tool(
     } else {
         search_web(query, limit, categories)
     }
-    let failed = false
+    let failed = text.starts_with("error:")
     rpc_flight_finish(mem, key.clone(), text.clone(), failed)
     finished = true
     rpc_text(id_json, text, failed)
