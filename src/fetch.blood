@@ -3463,6 +3463,35 @@ fn fetch_x_status_within(user: str, id: str, requested: str, deadline_ns: u64) -
 
 // ---------------------------------------------------------------- fetch_smart
 
+/// Cache body for one fetched page: final URL, Wayback snapshot URL and clean text in a tagged
+/// JSON envelope, so a cache hit renders the same header as the original fetch.
+pub fn encode_fetch_cache(final_url: str, wayback_url: str, text: str) -> str {
+    "{\"fetch_smart_cache\":1,\"final_url\":${json_str(final_url.clone())},\"wayback_url\":${json_str(wayback_url.clone())},\"text\":${json_str(text.clone())}}"
+}
+
+/// Decode a fetch_smart cache body into `(final_url, wayback_url, text)`. Plain text from legacy
+/// cache entries is returned unchanged with `fallback_url` and no Wayback snapshot.
+pub fn decode_fetch_cache(cached: str, fallback_url: str) -> (str, str, str) {
+    if cached.starts_with("{") {
+        let parsed = try std.json.Value.parse(cached.trim())
+        match parsed {
+            .Ok(v) => {
+                if v.get_view("fetch_smart_cache") is .Some(_) {
+                    let final_url = blood_search.util.json_str_at(v.clone(), "final_url")
+                    let wayback_url = blood_search.util.json_str_at(v.clone(), "wayback_url")
+                    let text = blood_search.util.json_str_at(v, "text")
+                    if !text.is_empty() {
+                        let final = if final_url.trim().is_empty() { fallback_url.clone() } else { final_url }
+                        return (final, wayback_url.trim().clone(), text)
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    (fallback_url.clone(), "", cached.clone())
+}
+
 /// Firecrawl requires an explicitly trusted loopback service, then a direct curl +
 /// pdftotext path with DNS pinning and manual redirect validation.
 pub fn fetch_smart(url: str, max_chars: u64) -> str
@@ -3533,13 +3562,18 @@ pub fn fetch_smart_query(url: str, max_chars: u64, offset: u64, find: str) -> st
     let target = url.trim().clone()
     let wayback_url = ""
     let fetched: Result<Fetched, str> = match blood_search.cache.get("fetch_smart", target.clone()) {
-        .Some(cached) => .Ok(Fetched { text: cached, final_url: target.clone() }),
+        .Some(cached) => {
+            let (final_url, wb, text) = decode_fetch_cache(cached, target.clone())
+            wayback_url = wb
+            .Ok(Fetched { text, final_url })
+        },
         .None => {
             let deadline_ns = std.sys.Clock.now() + fetch_budget_ms() * 1_000_000u64
             match fetch_smart_target(target.clone(), deadline_ns) {
                 .Ok((f, wb)) => {
-                    wayback_url = wb
-                    blood_search.cache.put("fetch_smart", target.clone(), f.text.clone())
+                    wayback_url = wb.clone()
+                    let body = encode_fetch_cache(f.final_url.clone(), wb, f.text.clone())
+                    blood_search.cache.put("fetch_smart", target.clone(), body)
                     .Ok(f)
                 },
                 .Err(why) => .Err(why),
@@ -3665,7 +3699,8 @@ fn render_match_windows(text: str, positions: Vec<u64>, needle_len: u64, cap: u6
     std.text.join(parts, "\n\n")
 }
 
-fn render_fetch_query(
+/// Render one fetch_smart reply, including the redirect and Wayback metadata header.
+pub fn render_fetch_query(
     requested: str, final_url: str, text: str, cap: u64, offset: u64, find: str, wayback_url: str
 ) -> str {
     let clean_text = sanitize_multiline(text)
@@ -4051,7 +4086,8 @@ pub fn cached_passage(url: str, phrase: str) -> str needs { std.sys.Fs, std.sys.
     let Some(page) = blood_search.cache.get("fetch_smart", url.clone()) else {
         return "cache miss (use fetch_smart first)"
     }
-    let text = sanitize_multiline(page)
+    let (_, _, raw) = decode_fetch_cache(page, url.clone())
+    let text = sanitize_multiline(raw)
     let needle = blood_search.util.ascii_lower(phrase)
     let hits = match_positions(blood_search.util.ascii_lower(text.clone()), needle.clone(), 8u64)
     if hits.is_empty() { return "no exact match in cached text" }
