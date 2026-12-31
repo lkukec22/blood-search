@@ -376,6 +376,8 @@ test "search_is_cached uses the exact variant_key search_tool stores under" {
         } {
             let now = blood_search.util.now_epoch_s()
             let key = blood_search.cache.variant_key("search_web", "raft", "general", 15u64, false)
+            let key_hydrated = blood_search.cache.variant_key("search_web", "raft", "general", 15u64, true)
+            assert key != key_hydrated
             blood_search.cache.store_in(dir.clone(), key, "cached-markdown", now)
             let p = blood_search.SearchArgs {
                 query: "raft",
@@ -383,8 +385,22 @@ test "search_is_cached uses the exact variant_key search_tool stores under" {
                 compact: false,
                 category: "general",
                 limit: 20u64,
+                hydrate: false,
             }
             assert blood_search.search_is_cached(p)
+            assert blood_search.sources.search_tool_hydrate("search_web", "raft", 15u64, "general", false) == "cached-markdown"
+            blood_search.cache.store_in(dir.clone(), key_hydrated, "cached-hydrated", now)
+            let p_hydrated = blood_search.SearchArgs {
+                query: "raft",
+                json: false,
+                compact: false,
+                category: "general",
+                limit: 20u64,
+                hydrate: true,
+            }
+            assert blood_search.search_is_cached(p_hydrated)
+            assert blood_search.sources.search_tool_hydrate("search_web", "raft", 15u64, "general", true) == "cached-hydrated"
+            assert blood_search.sources.search_tool_hydrate("search_web", "raft", 15u64, "general", false) == "cached-markdown"
             let other_cat = blood_search.SearchArgs {
                 query: "raft",
                 json: false,
