@@ -970,7 +970,9 @@ pub fn keep_query(raw: str) -> str {
 /// A stable, shareable form of one URL: `https`, no fragment, no tracking parameters and no
 /// trailing slash. Two engines citing the same page converge on one string.
 pub fn canon_url(raw: str) -> str {
-    let s = raw.trim().clone()
+    // Strip raw control bytes before any parsing: they are not URL data, and a newline would let
+    // an upstream value split a rendered URL line. Percent-encoded bytes stay as ordinary text.
+    let s = strip_control(raw.clone()).trim().clone()
     if s.is_empty() { return "" }
     let Some(rest) = blood_search.fetch.strip_scheme(s.clone()) else { return s }
     let no_frag = match try rest.find("#") {

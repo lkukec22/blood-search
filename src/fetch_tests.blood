@@ -710,6 +710,55 @@ test "render_hits sanitizes titles, meta and snippets" {
     assert text.contains("snip pet line")
 }
 
+test "render_hits sanitizes URLs so a newline never reaches the output" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    let urls: Vec<str> = ["https://example.org/a\nInjected: yes"]
+    hits.push(blood_search.fetch.SearchHit {
+        source: "hn",
+        title: "Title",
+        meta: "",
+        snippet: "",
+        urls,
+        popularity: 0u64,
+        is_accepted: false,
+    })
+    let text = blood_search.fetch.render_hits("search_web", "q", hits, Vec.new())
+    assert text.lines().len() == 3u64
+    assert !text.contains("\nInjected")
+    assert text.contains("   https://example.org/a Injected: yes")
+
+    let dirty: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    let dirty_urls: Vec<str> = ["https://example.org/\x1b[31mred\x1b[0m\x00\x07\x7f"]
+    dirty.push(blood_search.fetch.SearchHit {
+        source: "hn",
+        title: "Title",
+        meta: "",
+        snippet: "",
+        urls: dirty_urls,
+        popularity: 0u64,
+        is_accepted: false,
+    })
+    let clean = blood_search.fetch.render_hits("search_web", "q", dirty, Vec.new())
+    assert clean.contains("   https://example.org/red")
+    assert !clean.contains("\x1b") && !clean.contains("\x00") && !clean.contains("\x07")
+    assert !clean.contains("\x7f")
+}
+
+test "is_http_url rejects raw control bytes but keeps percent-encoded URLs" {
+    assert blood_search.fetch.is_http_url("https://example.org/a")
+    assert blood_search.fetch.is_http_url("http://example.org/a/b?q=1#frag")
+    assert !blood_search.fetch.is_http_url("https://example.org/a\nInjected")
+    assert !blood_search.fetch.is_http_url("https://example.org/a\x0dInjected")
+    assert !blood_search.fetch.is_http_url("https://example.org/a\x00Injected")
+    assert !blood_search.fetch.is_http_url("https://example.org/a\tb")
+    assert !blood_search.fetch.is_http_url("https://example.org/a\x7fInjected")
+    assert !blood_search.fetch.is_http_url("https://example.org/a\x1fb")
+    assert !blood_search.fetch.is_http_url("https://example.org/a\x07b")
+    // Percent-encoded control bytes are ordinary URL text, not raw control bytes.
+    assert blood_search.fetch.is_http_url("https://example.org/a%0Ab%0D%00%09%7F")
+    assert blood_search.fetch.is_http_url("https://example.org/a%0AInjected")
+}
+
 test "redirect locations resolve relative to the current URL" {
     assert blood_search.fetch.resolve_url("https://example.com/a/b", "/docs/v2/") == "https://example.com/docs/v2/"
     assert blood_search.fetch.resolve_url("https://example.com/a/b?x=1", "/c") == "https://example.com/c"

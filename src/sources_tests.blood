@@ -331,6 +331,9 @@ test "is_http_url keeps only clickable absolute URLs" {
     assert !blood_search.sources.is_http_url("https://")
     assert !blood_search.sources.is_http_url("https://localhost/x")
     assert !blood_search.sources.is_http_url("https://example.org/a b")
+    assert !blood_search.sources.is_http_url("https://example.org/a\nInjected")
+    assert !blood_search.sources.is_http_url("https://example.org/a\x7f")
+    assert blood_search.sources.is_http_url("https://example.org/a%0Ab")
     assert !blood_search.sources.is_http_url("")
 }
 
@@ -382,6 +385,44 @@ test "URLs canonicalize to one shareable form" {
     assert blood_search.sources.canon_url("   ") == ""
     assert blood_search.sources.keep_query("a=1&utm_x=2&b=3") == "a=1&b=3"
     assert blood_search.sources.keep_query("") == ""
+}
+
+test "canon_url strips control bytes but keeps percent-encoded URLs" {
+    assert blood_search.sources.canon_url("https://example.org/a\nb") == "https://example.org/ab"
+    assert blood_search.sources.canon_url("https://example.org/a\x0db") == "https://example.org/ab"
+    assert blood_search.sources.canon_url("https://example.org/a\x00b") == "https://example.org/ab"
+    assert blood_search.sources.canon_url("https://example.org/a\tb") == "https://example.org/ab"
+    assert blood_search.sources.canon_url("https://example.org/a\x7fb") == "https://example.org/ab"
+    assert blood_search.sources.canon_url("https://example.org/a\x1fb") == "https://example.org/ab"
+    assert blood_search.sources.canon_url("https://example.org/a%0Ab%0D%00%09%7F")
+        == "https://example.org/a%0Ab%0D%00%09%7F"
+    // Ordinary URLs keep their exact canonical form.
+    assert blood_search.sources.canon_url("https://Example.ORG/Path/?utm_source=x&id=7#frag")
+        == "https://example.org/Path?id=7"
+}
+
+test "wire JSON stays valid and unchanged for ordinary hits and never carries URL control bytes" {
+    let ordinary: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    ordinary.push(hit("hn", "Raft", "https://example.org/a", "snippet"))
+    let json = blood_search.sources.render_wire_json_with("raft", ordinary, "general", 20u64, false, Vec.new())
+    let parsed = std.json.Value.parse(json.clone()) ?? std.json.Value.Null
+    let .Some(results) = parsed.get_view("results") else { assert false }
+    assert results.len() == 1u64
+    let Some(row) = results.at_view(0u64) else { assert false }
+    let .Some(url) = row.get_view("url") else { assert false }
+    assert (url.as_str() ?? "") == "https://example.org/a"
+    let .Some(title) = row.get_view("title") else { assert false }
+    assert (title.as_str() ?? "") == "Raft"
+
+    let dirty: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    dirty.push(hit("hn", "Split", "https://example.org/a\nInjected", "s"))
+    let djson = blood_search.sources.render_wire_json_with("raft", dirty, "general", 20u64, false, Vec.new())
+    let dparsed = std.json.Value.parse(djson.clone()) ?? std.json.Value.Null
+    let .Some(dresults) = dparsed.get_view("results") else { assert false }
+    assert dresults.len() == 1u64
+    let Some(drow) = dresults.at_view(0u64) else { assert false }
+    let .Some(durl) = drow.get_view("url") else { assert false }
+    assert (durl.as_str() ?? "") == "https://example.org/aInjected"
 }
 
 test "the host of a URL ignores scheme, case and www" {
