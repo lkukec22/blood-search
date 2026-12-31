@@ -915,6 +915,11 @@ test "curl argument vectors start with -q and isolate proxy and redirects" {
     )
     assert budget_args[0u64] == "-q"
     assert budget_args.contains("--globoff")
+    assert budget_args.contains("--noproxy")
+    assert budget_args.contains("*")
+    assert budget_args.contains("--proto")
+    assert budget_args.contains("=https")
+    assert !budget_args.contains("=http,https")
 
     let file_args = blood_search.fetch.curl_to_file_args(
         "https://example.com", "/tmp/body", "/tmp/headers", "example.com", 443u64,
