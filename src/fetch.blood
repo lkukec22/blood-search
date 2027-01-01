@@ -3702,17 +3702,36 @@ fn render_fetch_query(
     "${header}${windows}"
 }
 
-/// Accept only an explicit numeric loopback endpoint. Rebuild the port in decimal.
+/// Accept only an explicit numeric loopback endpoint (`http://127.a.b.c:port`). Rebuild the host
+/// and port in decimal so userinfo, paths and non-numeric host names never slip through.
 pub fn local_base(raw: str) -> str {
     let base = raw.trim().clone()
-    let prefix = "http://127.0.0.1:"
+    let prefix = "http://"
     if !base.starts_with(prefix.clone()) { return "" }
-    let end = if base.ends_with("/") { base.len() - 1u64 } else { base.len() }
-    let digits = base[prefix.len()..end].clone()
+    let rest = base[prefix.len()..].clone()
+    let colon = match try rest.find(":") {
+        .Ok(i) => i,
+        .Err(_) => return "",
+    }
+    let host = rest[0u64..colon].clone()
+    let tail = rest[(colon + 1u64)..].clone()
+    let end = if tail.ends_with("/") { tail.len() - 1u64 } else { tail.len() }
+    let digits = tail[0u64..end].clone()
     if digits.is_empty() || digits.len() > 5u64 || !blood_search.util.is_digits(digits.clone()) { return "" }
     let port = std.num.parse_u64(digits) ?? 0u64
     if port == 0u64 || port > 65535u64 { return "" }
-    "${prefix}${port}"
+    let labels = host.split(".")
+    if labels.len() != 4u64 { return "" }
+    let octets: Vec<str> = Vec.new()
+    for i in 0..4u64 {
+        let label = labels[i].clone()
+        if !blood_search.util.is_digits(label.clone()) { return "" }
+        let n = std.num.parse_u64(label) ?? 999u64
+        if n > 255u64 { return "" }
+        octets.push("${n}")
+    }
+    if octets[0u64] != "127" { return "" }
+    "http://${octets[0u64]}.${octets[1u64]}.${octets[2u64]}.${octets[3u64]}:${port}"
 }
 
 pub fn firecrawl_scrape(url: str) -> Option<Fetched> needs { std.sys.Env, std.sys.Process } {
