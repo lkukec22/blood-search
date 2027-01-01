@@ -1851,13 +1851,101 @@ pub fn collect_tracked_bodies(
     (hits, unresponsive)
 }
 
-fn exa_body_rate_limited(body: Option<str>) -> bool {
+fn exa_rate_limit_text(text: str) -> bool {
+    let low = blood_search.util.ascii_lower(text)
+    low.contains("rate limit") || low.contains("too many requests")
+        || low.contains("ratelimited") || low.contains("429")
+        || low.contains("sign in to a free exa account")
+}
+
+fn exa_json_field_rate_limited(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(f) => exa_rate_limit_text(f.clone().encode()),
+        .None => false,
+    }
+}
+
+fn exa_json_rate_limited_fields(v: std.json.Value) -> bool {
+    exa_json_field_rate_limited(v.clone(), "error")
+        || exa_json_field_rate_limited(v.clone(), "message")
+        || exa_json_field_rate_limited(v, "status")
+}
+
+fn exa_json_is_error(v: std.json.Value) -> bool {
+    if blood_search.fetch.bool_field(v.clone(), "isError") { return true }
+    match v.get_view("error") {
+        .Some(e) => {
+            if !e.clone().is_null() { return true }
+        },
+        .None => (),
+    }
+    let .Some(result) = v.get_view("result") else { return false }
+    if blood_search.fetch.bool_field(result.clone(), "isError") { return true }
+    match result.get_view("_meta") {
+        .Some(meta) => blood_search.fetch.bool_field(meta, "ai.exa/rateLimited"),
+        .None => false,
+    }
+}
+
+fn exa_json_has_usable_results(v: std.json.Value) -> bool {
+    match v.get_view("results") {
+        .Some(results) => {
+            if results.len() > 0u64 { return true }
+        },
+        .None => (),
+    }
+    let .Some(result) = v.get_view("result") else { return false }
+    let .Some(content) = result.get_view("content") else { return false }
+    let i: u64 = 0u64
+    while i < content.len() {
+        let Some(item) = content.at_view(i) else { break }
+        i = i + 1u64
+        let text = blood_search.util.json_str_at(item, "text")
+        if text.contains("Title:") || text.contains("URL:") { return true }
+    }
+    false
+}
+
+fn exa_json_content_rate_limited(v: std.json.Value) -> bool {
+    let .Some(result) = v.get_view("result") else { return false }
+    let .Some(content) = result.get_view("content") else { return false }
+    let i: u64 = 0u64
+    while i < content.len() {
+        let Some(item) = content.at_view(i) else { break }
+        i = i + 1u64
+        let text = blood_search.util.json_str_at(item, "text")
+        if exa_rate_limit_text(text) { return true }
+    }
+    false
+}
+
+pub fn exa_body_rate_limited(body: Option<str>) -> bool {
     match body {
         .Some(b) => {
-            let low = blood_search.util.ascii_lower(b)
-            low.contains("rate limit") || low.contains("too many requests")
-                || low.contains("ratelimited") || low.contains("429")
-                || low.contains("sign in to a free exa account")
+            match try std.json.Value.parse(b.trim()) {
+                .Ok(v) => {
+                    let meta_limited = match v.get_view("result") {
+                        .Some(result) => match result.get_view("_meta") {
+                            .Some(meta) => blood_search.fetch.bool_field(meta, "ai.exa/rateLimited"),
+                            .None => false,
+                        },
+                        .None => false,
+                    };
+                    if meta_limited { return true }
+                    if exa_json_has_usable_results(v.clone()) && !exa_json_is_error(v.clone()) {
+                        return false
+                    }
+                    if exa_json_rate_limited_fields(v.clone()) { return true }
+                    match v.get_view("result") {
+                        .Some(result) => {
+                            if exa_json_rate_limited_fields(result.clone()) { return true }
+                        },
+                        .None => (),
+                    }
+                    exa_json_content_rate_limited(v)
+                },
+                .Err(_) => exa_rate_limit_text(b),
+            }
         },
         .None => false,
     }
