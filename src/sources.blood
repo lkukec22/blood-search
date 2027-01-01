@@ -563,6 +563,11 @@ pub fn wiby_url(q: str) -> str {
     "https://wiby.me/json/?q=${eq}"
 }
 
+/// FMHY single-page markdown: the curated Free Media Heck Yeah wiki of free resources, tools and media.
+pub fn fmhy_url() -> str {
+    "https://fmhy.net/single-page.md"
+}
+
 /// Hacker News comments (Algolia): senior-engineer war stories and rare links in threads.
 pub fn hn_comments_url(q: str, n: u64) -> str {
     let eq = clean_eq(q)
@@ -900,8 +905,8 @@ fn blogs_upstreams_with(
     ups
 }
 
-/// Rare-context fan-out: archives, HN comments, HAL theses, Mwmbl small web, LessWrong and
-/// Marginalia. Six independent zero-key sources for esoteric, hard-to-find material.
+/// Rare-context fan-out: archives, HN comments, HAL theses, Mwmbl small web, LessWrong,
+/// Marginalia, open repositories and FMHY for esoteric, hard-to-find material.
 pub fn rare_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
     let budget = std.num.min(blood_search.fetch.SEARCH_MAX_MS, SCIENCE_BUDGET_MS)
     let rawq = clean_query_for(parse_query_spec(q.trim().clone()))
@@ -918,7 +923,8 @@ pub fn rare_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("openlibrary", openlibrary_url(rawq.clone(), n), "application/json", budget),
         up("doaj", doaj_url(rawq.clone(), n), "application/json", budget),
         up("osti", osti_url(rawq.clone(), n), "application/json", budget),
-        up("wiby", wiby_url(rawq), "application/json", budget),
+        up("wiby", wiby_url(rawq.clone()), "application/json", budget),
+        up("fmhy", fmhy_url(), "text/markdown", budget),
     ]
 }
 
@@ -941,6 +947,7 @@ pub fn deep_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("doaj", doaj_url(rawq.clone(), n), "application/json", budget),
         up("osti", osti_url(rawq.clone(), n), "application/json", budget),
         up("wiby", wiby_url(rawq.clone()), "application/json", budget),
+        up("fmhy", fmhy_url(), "text/markdown", budget),
         up("archive-texts", archive_texts_url(rawq.clone(), n), "application/json", budget),
         up("hn-comments", hn_comments_url(rawq.clone(), n), "application/json", budget),
         up("lesswrong", lesswrong_url(rawq.clone()), "text/markdown", budget),
@@ -967,6 +974,7 @@ fn general_upstreams_with(
     if wants_man_general(rawq.clone()) {
         ups.push(fast_up("man-arch", man_arch_url(rawq.clone()), "text/html"))
     }
+    ups.push(fast_up("fmhy", fmhy_url(), "text/markdown"))
     if exa_active(exa_enabled, cache_dir) { ups.push(exa_up_with(spec, exa_key)) }
     ups
 }
@@ -2209,8 +2217,206 @@ pub fn parse_lesswrong(markdown: str, max: u64, mut out: Vec<blood_search.fetch.
     }
 }
 
+struct FmhyCand {
+    hit: blood_search.fetch.SearchHit,
+    score: u64,
+    order: u64,
+}
+
+/// Find the first markdown link in a line: `(label, url, start_index, index_after_close_paren)`.
+fn fmhy_first_link(line: str) -> Option<(str, str, u64, u64)> {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        if line.byte(i) == 91u8 && (i == 0u64 || line.byte(i - 1u64) != 33u8) {
+            let j = i + 1u64
+            while j < n && line.byte(j) != 93u8 { j = j + 1u64 }
+            if j < n && j + 1u64 < n && line.byte(j + 1u64) == 40u8 {
+                let k = j + 2u64
+                let depth: u64 = 1u64
+                while k < n {
+                    let b = line.byte(k)
+                    if b == 40u8 { depth = depth + 1u64 }
+                    else if b == 41u8 {
+                        depth = depth - 1u64
+                        if depth == 0u64 { break }
+                    }
+                    k = k + 1u64
+                }
+                if k < n && depth == 0u64 {
+                    let label = line[(i + 1u64)..j].trim().clone()
+                    let url = line[(j + 2u64)..k].trim().clone()
+                    let low = blood_search.util.ascii_lower(url.clone())
+                    if !url.is_empty() && (low.starts_with("http://") || low.starts_with("https://")) {
+                        return .Some((label, url, i, k + 1u64))
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Strip markdown links and FMHY decoration down to readable text.
+fn fmhy_clean_text(raw: str) -> str {
+    let n = raw.len()
+    let chunks: Vec<str> = Vec.new()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if raw.byte(i) == 91u8 && (i == 0u64 || raw.byte(i - 1u64) != 33u8) {
+            let j = i + 1u64
+            while j < n && raw.byte(j) != 93u8 { j = j + 1u64 }
+            if j < n && j + 1u64 < n && raw.byte(j + 1u64) == 40u8 {
+                let k = j + 2u64
+                let depth: u64 = 1u64
+                while k < n {
+                    let b = raw.byte(k)
+                    if b == 40u8 { depth = depth + 1u64 }
+                    else if b == 41u8 {
+                        depth = depth - 1u64
+                        if depth == 0u64 { break }
+                    }
+                    k = k + 1u64
+                }
+                if k < n && depth == 0u64 {
+                    if i > last { chunks.push(raw[last..i].clone()) }
+                    chunks.push(raw[(i + 1u64)..j].clone())
+                    i = k + 1u64
+                    last = i
+                    continue
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if last < n { chunks.push(raw[last..n].clone()) }
+    let joined = std.text.join(chunks, "")
+    let cleaned = joined.replace("**", "").replace("__", "").replace("`", "")
+    cleaned = cleaned.replace("⭐", "").replace("🌐", "").replace("↪️", "")
+    cleaned = cleaned.replace("►", "").replace("▷", "").replace("⁠", "")
+    cleaned = cleaned.replace("\\", "")
+    blood_search.fetch.collapse_ws(cleaned)
+}
+
+fn fmhy_heading(raw: str) -> str {
+    let s = raw.trim().clone()
+    while s.starts_with("#") { s = s[1u64..].trim().clone() }
+    fmhy_clean_text(s)
+}
+
+fn fmhy_scan(
+    markdown: str, tokens: Vec<str>, quoted: Vec<str>, threshold: u64, mut cands: Vec<FmhyCand>
+) {
+    let lines = markdown.split("\n")
+    let section = ""
+    let sub = ""
+    let subsub = ""
+    let order: u64 = 0u64
+    for i in 0..lines.len() {
+        let line = lines[i].trim().clone()
+        if line.starts_with("# ") {
+            section = fmhy_heading(line)
+            sub = ""
+            subsub = ""
+            continue
+        }
+        if line.starts_with("## ") {
+            sub = fmhy_heading(line)
+            subsub = ""
+            continue
+        }
+        if line.starts_with("### ") {
+            subsub = fmhy_heading(line)
+            continue
+        }
+        if !line.starts_with("* ") || line.starts_with("* ↪️") { continue }
+        let Some((raw_title, url, link_start, end)) = fmhy_first_link(line) else { continue }
+        // Notes and "X Tools" group headers put their first link deep inside prose, not at the
+        // start as a resource entry does.
+        if link_start > 16u64 { continue }
+        let title = blood_search.fetch.clip(fmhy_clean_text(raw_title), 200u64)
+        if title.is_empty() { continue }
+        let snippet = fmhy_clean_text(line[end..].trim().clone())
+        while snippet.starts_with("-") || snippet.starts_with("/") || snippet.starts_with(",") || snippet.starts_with("·") {
+            snippet = snippet[1u64..].trim().clone()
+        }
+        if snippet.is_empty() { snippet = "FMHY curated entry".clone() }
+        let snippet = blood_search.fetch.clip(snippet, blood_search.fetch.SNIPPET_MAX)
+        let title_low = blood_search.util.ascii_lower(title.clone())
+        let hay_low = blood_search.util.ascii_lower("${title} ${snippet} ${section} ${sub} ${subsub}")
+        let matches: u64 = 0u64
+        let title_matches: u64 = 0u64
+        for t in 0..tokens.len() {
+            let tok = tokens[t].clone()
+            if token_freq_low(hay_low.clone(), tok.clone()) > 0u64 {
+                matches = matches + 1u64
+                if token_freq_low(title_low.clone(), tok) > 0u64 { title_matches = title_matches + 1u64 }
+            }
+        }
+        if matches < threshold { continue }
+        let score = matches * 100u64 + title_matches * 30u64
+        if matches == tokens.len() { score = score + 120u64 }
+        if line.contains("⭐") { score = score + 20u64 }
+        if line.contains("🌐") { score = score + 5u64 }
+        for q in 0..quoted.len() {
+            let ph = blood_search.util.ascii_lower(quoted[q].trim().clone())
+            if !ph.is_empty() && hay_low.contains(ph) { score = score + 150u64 }
+        }
+        let meta_parts: Vec<str> = Vec.new()
+        if !section.is_empty() { meta_parts.push(section.clone()) }
+        if !sub.is_empty() { meta_parts.push(sub.clone()) }
+        if !subsub.is_empty() { meta_parts.push(subsub.clone()) }
+        meta_parts.push("FMHY".clone())
+        cands.push(FmhyCand {
+            hit: blood_search.fetch.SearchHit {
+                source: "fmhy",
+                title,
+                meta: blood_search.fetch.meta_line(meta_parts),
+                snippet,
+                urls: [url],
+                popularity: 0u64,
+                is_accepted: false,
+            },
+            score,
+            order,
+        })
+        order = order + 1u64
+    }
+}
+
+/// FMHY single-page markdown: 17k curated free-resource entries, filtered and scored against the
+/// query locally because the page is a static document, not a search endpoint.
+pub fn parse_fmhy(markdown: str, query: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    if blood_search.fetch.bot_wall_body(markdown.clone()) { return }
+    let spec = parse_query_spec(query.trim().clone())
+    let tokens = query_tokens(clean_query_for(spec.clone()))
+    if tokens.is_empty() { return }
+    let threshold = if tokens.len() <= 2u64 { tokens.len() } else { (tokens.len() + 1u64) / 2u64 }
+    let cands: Vec<FmhyCand> = Vec.new()
+    fmhy_scan(markdown.clone(), tokens.clone(), spec.quoted_phrases.clone(), threshold, mut cands)
+    if cands.is_empty() && threshold > 1u64 {
+        cands = Vec.new()
+        fmhy_scan(markdown, tokens.clone(), spec.quoted_phrases, 1u64, mut cands)
+    }
+    if cands.is_empty() { return }
+    cands.sort_unstable_by(|a: FmhyCand, b: FmhyCand| -> std.Ordering {
+        if a.score > b.score { return .Less }
+        if a.score < b.score { return .Greater }
+        if a.order < b.order { return .Less }
+        if a.order > b.order { return .Greater }
+        .Equal
+    })
+    let stop_at = out.len() + max
+    for i in 0..cands.len() {
+        if out.len() >= stop_at { break }
+        out.push(cands[i].hit.clone())
+    }
+}
+
 /// One engine name to its parser; an unknown name (a future upstream) is skipped, not a failure.
-fn parse_body(engine: str, body: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+fn parse_body(engine: str, body: str, query: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
     if engine == "openalex" { parse_openalex(body, max, mut out) }
     else if engine == "arxiv" { blood_search.fetch.parse_arxiv(body, max, mut out) }
     else if engine == "crossref" { parse_crossref(body, max, mut out) }
@@ -2247,6 +2453,7 @@ fn parse_body(engine: str, body: str, max: u64, mut out: Vec<blood_search.fetch.
     else if engine == "doaj" { parse_doaj(body, max, mut out) }
     else if engine == "osti" { parse_osti(body, max, mut out) }
     else if engine == "wiby" { parse_wiby(body, max, mut out) }
+    else if engine == "fmhy" { parse_fmhy(body, query, max, mut out) }
 }
 
 /// Parse a fan-out's bodies in request order. Only a missing/errored body (`.None`) marks an engine
@@ -2254,6 +2461,16 @@ fn parse_body(engine: str, body: str, max: u64, mut out: Vec<blood_search.fetch.
 pub fn collect_tracked_bodies(
     ups: Vec<blood_search.fetch.Upstream>,
     bodies: Vec<Option<str>>,
+    n: u64,
+) -> (Vec<blood_search.fetch.SearchHit>, Vec<str>) {
+    collect_tracked_bodies_for(ups, bodies, "", n)
+}
+
+/// Same as `collect_tracked_bodies` with the query available to static-corpus parsers like FMHY.
+pub fn collect_tracked_bodies_for(
+    ups: Vec<blood_search.fetch.Upstream>,
+    bodies: Vec<Option<str>>,
+    query: str,
     n: u64,
 ) -> (Vec<blood_search.fetch.SearchHit>, Vec<str>) {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
@@ -2269,7 +2486,7 @@ pub fn collect_tracked_bodies(
                 } else if blood_search.fetch.bot_wall_body(body.clone()) {
                     unresponsive.push(engine)
                 } else {
-                    parse_body(engine, body, n, mut hits)
+                    parse_body(engine, body, query.clone(), n, mut hits)
                 }
             },
             .None => unresponsive.push(engine),
@@ -2437,7 +2654,7 @@ pub fn filter_suspended(
 }
 
 fn run_upstreams(
-    ups: Vec<blood_search.fetch.Upstream>, ua: str, n: u64, cache_dir: str, tmp_dir: str
+    ups: Vec<blood_search.fetch.Upstream>, ua: str, n: u64, query: str, cache_dir: str, tmp_dir: str
 ) -> (Vec<blood_search.fetch.SearchHit>, Vec<str>, u64)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let total = ups.len()
@@ -2446,7 +2663,7 @@ fn run_upstreams(
     let replies = blood_search.fetch.fan_out_replies(active.clone(), ua, tmp_dir)
     let bodies: Vec<Option<str>> = Vec.new()
     for i in 0..replies.len() { bodies.push(replies[i].body.clone()) }
-    let (hits, failed) = collect_tracked_bodies(active.clone(), bodies.clone(), n)
+    let (hits, failed) = collect_tracked_bodies_for(active.clone(), bodies.clone(), query, n)
     let unresponsive: Vec<str> = Vec.new()
     for i in 0..suspended.len() { unresponsive.push(suspended[i].clone()) }
     for i in 0..failed.len() { unresponsive.push(failed[i].clone()) }
@@ -2542,13 +2759,13 @@ fn collect_tracked_with(
     let n = per_engine(limit)
     let now_s = blood_search.util.now_epoch_s()
     let ups = upstreams_for_with(category.clone(), query.trim().clone(), n, exa_enabled, exa_key, cache_dir.clone())
-    let (hits, unresponsive, total) = run_upstreams(ups, ua.clone(), n, cache_dir.clone(), tmp_dir.clone())
+    let (hits, unresponsive, total) = run_upstreams(ups, ua.clone(), n, query.clone(), cache_dir.clone(), tmp_dir.clone())
     let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir.clone(), now_s)
     if should_relax_hits(hits.len(), unresponsive.len(), total) {
         let relaxed = relaxed_query(query.clone())
         if !relaxed.is_empty() {
-            let ups2 = upstreams_for_with(category, relaxed, n, exa_enabled, exa_key, cache_dir.clone())
-            let (hits2, un2, total2) = run_upstreams(ups2, ua, n, cache_dir.clone(), tmp_dir)
+            let ups2 = upstreams_for_with(category, relaxed.clone(), n, exa_enabled, exa_key, cache_dir.clone())
+            let (hits2, un2, total2) = run_upstreams(ups2, ua, n, relaxed, cache_dir.clone(), tmp_dir)
             let (un2, total2) = report_suspended_exa(un2, total2, exa_enabled, cache_dir, now_s)
             return (hits2, un2, total2)
         }
@@ -2566,13 +2783,13 @@ fn collect_tracked(category: str, query: str, limit: u64, ua: str)
     let ups = upstreams_for(category.clone(), query.trim().clone(), n)
     let cache_dir = blood_search.cache.dir_path() ?? ""
     let tmp_dir = blood_search.util.env_or("TMPDIR", "/tmp")
-    let (hits, unresponsive, total) = run_upstreams(ups, ua.clone(), n, cache_dir.clone(), tmp_dir.clone())
+    let (hits, unresponsive, total) = run_upstreams(ups, ua.clone(), n, query.clone(), cache_dir.clone(), tmp_dir.clone())
     let (unresponsive, total) = report_suspended_exa(unresponsive, total, exa_enabled, cache_dir.clone(), now_s)
     if should_relax_hits(hits.len(), unresponsive.len(), total) {
         let relaxed = relaxed_query(query.clone())
         if !relaxed.is_empty() {
-            let ups2 = upstreams_for(category, relaxed, n)
-            let (hits2, un2, total2) = run_upstreams(ups2, ua, n, cache_dir.clone(), tmp_dir)
+            let ups2 = upstreams_for(category, relaxed.clone(), n)
+            let (hits2, un2, total2) = run_upstreams(ups2, ua, n, relaxed, cache_dir.clone(), tmp_dir)
             let (un2, total2) = report_suspended_exa(un2, total2, exa_enabled, cache_dir, now_s)
             return (hits2, un2, total2)
         }
@@ -2610,6 +2827,7 @@ pub fn engine_weight(engine: str) -> u64 {
     if engine == "archive-texts" { return 22u64 }
     if engine == "lesswrong" || engine == "mwmbl" { return 19u64 }
     if engine == "wiby" { return 18u64 }
+    if engine == "fmhy" { return 22u64 }
     if engine == "hn-comments" { return 17u64 }
     if engine == "marginalia" { return 15u64 }
     10u64

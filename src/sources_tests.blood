@@ -275,7 +275,7 @@ test "categories route to their own engine sets" {
             // web-platform pages, so it answered off-topic queries with `Django/Deployment`-style noise)
             // and Wiby is gone (its 1990s Windows/qmail tail drowned out real answers).
             let general = blood_search.sources.upstreams_for("", "raft", 8u64)
-            assert general.len() == 9u64
+            assert general.len() == 10u64
             assert general[0u64].engine == "hn"
             assert general[1u64].engine == "lobsters"
             assert general[2u64].engine == "github-repos"
@@ -284,7 +284,9 @@ test "categories route to their own engine sets" {
             assert general[5u64].engine == "wikipedia"
             assert general[6u64].engine == "ddg-instant"
             assert general[7u64].engine == "ddg-lite"
-            assert general[8u64].engine == "exa"
+            assert general[8u64].engine == "fmhy"
+            assert general[8u64].url == "https://fmhy.net/single-page.md"
+            assert general[9u64].engine == "exa"
             for i in 0..general.len() {
                 assert general[i].engine != "crossref"
                 assert general[i].engine != "mdn"
@@ -314,9 +316,9 @@ test "categories route to their own engine sets" {
             assert blogs[4u64].budget_ms == 3500u64
             assert blogs[5u64].budget_ms == 2500u64
 
-            // The rare category fans out over thirteen zero-key rare-context sources.
+            // The rare category fans out over fourteen zero-key rare-context sources.
             let rare = blood_search.sources.upstreams_for("rare", "raft", 8u64)
-            assert rare.len() == 13u64
+            assert rare.len() == 14u64
             assert rare[0u64].engine == "archive-texts"
             assert rare[1u64].engine == "hn-comments"
             assert rare[2u64].engine == "hal"
@@ -330,11 +332,12 @@ test "categories route to their own engine sets" {
             assert rare[10u64].engine == "doaj"
             assert rare[11u64].engine == "osti"
             assert rare[12u64].engine == "wiby"
+            assert rare[13u64].engine == "fmhy"
             assert blood_search.sources.timeout_s_for("rare") == 3u64
 
             // Deep long-tail wave: papers + archives + datasets + books + small-web essays.
             let deep = blood_search.sources.upstreams_for("deep", "raft", 8u64)
-            assert deep.len() == 18u64
+            assert deep.len() == 19u64
             assert deep[0u64].engine == "openalex"
             assert deep[5u64].engine == "hal"
             assert deep[6u64].engine == "zenodo"
@@ -344,8 +347,9 @@ test "categories route to their own engine sets" {
             assert deep[10u64].engine == "doaj"
             assert deep[11u64].engine == "osti"
             assert deep[12u64].engine == "wiby"
-            assert deep[13u64].engine == "archive-texts"
-            assert deep[17u64].engine == "mwmbl"
+            assert deep[13u64].engine == "fmhy"
+            assert deep[14u64].engine == "archive-texts"
+            assert deep[18u64].engine == "mwmbl"
             assert blood_search.sources.timeout_s_for("deep") == 4u64
         }
     }
@@ -2377,6 +2381,49 @@ test "doaj, osti and wiby parsers cover open journals, grey reports and small-we
     assert junk.is_empty()
 }
 
+const FMHY_MD: str = r#"
+# ► Adblocking
+
+## ▷ Adblock Filters
+
+* **Note** - Always check extra filters.
+
+* ⭐ **[uBlock Origin](https://github.com/gorhill/uBlock)**, [AdGuard](https://github.com/AdguardTeam/AdguardBrowserExtension) - Adblockers / [Note](https://example.com/note)
+
+# ► Movies / TV
+
+## ▷ Streaming Sites
+
+* ⭐ **[LookMovie](https://lookmovie.example/)** - Free Movie Streaming / [X](https://x.com/example)
+"#
+
+test "fmhy parser extracts curated entries, filters by query and keeps section metadata" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_fmhy(FMHY_MD, "ublock origin", 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].source == "fmhy"
+    assert hits[0u64].title == "uBlock Origin"
+    assert hits[0u64].urls[0u64] == "https://github.com/gorhill/uBlock"
+    assert hits[0u64].meta.contains("Adblocking")
+    assert hits[0u64].meta.contains("Adblock Filters")
+    assert hits[0u64].meta.contains("FMHY")
+    assert hits[0u64].snippet.contains("Adblockers")
+    assert hits[0u64].snippet.contains("AdGuard")
+
+    let movies: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_fmhy(FMHY_MD, "free movie streaming", 8u64, mut movies)
+    assert movies.len() == 1u64
+    assert movies[0u64].title == "LookMovie"
+    assert movies[0u64].urls[0u64] == "https://lookmovie.example/"
+    assert movies[0u64].meta.contains("Movies / TV")
+
+    let none: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_fmhy(FMHY_MD, "quantum chromodynamics", 8u64, mut none)
+    assert none.is_empty()
+    blood_search.sources.parse_fmhy("", "ublock", 8u64, mut none)
+    assert none.is_empty()
+}
+
 test "deep and rare ranking boosts archives without popularity burying them" {
     provide { std.sys.Clock.Fixed } {
         let obscure = blood_search.fetch.SearchHit {
@@ -2425,6 +2472,7 @@ test "rare source URLs hit the documented zero-key endpoints" {
         == "https://www.osti.gov/api/v1/records?q=raft%20consensus&rows=5"
     assert blood_search.sources.wiby_url("raft consensus")
         == "https://wiby.me/json/?q=raft%20consensus"
+    assert blood_search.sources.fmhy_url() == "https://fmhy.net/single-page.md"
 }
 
 test "Gwern unreliable hosts are penalised in slop scoring" {
