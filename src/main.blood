@@ -8,7 +8,7 @@ namespace blood_search
 //   blood-search mcp
 //   blood-search --help | --version
 
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 const DEFAULT_BIND: str = "127.0.0.1:8888"
 pub const DEFAULT_MCP_WORKERS: u64 = 8u64
 pub const MAX_MCP_WORKERS: u64 = 16u64
@@ -59,7 +59,7 @@ pub fn usage_text() -> str {
         "Exa MCP:",
         "  Enabled by default via Exa's public free MCP (https://mcp.exa.ai/mcp) with an automatic",
         "  60 s rate-limit circuit breaker; when cooling down or rate-limited it falls back seamlessly",
-        "  to the 32 keyless sources. Optional EXA_API_KEY or BLOOD_SEARCH_EXA_KEY raises limits;",
+        "  to the 35 keyless sources. Optional EXA_API_KEY or BLOOD_SEARCH_EXA_KEY raises limits;",
         "  set BLOOD_SEARCH_EXA=0 to disable Exa completely.",
         "",
         "Environment:",

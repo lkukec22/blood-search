@@ -30,10 +30,10 @@ pub const DEFAULT_FETCH_BUDGET_MS: u64 = 12000u64
 pub const MIN_FETCH_BUDGET_MS: u64 = 3000u64
 pub const MAX_FETCH_BUDGET_MS: u64 = 25000u64
 pub const SERVER_NAME: str = "blood_search"
-pub const SERVER_VERSION: str = "0.4.0"
+pub const SERVER_VERSION: str = "0.5.0"
 /// Wikipedia answers `429` to a generic or missing agent and `200` in ~175 ms to a descriptive
 /// one, so every search upstream introduces itself honestly instead of hiding behind a token.
-pub const DEFAULT_USER_AGENT: str = "blood-search/0.4.0 (+https://github.com/lkukec22/blood-search)"
+pub const DEFAULT_USER_AGENT: str = "blood-search/0.5.0 (+https://github.com/lkukec22/blood-search)"
 /// Firecrawl is strictly opt-in: empty means skip it and go straight to the direct fetch path.
 const DEFAULT_FIRECRAWL_URL: str = ""
 pub const SNIPPET_MAX: u64 = 240u64

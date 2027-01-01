@@ -545,6 +545,24 @@ pub fn openlibrary_url(q: str, n: u64) -> str {
     "https://openlibrary.org/search.json?q=${eq}&limit=${n}"
 }
 
+/// DOAJ v4: open-access journals, including small and non-English publications.
+pub fn doaj_url(q: str, n: u64) -> str {
+    let eq = clean_eq(q)
+    "https://doaj.org/api/v4/search/articles/${eq}?pageSize=${n}"
+}
+
+/// OSTI.GOV: keyless US Department of Energy technical reports and conference papers.
+pub fn osti_url(q: str, n: u64) -> str {
+    let eq = clean_eq(q)
+    "https://www.osti.gov/api/v1/records?q=${eq}&rows=${n}"
+}
+
+/// Wiby: GPLv2 small-web index for personal sites, old pages and essays.
+pub fn wiby_url(q: str) -> str {
+    let eq = clean_eq(q)
+    "https://wiby.me/json/?q=${eq}"
+}
+
 /// Hacker News comments (Algolia): senior-engineer war stories and rare links in threads.
 pub fn hn_comments_url(q: str, n: u64) -> str {
     let eq = clean_eq(q)
@@ -747,7 +765,9 @@ pub fn science_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("hal", hal_url(clean.clone(), n), "application/json", sci_budget),
         up("zenodo", zenodo_url(clean.clone(), n), "application/json", sci_budget),
         up("datacite", datacite_url(clean.clone(), n), "application/json", sci_budget),
-        post_json_up("figshare", figshare_url(), figshare_body(clean, n), sci_budget),
+        post_json_up("figshare", figshare_url(), figshare_body(clean.clone(), n), sci_budget),
+        up("doaj", doaj_url(clean.clone(), n), "application/json", sci_budget),
+        up("osti", osti_url(clean, n), "application/json", sci_budget),
     ]
 }
 
@@ -895,7 +915,10 @@ pub fn rare_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("zenodo", zenodo_url(rawq.clone(), n), "application/json", budget),
         up("datacite", datacite_url(rawq.clone(), n), "application/json", budget),
         post_json_up("figshare", figshare_url(), figshare_body(rawq.clone(), n), budget),
-        up("openlibrary", openlibrary_url(rawq, n), "application/json", budget),
+        up("openlibrary", openlibrary_url(rawq.clone(), n), "application/json", budget),
+        up("doaj", doaj_url(rawq.clone(), n), "application/json", budget),
+        up("osti", osti_url(rawq.clone(), n), "application/json", budget),
+        up("wiby", wiby_url(rawq), "application/json", budget),
     ]
 }
 
@@ -915,6 +938,9 @@ pub fn deep_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("datacite", datacite_url(rawq.clone(), n), "application/json", budget),
         post_json_up("figshare", figshare_url(), figshare_body(rawq.clone(), n), budget),
         up("openlibrary", openlibrary_url(rawq.clone(), n), "application/json", budget),
+        up("doaj", doaj_url(rawq.clone(), n), "application/json", budget),
+        up("osti", osti_url(rawq.clone(), n), "application/json", budget),
+        up("wiby", wiby_url(rawq.clone()), "application/json", budget),
         up("archive-texts", archive_texts_url(rawq.clone(), n), "application/json", budget),
         up("hn-comments", hn_comments_url(rawq.clone(), n), "application/json", budget),
         up("lesswrong", lesswrong_url(rawq.clone()), "text/markdown", budget),
@@ -1966,6 +1992,145 @@ pub fn parse_openlibrary(json: str, max: u64, mut out: Vec<blood_search.fetch.Se
     }
 }
 
+/// DOAJ v4 `results[].bibjson`: open-access articles with DOI, journal, authors and PDF links.
+pub fn parse_doaj(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let Some(root) = parse_json_doc(json) else { return }
+    let Some(items) = root.get_view("results") else { return }
+    let stop_at = out.len() + max
+    let i: u64 = 0u64
+    while i < items.len() && out.len() < stop_at {
+        let Some(item) = items.at_view(i) else { break }
+        i = i + 1u64
+        let Some(bib) = item.get_view("bibjson") else { continue }
+        let title = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(bib.clone(), "title"))
+        if title.is_empty() { continue }
+        let abstract = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(bib.clone(), "abstract"))
+        let year = blood_search.util.json_str_at(bib.clone(), "year")
+        let journal = match bib.get_view("journal") {
+            .Some(j) => blood_search.util.json_str_at(j, "title"),
+            .None => "",
+        }
+        let names: Vec<str> = Vec.new()
+        match bib.get_view("author") {
+            .Some(list) => {
+                let j: u64 = 0u64
+                while j < list.len() && names.len() < 3u64 {
+                    let Some(a) = list.at_view(j) else { break }
+                    j = j + 1u64
+                    let n = blood_search.util.json_str_at(a, "name")
+                    if !n.trim().is_empty() { names.push(n) }
+                }
+            },
+            .None => (),
+        }
+        let authors = blood_search.fetch.join_authors(names, 3u64)
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        match bib.get_view("identifier") {
+            .Some(ids) => {
+                let j: u64 = 0u64
+                while j < ids.len() {
+                    let Some(id) = ids.at_view(j) else { break }
+                    j = j + 1u64
+                    if blood_search.util.json_str_at(id.clone(), "type") == "doi" {
+                        blood_search.fetch.add_url(mut urls, mut seen, "https://doi.org/${blood_search.util.json_str_at(id, "id").trim().clone()}")
+                    }
+                }
+            },
+            .None => (),
+        }
+        match bib.get_view("link") {
+            .Some(links) => {
+                let j: u64 = 0u64
+                while j < links.len() {
+                    let Some(link) = links.at_view(j) else { break }
+                    j = j + 1u64
+                    blood_search.fetch.add_url(mut urls, mut seen, blood_search.util.json_str_at(link, "url"))
+                }
+            },
+            .None => (),
+        }
+        if urls.is_empty() { continue }
+        out.push(blood_search.fetch.SearchHit {
+            source: "doaj",
+            title,
+            meta: blood_search.fetch.meta_line([year, journal, authors, "DOAJ"]),
+            snippet: blood_search.fetch.clip(abstract, blood_search.fetch.SNIPPET_MAX),
+            urls,
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
+/// OSTI.GOV `records`: US DOE technical reports, conference papers and grey literature.
+pub fn parse_osti(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let Some(root) = parse_json_doc(json) else { return }
+    let stop_at = out.len() + max
+    let i: u64 = 0u64
+    while i < root.len() && out.len() < stop_at {
+        let Some(item) = root.at_view(i) else { break }
+        i = i + 1u64
+        let title = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(item.clone(), "title"))
+        if title.is_empty() { continue }
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        match item.get_view("links") {
+            .Some(links) => {
+                let j: u64 = 0u64
+                while j < links.len() {
+                    let Some(link) = links.at_view(j) else { break }
+                    j = j + 1u64
+                    blood_search.fetch.add_url(mut urls, mut seen, blood_search.util.json_str_at(link, "href"))
+                }
+            },
+            .None => (),
+        }
+        let id = blood_search.util.json_str_at(item.clone(), "osti_id")
+        if !id.trim().is_empty() { blood_search.fetch.add_url(mut urls, mut seen, "https://www.osti.gov/biblio/${id.trim().clone()}") }
+        if urls.is_empty() { continue }
+        let year = blood_search.fetch.year_of(blood_search.util.json_str_at(item.clone(), "publication_date"))
+        let kind = blood_search.util.json_str_at(item.clone(), "product_type")
+        let authors = blood_search.fetch.json_str_list(item.clone(), "authors")
+        let desc = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(item, "description"))
+        out.push(blood_search.fetch.SearchHit {
+            source: "osti",
+            title,
+            meta: blood_search.fetch.meta_line([year, kind, authors, "OSTI"]),
+            snippet: blood_search.fetch.clip(desc, blood_search.fetch.SNIPPET_MAX),
+            urls,
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
+/// Wiby JSON array: small-web personal pages and old essays.
+pub fn parse_wiby(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let Some(root) = parse_json_doc(json) else { return }
+    let stop_at = out.len() + max
+    let i: u64 = 0u64
+    while i < root.len() && out.len() < stop_at {
+        let Some(item) = root.at_view(i) else { break }
+        i = i + 1u64
+        let url = blood_search.util.json_str_at(item.clone(), "URL")
+        if url.trim().is_empty() { continue }
+        let title = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(item.clone(), "Title"))
+        let label = if title.is_empty() { url.trim().clone() } else { title }
+        let snippet = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(item.clone(), "Snippet"))
+        let desc = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(item, "Description"))
+        out.push(blood_search.fetch.SearchHit {
+            source: "wiby",
+            title: label,
+            meta: "Wiby",
+            snippet: blood_search.fetch.clip(if snippet.is_empty() { desc } else { snippet }, blood_search.fetch.SNIPPET_MAX),
+            urls: [url.trim().clone()],
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
 fn mwmbl_values(v: std.json.Value, key: str) -> str {
     let .Some(items) = v.get_view(key) else { return "" }
     let out = std.bytes.Bytes.with_capacity(64u64)
@@ -2079,6 +2244,9 @@ fn parse_body(engine: str, body: str, max: u64, mut out: Vec<blood_search.fetch.
     else if engine == "datacite" { parse_datacite(body, max, mut out) }
     else if engine == "figshare" { parse_figshare(body, max, mut out) }
     else if engine == "openlibrary" { parse_openlibrary(body, max, mut out) }
+    else if engine == "doaj" { parse_doaj(body, max, mut out) }
+    else if engine == "osti" { parse_osti(body, max, mut out) }
+    else if engine == "wiby" { parse_wiby(body, max, mut out) }
 }
 
 /// Parse a fan-out's bodies in request order. Only a missing/errored body (`.None`) marks an engine
@@ -2435,10 +2603,13 @@ pub fn engine_weight(engine: str) -> u64 {
     if engine == "hal" { return 26u64 }
     if engine == "zenodo" { return 27u64 }
     if engine == "datacite" { return 26u64 }
+    if engine == "doaj" { return 26u64 }
+    if engine == "osti" { return 27u64 }
     if engine == "figshare" { return 24u64 }
     if engine == "openlibrary" { return 22u64 }
     if engine == "archive-texts" { return 22u64 }
     if engine == "lesswrong" || engine == "mwmbl" { return 19u64 }
+    if engine == "wiby" { return 18u64 }
     if engine == "hn-comments" { return 17u64 }
     if engine == "marginalia" { return 15u64 }
     10u64
@@ -2941,6 +3112,7 @@ pub fn primary_source_host(host: str) -> bool {
     if h == "github.com" || h == "w3.org" || h == "whatwg.org" || h == "peps.python.org" { return true }
     if h == "kubernetes.io" || h == "docs.kernel.org" || h == "developer.mozilla.org" { return true }
     if h == "zenodo.org" || h == "datacite.org" || h == "figshare.com" || h == "openlibrary.org" { return true }
+    if h == "doaj.org" || h == "osti.gov" || h == "wiby.me" { return true }
     if h == "archive.org" || h.ends_with(".archive.org") || h == "hal.science" || h == "archives-ouvertes.fr" { return true }
     if h == "theses.fr" || h == "marginalia.nu" || h == "lesswrong.com" { return true }
     false
@@ -2953,9 +3125,10 @@ fn long_tail_boost(category: str, engine: str, url: str) -> u64 {
     let host = host_of(url)
     if host == "archive.org" || host.ends_with(".archive.org") { return 90u64 }
     if host == "zenodo.org" || host == "datacite.org" || host == "figshare.com" { return 85u64 }
+    if host == "doaj.org" || host == "osti.gov" { return 85u64 }
     if host == "hal.science" || host == "archives-ouvertes.fr" || host == "theses.fr" { return 85u64 }
     if host == "openlibrary.org" || host == "marginalia.nu" || host == "lesswrong.com" { return 75u64 }
-    if host == "mwmbl.org" { return 70u64 }
+    if host == "mwmbl.org" || host == "wiby.me" { return 70u64 }
     if engine == "openalex" || engine == "arxiv" || engine == "crossref" || engine == "europepmc" || engine == "hf-papers" { return 30u64 }
     0u64
 }
@@ -3179,7 +3352,7 @@ fn norm_title_key(title: str) -> str {
 fn is_scholarly_engine(engine: str) -> bool {
     engine == "openalex" || engine == "arxiv" || engine == "crossref" || engine == "europepmc"
         || engine == "hf-papers" || engine == "hal" || engine == "zenodo" || engine == "datacite"
-        || engine == "figshare"
+        || engine == "figshare" || engine == "doaj" || engine == "osti"
 }
 
 fn paper_keys(url: str, title: str, engine: str) -> Vec<str> {
