@@ -13,11 +13,8 @@ pub struct RpcCall {
     pub msg: std.json.Value,
 }
 
-/// Decode one JSON-RPC line; `None` for blank input, bad JSON or a notification without an id.
-pub fn parse_rpc_line(line: str) -> Option<RpcCall> {
-    let trimmed = line.trim()
-    if trimmed.is_empty() { return .None }
-    let .Ok(msg) = try std.json.Value.parse(trimmed) else { return .None }
+/// Build an `RpcCall` from an already parsed JSON value; `None` for a notification without an id.
+fn rpc_call_from_value(msg: std.json.Value) -> Option<RpcCall> {
     let Some(id_val) = msg.get_view("id") else { return .None }
     let id_json = id_val.encode()
     let method = match msg.get_view("method") {
@@ -25,6 +22,14 @@ pub fn parse_rpc_line(line: str) -> Option<RpcCall> {
         .None => "",
     }
     .Some(RpcCall { id_json, method: method.clone(), msg: msg.clone() })
+}
+
+/// Decode one JSON-RPC line; `None` for blank input, bad JSON or a notification without an id.
+pub fn parse_rpc_line(line: str) -> Option<RpcCall> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let .Ok(msg) = try std.json.Value.parse(trimmed) else { return .None }
+    rpc_call_from_value(msg)
 }
 
 /// One JSON-RPC 2.0 success envelope around an already-encoded `result`.
@@ -625,11 +630,10 @@ pub fn handle_rpc_line_with(
     if line == LINE_INVALID_UTF8_MARKER {
         return .Some(rpc_error_code("null", -32700i64, "Parse error: invalid UTF-8 in input line"))
     }
-    let parsed = try std.json.Value.parse(trimmed)
-    if parsed is .Err(_) {
+    let .Ok(parsed_msg) = try std.json.Value.parse(trimmed) else {
         return .Some(rpc_error_code("null", -32700i64, "Parse error: malformed JSON"))
     }
-    let Some(call) = parse_rpc_line(trimmed.clone()) else { return .None }
+    let Some(call) = rpc_call_from_value(parsed_msg) else { return .None }
     let id_json = call.id_json.clone()
     let method = call.method.clone()
     let msg = call.msg.clone()
