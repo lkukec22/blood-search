@@ -7,3 +7,17 @@ pub fn handle_rpc_line(line: str) -> Option<str>
     defer std.sync.Shared.release_mutex(move mem)
     blood_search.rpc.handle_rpc_line_with(line, mem)
 }
+
+test "parse_rpc_line decodes one call and rejects blank, bad JSON and notifications" {
+    let call = blood_search.rpc.parse_rpc_line(
+        r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#
+    )
+    let Some(c) = call else { assert false }
+    assert c.method == "ping"
+    assert c.id_json == "7"
+    assert blood_search.rpc.parse_rpc_line("   ").is_none()
+    assert blood_search.rpc.parse_rpc_line("not json").is_none()
+    assert blood_search.rpc.parse_rpc_line(
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    ).is_none()
+}

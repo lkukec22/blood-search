@@ -404,6 +404,7 @@ test "canon_url strips control bytes but keeps percent-encoded URLs" {
 }
 
 test "wire JSON stays valid and unchanged for ordinary hits and never carries URL control bytes" {
+    provide { std.sys.Clock.Fixed } {
     let ordinary: Vec<blood_search.fetch.SearchHit> = Vec.new()
     ordinary.push(hit("hn", "Raft", "https://example.org/a", "snippet"))
     let json = blood_search.sources.render_wire_json_with("raft", ordinary, "general", 20u64, false, Vec.new())
@@ -425,6 +426,7 @@ test "wire JSON stays valid and unchanged for ordinary hits and never carries UR
     let Some(drow) = dresults.at_view(0u64) else { assert false }
     let .Some(durl) = drow.get_view("url") else { assert false }
     assert (durl.as_str() ?? "") == "https://example.org/aInjected"
+    }
 }
 
 test "the host of a URL ignores scheme, case and www" {
