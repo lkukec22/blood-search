@@ -1870,6 +1870,38 @@ pub fn breaker_failure_relevant(status: u64, transport_failed: bool) -> bool {
     status == 408u64 || status == 429u64 || status >= 500u64
 }
 
+/// Per-engine breaker outcome after a fan-out: "cooldown" for an Exa explicit rate limit,
+/// "failure" for transport/408/429/5xx, and "clear" otherwise. A failed engine whose only
+/// symptom was a non-relevant 200 bot wall still clears, so a half-open probe is resolved
+/// instead of staying in flight until `BREAKER_PROBE_S` and repeating forever.
+pub fn breaker_decision(
+    engine: str, failed: bool, status: u64, transport_failed: bool, body: Option<str>
+) -> str {
+    if !failed { return "clear" }
+    if engine == "exa" && (status == 429u64 || exa_body_rate_limited(body)) {
+        return "cooldown"
+    }
+    if breaker_failure_relevant(status, transport_failed) {
+        return "failure"
+    }
+    "clear"
+}
+
+/// Apply `breaker_decision` to the cache for one engine after a fan-out.
+pub fn apply_breaker_decision(
+    cache_dir: str, engine: str, failed: bool, status: u64, transport_failed: bool,
+    body: Option<str>, now_s: u64
+) needs { std.sys.Fs } {
+    let decision = breaker_decision(engine.clone(), failed, status, transport_failed, body)
+    if decision == "cooldown" {
+        blood_search.fetch.mark_exa_cooldown(cache_dir, now_s)
+    } else if decision == "failure" {
+        blood_search.cache.breaker_record_failure(cache_dir, engine, now_s, false)
+    } else {
+        blood_search.cache.breaker_clear(cache_dir, engine)
+    }
+}
+
 /// Split a fan-out into engines safe to call now and engines still inside an open breaker window.
 /// Suspended engines are reported back so callers can name them in `unresponsive_engines`.
 /// A cooldown that has expired admits exactly one half-open probe through `breaker_allow`.
@@ -1910,16 +1942,15 @@ fn run_upstreams(
             let reply = replies.get(i) ?? blood_search.fetch.UpstreamReply {
                 body: .None, status: 0u64, transport_failed: true,
             }
-            if failed.contains(engine.clone()) {
-                let explicit = engine == "exa" && (reply.status == 429u64 || exa_body_rate_limited(body))
-                if explicit {
-                    blood_search.fetch.mark_exa_cooldown(cache_dir, now_s)
-                } else if breaker_failure_relevant(reply.status, reply.transport_failed) {
-                    blood_search.cache.breaker_record_failure(cache_dir, engine, now_s, false)
-                }
-            } else {
-                blood_search.cache.breaker_clear(cache_dir, engine)
-            }
+            apply_breaker_decision(
+                cache_dir.clone(),
+                engine,
+                failed.contains(active[i].engine.clone()),
+                reply.status,
+                reply.transport_failed,
+                body,
+                now_s,
+            )
         }
     }
     (hits, unresponsive, total)
