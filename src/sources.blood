@@ -107,6 +107,7 @@ pub fn normalize_category(raw: str) -> str {
         if c == "blogs" { return "blogs" }
         if c == "facts" { return "facts" }
         if c == "rare" { return "rare" }
+        if c == "deep" { return "deep" }
     }
     "general"
 }
@@ -517,6 +518,33 @@ pub fn archive_texts_url(q: str, n: u64) -> str {
     "https://archive.org/advancedsearch.php?q=${eq}+AND+mediatype%3Atexts&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=description&fl%5B%5D=year&rows=${n}&page=1&output=json"
 }
 
+/// Zenodo research outputs: datasets, software, reports, theses and obscure open deposits.
+pub fn zenodo_url(q: str, n: u64) -> str {
+    let eq = clean_eq(q)
+    "https://zenodo.org/api/records?q=${eq}&size=${n}"
+}
+
+/// DataCite DOIs: datasets, theses, reports and research objects across repositories.
+pub fn datacite_url(q: str, n: u64) -> str {
+    let eq = clean_eq(q)
+    "https://api.datacite.org/dois?query=${eq}&page%5Bsize%5D=${n}"
+}
+
+/// Figshare articles: research outputs, figures, theses and data (JSON POST).
+pub fn figshare_url() -> str {
+    "https://api.figshare.com/v2/articles/search"
+}
+
+pub fn figshare_body(q: str, n: u64) -> str {
+    "{\"search_for\":${blood_search.util.json_str(q.trim().clone())},\"page_size\":${n}}"
+}
+
+/// Open Library: catalogued books, scanned editions and old manuals.
+pub fn openlibrary_url(q: str, n: u64) -> str {
+    let eq = clean_eq(q)
+    "https://openlibrary.org/search.json?q=${eq}&limit=${n}"
+}
+
 /// Hacker News comments (Algolia): senior-engineer war stories and rare links in threads.
 pub fn hn_comments_url(q: str, n: u64) -> str {
     let eq = clean_eq(q)
@@ -663,6 +691,17 @@ fn fast_json_up(engine: str, url: str) -> blood_search.fetch.Upstream {
     fast_up(engine, url, "application/json")
 }
 
+fn post_json_up(engine: str, url: str, body: str, budget_ms: u64) -> blood_search.fetch.Upstream {
+    blood_search.fetch.Upstream {
+        engine: engine.clone(),
+        url: url.clone(),
+        accept: "application/json".clone(),
+        budget_ms,
+        post_body: body.clone(),
+        api_key: "",
+    }
+}
+
 fn exa_up_with(spec: QuerySpec, exa_key: str) -> blood_search.fetch.Upstream {
     let site = site_target(spec.clone())
     let clean = spec.clean_query.clone()
@@ -705,7 +744,10 @@ pub fn science_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("crossref", crossref_url(clean.clone(), n), "application/json", CROSSREF_BUDGET_MS),
         up("europepmc", europepmc_url(clean.clone(), n), "application/json", sci_budget),
         up("hf-papers", hf_papers_url(clean.clone()), "application/json", HF_PAPERS_BUDGET_MS),
-        up("hal", hal_url(clean, n), "application/json", sci_budget),
+        up("hal", hal_url(clean.clone(), n), "application/json", sci_budget),
+        up("zenodo", zenodo_url(clean.clone(), n), "application/json", sci_budget),
+        up("datacite", datacite_url(clean.clone(), n), "application/json", sci_budget),
+        post_json_up("figshare", figshare_url(), figshare_body(clean, n), sci_budget),
     ]
 }
 
@@ -849,7 +891,35 @@ pub fn rare_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("hal", hal_url(rawq.clone(), n), "application/json", budget),
         up("mwmbl", mwmbl_url(rawq.clone()), "application/json", budget),
         up("lesswrong", lesswrong_url(rawq.clone()), "text/markdown", budget),
-        up("marginalia", marginalia_url(blood_search.fetch.url_encode(rawq), n), "application/json", budget),
+        up("marginalia", marginalia_url(blood_search.fetch.url_encode(rawq.clone()), n), "application/json", budget),
+        up("zenodo", zenodo_url(rawq.clone(), n), "application/json", budget),
+        up("datacite", datacite_url(rawq.clone(), n), "application/json", budget),
+        post_json_up("figshare", figshare_url(), figshare_body(rawq.clone(), n), budget),
+        up("openlibrary", openlibrary_url(rawq, n), "application/json", budget),
+    ]
+}
+
+/// Deep long-tail fan-out: papers, theses, datasets, books, archives and small-web essays in one
+/// wave. Used by `--cat=deep` and the `search_deep` MCP tool.
+pub fn deep_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
+    let budget = std.num.min(blood_search.fetch.SEARCH_MAX_MS, SCIENCE_BUDGET_MS)
+    let rawq = clean_query_for(parse_query_spec(q.trim().clone()))
+    [
+        up("openalex", openalex_url(rawq.clone(), n), "application/json", budget),
+        up("arxiv", arxiv_url(rawq.clone(), n), "application/atom+xml", budget),
+        up("crossref", crossref_url(rawq.clone(), n), "application/json", CROSSREF_BUDGET_MS),
+        up("europepmc", europepmc_url(rawq.clone(), n), "application/json", budget),
+        up("hf-papers", hf_papers_url(rawq.clone()), "application/json", HF_PAPERS_BUDGET_MS),
+        up("hal", hal_url(rawq.clone(), n), "application/json", budget),
+        up("zenodo", zenodo_url(rawq.clone(), n), "application/json", budget),
+        up("datacite", datacite_url(rawq.clone(), n), "application/json", budget),
+        post_json_up("figshare", figshare_url(), figshare_body(rawq.clone(), n), budget),
+        up("openlibrary", openlibrary_url(rawq.clone(), n), "application/json", budget),
+        up("archive-texts", archive_texts_url(rawq.clone(), n), "application/json", budget),
+        up("hn-comments", hn_comments_url(rawq.clone(), n), "application/json", budget),
+        up("lesswrong", lesswrong_url(rawq.clone()), "text/markdown", budget),
+        up("marginalia", marginalia_url(blood_search.fetch.url_encode(rawq.clone()), n), "application/json", budget),
+        up("mwmbl", mwmbl_url(rawq), "application/json", budget),
     ]
 }
 
@@ -884,6 +954,7 @@ fn upstreams_for_with(
     if cat == "blogs" { return blogs_upstreams_with(q, n, exa_enabled, exa_key, cache_dir) }
     if cat == "facts" { return facts_upstreams(q, n) }
     if cat == "rare" { return rare_upstreams(q, n) }
+    if cat == "deep" { return deep_upstreams(q, n) }
     general_upstreams_with(q, n, exa_enabled, exa_key, cache_dir)
 }
 
@@ -897,7 +968,8 @@ pub fn upstreams_for(category: str, q: str, n: u64) -> Vec<blood_search.fetch.Up
 /// The end-to-end budget a category is promised, for the `serve` banner: science waits a
 /// second longer for journal APIs, every other category is capped at the fast three seconds.
 pub fn timeout_s_for(category: str) -> u64 {
-    if normalize_category(category) == "science" {
+    let cat = normalize_category(category)
+    if cat == "science" || cat == "deep" {
         return blood_search.fetch.SCIENCE_SEARCH_TIMEOUT_S
     }
     blood_search.fetch.FAST_SEARCH_TIMEOUT_S
@@ -1711,6 +1783,189 @@ pub fn parse_hal(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>
     }
 }
 
+/// Zenodo `hits.hits`: open datasets, software, reports and theses with creators and DOI.
+pub fn parse_zenodo(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let Some(root) = parse_json_doc(json) else { return }
+    let Some(hits) = root.get_view("hits") else { return }
+    let Some(items) = hits.get_view("hits") else { return }
+    let stop_at = out.len() + max
+    let i: u64 = 0u64
+    while i < items.len() && out.len() < stop_at {
+        let Some(item) = items.at_view(i) else { break }
+        i = i + 1u64
+        let Some(meta) = item.get_view("metadata") else { continue }
+        let title = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(meta.clone(), "title"))
+        if title.is_empty() { continue }
+        let desc = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(meta.clone(), "description"))
+        let year = blood_search.fetch.year_of(blood_search.util.json_str_at(meta.clone(), "publication_date"))
+        let names: Vec<str> = Vec.new()
+        match meta.get_view("creators") {
+            .Some(list) => {
+                let j: u64 = 0u64
+                while j < list.len() && names.len() < 3u64 {
+                    let Some(c) = list.at_view(j) else { break }
+                    j = j + 1u64
+                    let n = blood_search.util.json_str_at(c, "name")
+                    if !n.trim().is_empty() { names.push(n) }
+                }
+            },
+            .None => (),
+        }
+        let authors = blood_search.fetch.join_authors(names, 3u64)
+        let rtype = match meta.get_view("resource_type") {
+            .Some(rt) => blood_search.util.json_str_at(rt, "title"),
+            .None => "",
+        }
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        blood_search.fetch.add_url(mut urls, mut seen, blood_search.util.json_str_at(item.clone(), "doi_url"))
+        match item.get_view("links") {
+            .Some(links) => blood_search.fetch.add_url(mut urls, mut seen, blood_search.util.json_str_at(links, "self_html")),
+            .None => (),
+        }
+        let id = blood_search.fetch.u64_field(item, "id")
+        if id > 0u64 { blood_search.fetch.add_url(mut urls, mut seen, "https://zenodo.org/records/${id}") }
+        if urls.is_empty() { continue }
+        out.push(blood_search.fetch.SearchHit {
+            source: "zenodo",
+            title,
+            meta: blood_search.fetch.meta_line([year, rtype, authors, "Zenodo"]),
+            snippet: blood_search.fetch.clip(desc, blood_search.fetch.SNIPPET_MAX),
+            urls,
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
+/// DataCite `data[].attributes`: DOI research objects from repositories, theses and reports.
+pub fn parse_datacite(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let Some(root) = parse_json_doc(json) else { return }
+    let Some(data) = root.get_view("data") else { return }
+    let stop_at = out.len() + max
+    let i: u64 = 0u64
+    while i < data.len() && out.len() < stop_at {
+        let Some(item) = data.at_view(i) else { break }
+        i = i + 1u64
+        let Some(attrs) = item.get_view("attributes") else { continue }
+        let title = match attrs.get_view("titles") {
+            .Some(ts) => match ts.at_view(0u64) {
+                .Some(t) => blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(t, "title")),
+                .None => "",
+            },
+            .None => "",
+        };
+        if title.is_empty() { continue }
+        let doi = blood_search.util.json_str_at(attrs.clone(), "doi")
+        let id = if doi.trim().is_empty() { blood_search.util.json_str_at(item, "id") } else { doi.trim().clone() }
+        let names: Vec<str> = Vec.new()
+        match attrs.get_view("creators") {
+            .Some(list) => {
+                let j: u64 = 0u64
+                while j < list.len() && names.len() < 3u64 {
+                    let Some(c) = list.at_view(j) else { break }
+                    j = j + 1u64
+                    let n = blood_search.util.json_str_at(c, "name")
+                    if !n.trim().is_empty() { names.push(n) }
+                }
+            },
+            .None => (),
+        }
+        let authors = blood_search.fetch.join_authors(names, 3u64)
+        let publisher = blood_search.util.json_str_at(attrs.clone(), "publisher")
+        let year_n = blood_search.fetch.u64_field(attrs.clone(), "publicationYear")
+        let year = if year_n > 0u64 { "${year_n}".clone() } else { "" }
+        let rtype = match attrs.get_view("types") {
+            .Some(t) => {
+                let general = blood_search.util.json_str_at(t.clone(), "resourceTypeGeneral")
+                if general.is_empty() { blood_search.util.json_str_at(t, "resourceType") } else { general }
+            },
+            .None => "",
+        }
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        if !id.trim().is_empty() { blood_search.fetch.add_url(mut urls, mut seen, "https://doi.org/${id.trim().clone()}") }
+        blood_search.fetch.add_url(mut urls, mut seen, blood_search.util.json_str_at(attrs, "url"))
+        if urls.is_empty() { continue }
+        out.push(blood_search.fetch.SearchHit {
+            source: "datacite",
+            title,
+            meta: blood_search.fetch.meta_line([year, rtype.clone(), publisher.clone(), authors, "DataCite"]),
+            snippet: blood_search.fetch.clip("${publisher} · ${rtype}", blood_search.fetch.SNIPPET_MAX),
+            urls,
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
+/// Figshare article search JSON array: research outputs, figures, theses and datasets.
+pub fn parse_figshare(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let Some(root) = parse_json_doc(json) else { return }
+    let stop_at = out.len() + max
+    let i: u64 = 0u64
+    while i < root.len() && out.len() < stop_at {
+        let Some(item) = root.at_view(i) else { break }
+        i = i + 1u64
+        let title = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(item.clone(), "title"))
+        if title.is_empty() { continue }
+        let url = blood_search.util.json_str_at(item.clone(), "url_public_html")
+        let api = blood_search.util.json_str_at(item.clone(), "url_public_api")
+        let doi = blood_search.util.json_str_at(item.clone(), "doi")
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        blood_search.fetch.add_url(mut urls, mut seen, url)
+        blood_search.fetch.add_url(mut urls, mut seen, api)
+        if !doi.trim().is_empty() { blood_search.fetch.add_url(mut urls, mut seen, "https://doi.org/${doi.trim().clone()}") }
+        if urls.is_empty() { continue }
+        let year = blood_search.fetch.year_of(blood_search.util.json_str_at(item.clone(), "published_date"))
+        let kind = blood_search.util.json_str_at(item, "defined_type_name")
+        out.push(blood_search.fetch.SearchHit {
+            source: "figshare",
+            title,
+            meta: blood_search.fetch.meta_line([year, kind.clone(), "Figshare"]),
+            snippet: blood_search.fetch.clip(kind, blood_search.fetch.SNIPPET_MAX),
+            urls,
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
+/// Open Library `docs`: catalogued books, editions and scanned manuals.
+pub fn parse_openlibrary(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let Some(root) = parse_json_doc(json) else { return }
+    let Some(docs) = root.get_view("docs") else { return }
+    let stop_at = out.len() + max
+    let i: u64 = 0u64
+    while i < docs.len() && out.len() < stop_at {
+        let Some(doc) = docs.at_view(i) else { break }
+        i = i + 1u64
+        let title = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(doc.clone(), "title"))
+        if title.is_empty() { continue }
+        let key = blood_search.util.json_str_at(doc.clone(), "key")
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        if key.starts_with("/works/") {
+            blood_search.fetch.add_url(mut urls, mut seen, "https://openlibrary.org${key}")
+        }
+        if urls.is_empty() { continue }
+        let authors = blood_search.fetch.json_str_list(doc.clone(), "author_name")
+        let year_n = blood_search.fetch.u64_field(doc.clone(), "first_publish_year")
+        let year = if year_n > 0u64 { "${year_n}".clone() } else { "" }
+        let full = blood_search.fetch.bool_field(doc, "has_fulltext")
+        out.push(blood_search.fetch.SearchHit {
+            source: "openlibrary",
+            title,
+            meta: blood_search.fetch.meta_line([year, authors, "Open Library"]),
+            snippet: if full { "Full text available".clone() } else { "Catalog record".clone() },
+            urls,
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
 fn mwmbl_values(v: std.json.Value, key: str) -> str {
     let .Some(items) = v.get_view(key) else { return "" }
     let out = std.bytes.Bytes.with_capacity(64u64)
@@ -1820,6 +2075,10 @@ fn parse_body(engine: str, body: str, max: u64, mut out: Vec<blood_search.fetch.
     else if engine == "hal" { parse_hal(body, max, mut out) }
     else if engine == "mwmbl" { parse_mwmbl(body, max, mut out) }
     else if engine == "lesswrong" { parse_lesswrong(body, max, mut out) }
+    else if engine == "zenodo" { parse_zenodo(body, max, mut out) }
+    else if engine == "datacite" { parse_datacite(body, max, mut out) }
+    else if engine == "figshare" { parse_figshare(body, max, mut out) }
+    else if engine == "openlibrary" { parse_openlibrary(body, max, mut out) }
 }
 
 /// Parse a fan-out's bodies in request order. Only a missing/errored body (`.None`) marks an engine
@@ -2174,6 +2433,10 @@ pub fn engine_weight(engine: str) -> u64 {
     if engine == "github-issues" { return 17u64 }
     if engine == "ddg-instant" { return 16u64 }
     if engine == "hal" { return 26u64 }
+    if engine == "zenodo" { return 27u64 }
+    if engine == "datacite" { return 26u64 }
+    if engine == "figshare" { return 24u64 }
+    if engine == "openlibrary" { return 22u64 }
     if engine == "archive-texts" { return 22u64 }
     if engine == "lesswrong" || engine == "mwmbl" { return 19u64 }
     if engine == "hn-comments" { return 17u64 }
@@ -2677,7 +2940,24 @@ pub fn primary_source_host(host: str) -> bool {
     if h == "dl.acm.org" || h == "usenix.org" || h == "openreview.net" || h == "aclanthology.org" { return true }
     if h == "github.com" || h == "w3.org" || h == "whatwg.org" || h == "peps.python.org" { return true }
     if h == "kubernetes.io" || h == "docs.kernel.org" || h == "developer.mozilla.org" { return true }
+    if h == "zenodo.org" || h == "datacite.org" || h == "figshare.com" || h == "openlibrary.org" { return true }
+    if h == "archive.org" || h.ends_with(".archive.org") || h == "hal.science" || h == "archives-ouvertes.fr" { return true }
+    if h == "theses.fr" || h == "marginalia.nu" || h == "lesswrong.com" { return true }
     false
+}
+
+/// Long-tail bonus: `deep` and `rare` reward archives, theses, datasets and small-web essays
+/// while keeping citation/popularity from burying the obscure stuff.
+fn long_tail_boost(category: str, engine: str, url: str) -> u64 {
+    if category != "deep" && category != "rare" { return 0u64 }
+    let host = host_of(url)
+    if host == "archive.org" || host.ends_with(".archive.org") { return 90u64 }
+    if host == "zenodo.org" || host == "datacite.org" || host == "figshare.com" { return 85u64 }
+    if host == "hal.science" || host == "archives-ouvertes.fr" || host == "theses.fr" { return 85u64 }
+    if host == "openlibrary.org" || host == "marginalia.nu" || host == "lesswrong.com" { return 75u64 }
+    if host == "mwmbl.org" { return 70u64 }
+    if engine == "openalex" || engine == "arxiv" || engine == "crossref" || engine == "europepmc" || engine == "hf-papers" { return 30u64 }
+    0u64
 }
 
 fn slop_penalty(url: str) -> u64 {
@@ -2777,13 +3057,16 @@ fn exact_stem_boost(query: str, hit: blood_search.fetch.SearchHit) -> u64 {
 /// noise/coverage/worst-term penalties. An empty query keeps the static RRF ordering intact.
 fn base_score(
     tokens: Vec<str>, query: str, quoted: Vec<str>, hit: blood_search.fetch.SearchHit,
-    canon: str, pos: u64
+    canon: str, pos: u64, category: str
 ) -> u64 needs { std.sys.Clock } {
     let content = content_of(hit.snippet.clone(), hit.meta.clone())
+    let pop = pop_boost(hit.popularity) * POP_SCALE
+    let pop_scaled = if category == "deep" || category == "rare" { pop / 4u64 } else { pop }
     let raw_base = rrf_score(hit.source.clone(), pos)
-        + pop_boost(hit.popularity) * POP_SCALE
+        + pop_scaled
         + authority_boost(canon.clone())
         + primary_source_boost(canon.clone())
+        + long_tail_boost(category, hit.source.clone(), canon.clone())
         + exact_stem_boost(query.clone(), hit.clone())
         + freshness_boost(query.clone(), hit.meta.clone(), hit.title.clone(), content.clone())
         + if hit.is_accepted { ACCEPTED_BOOST } else { 0u64 }
@@ -2895,6 +3178,8 @@ fn norm_title_key(title: str) -> str {
 
 fn is_scholarly_engine(engine: str) -> bool {
     engine == "openalex" || engine == "arxiv" || engine == "crossref" || engine == "europepmc"
+        || engine == "hf-papers" || engine == "hal" || engine == "zenodo" || engine == "datacite"
+        || engine == "figshare"
 }
 
 fn paper_keys(url: str, title: str, engine: str) -> Vec<str> {
@@ -3251,7 +3536,7 @@ pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category:
         acc.ranks.insert(engine.clone(), pos + 1u64)
         let base = base_score(
             tokens, clean_query_for(spec), spec.quoted_phrases,
-            h.clone(), canon.clone(), pos
+            h.clone(), canon.clone(), pos, category.clone()
         )
         let keys = hit_paper_keys(canon_urls, h.title.clone(), engine.clone())
         absorb_merged(

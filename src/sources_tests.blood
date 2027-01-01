@@ -217,7 +217,7 @@ test "categories route to their own engine sets" {
             std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_NO_CACHE", "1")])?),
         } {
             let science = blood_search.sources.upstreams_for("science", "raft", 8u64)
-            assert science.len() == 6u64
+            assert science.len() == 9u64
             assert science[0u64].engine == "openalex"
             assert science[1u64].engine == "arxiv"
             // Crossref stays where its journals are the point: `science`, never the general wave.
@@ -225,6 +225,10 @@ test "categories route to their own engine sets" {
             assert science[3u64].engine == "europepmc"
             assert science[4u64].engine == "hf-papers"
             assert science[5u64].engine == "hal"
+            assert science[6u64].engine == "zenodo"
+            assert science[7u64].engine == "datacite"
+            assert science[8u64].engine == "figshare"
+            assert science[8u64].post_body.contains("\"search_for\":\"raft\"")
             // Crossref gets the full 3.5 s scholarly budget and every science upstream <= 3.5 s.
             assert science[2u64].budget_ms == 3500u64
             for i in 0..science.len() {
@@ -235,6 +239,9 @@ test "categories route to their own engine sets" {
             assert science[3u64].budget_ms == 3500u64
             assert science[4u64].budget_ms == 3000u64
             assert science[5u64].budget_ms <= 3500u64
+            assert science[6u64].budget_ms <= 3500u64
+            assert science[7u64].budget_ms <= 3500u64
+            assert science[8u64].budget_ms <= 3500u64
             assert blood_search.sources.timeout_s_for("science") == 4u64
 
             // A language-neutral query gets the full it fan-out, including both web and Rust sources
@@ -303,16 +310,33 @@ test "categories route to their own engine sets" {
             assert blogs[4u64].budget_ms == 3500u64
             assert blogs[5u64].budget_ms == 2500u64
 
-            // The rare category fans out over six zero-key rare-context sources.
+            // The rare category fans out over ten zero-key rare-context sources.
             let rare = blood_search.sources.upstreams_for("rare", "raft", 8u64)
-            assert rare.len() == 6u64
+            assert rare.len() == 10u64
             assert rare[0u64].engine == "archive-texts"
             assert rare[1u64].engine == "hn-comments"
             assert rare[2u64].engine == "hal"
             assert rare[3u64].engine == "mwmbl"
             assert rare[4u64].engine == "lesswrong"
             assert rare[5u64].engine == "marginalia"
+            assert rare[6u64].engine == "zenodo"
+            assert rare[7u64].engine == "datacite"
+            assert rare[8u64].engine == "figshare"
+            assert rare[9u64].engine == "openlibrary"
             assert blood_search.sources.timeout_s_for("rare") == 3u64
+
+            // Deep long-tail wave: papers + archives + datasets + books + small-web essays.
+            let deep = blood_search.sources.upstreams_for("deep", "raft", 8u64)
+            assert deep.len() == 15u64
+            assert deep[0u64].engine == "openalex"
+            assert deep[5u64].engine == "hal"
+            assert deep[6u64].engine == "zenodo"
+            assert deep[7u64].engine == "datacite"
+            assert deep[8u64].engine == "figshare"
+            assert deep[9u64].engine == "openlibrary"
+            assert deep[10u64].engine == "archive-texts"
+            assert deep[14u64].engine == "mwmbl"
+            assert blood_search.sources.timeout_s_for("deep") == 4u64
         }
     }
 }
@@ -357,6 +381,7 @@ test "wire limits, categories and per-engine counts are clamped" {
     assert blood_search.sources.normalize_category(" it ") == "it"
     assert blood_search.sources.normalize_category("blogs") == "blogs"
     assert blood_search.sources.normalize_category("rare") == "rare"
+    assert blood_search.sources.normalize_category("deep") == "deep"
     assert blood_search.sources.normalize_category("facts,rare") == "facts"
     assert blood_search.sources.normalize_category("unknown, rare") == "rare"
     assert blood_search.sources.normalize_category("nonsense") == "general"
@@ -2215,6 +2240,99 @@ test "lesswrong parser turns Markdown result lines into post links and meta" {
     assert none.is_empty()
 }
 
+const ZENODO_JSON: str = r#"
+{"hits":{"hits":[{"id":12201349,"doi":"10.5281/zenodo.12201349","doi_url":"https://doi.org/10.5281/zenodo.12201349",
+  "links":{"self_html":"https://zenodo.org/records/12201349"},
+  "metadata":{"title":"JustWind4All report","description":"<p>A case study of wind energy.</p>",
+  "publication_date":"2024-06-21","creators":[{"name":"Tajnsek, Iva"},{"name":"Drapal, Andrej"}],
+  "resource_type":{"title":"Project deliverable"}}}]}}
+"#
+
+const DATACITE_JSON: str = r#"
+{"data":[{"id":"10.5281/zenodo.25874113","attributes":{"doi":"10.5281/zenodo.25874113",
+  "titles":[{"title":"Obscure Hypothesis"}],"creators":[{"name":"kylebamboo"}],
+  "publisher":"Zenodo","publicationYear":2027,"types":{"resourceTypeGeneral":"Text"},
+  "url":"https://zenodo.org/records/25874113"}}]}
+"#
+
+const FIGSHARE_JSON: str = r#"
+[{"id":35377345,"title":"Device agent assisted blockchain framework","doi":"10.1109/ACCESS.2022.3231491",
+  "url_public_html":"https://figshare.com/articles/35377345","url_public_api":"https://api.figshare.com/v2/articles/35377345",
+  "published_date":"2026-12-17T21:56:11Z","defined_type_name":"journal contribution"}]
+"#
+
+const OPENLIBRARY_JSON: str = r#"
+{"docs":[{"key":"/works/OL42823332W","title":"A Tour of the World",
+  "author_name":["Malik Mansab Khan","Muhammad Rafique Abdul Aziz"],
+  "first_publish_year":2025,"has_fulltext":false}]}
+"#
+
+test "zenodo, datacite, figshare and openlibrary parsers keep deep links and metadata" {
+    let zen: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_zenodo(ZENODO_JSON, 8u64, mut zen)
+    assert zen.len() == 1u64
+    assert zen[0u64].source == "zenodo"
+    assert zen[0u64].title == "JustWind4All report"
+    assert zen[0u64].urls.contains("https://doi.org/10.5281/zenodo.12201349")
+    assert zen[0u64].urls.contains("https://zenodo.org/records/12201349")
+    assert zen[0u64].meta.contains("2024")
+    assert zen[0u64].meta.contains("Tajnsek")
+    assert zen[0u64].snippet.contains("wind energy")
+
+    let dc: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_datacite(DATACITE_JSON, 8u64, mut dc)
+    assert dc.len() == 1u64
+    assert dc[0u64].source == "datacite"
+    assert dc[0u64].title == "Obscure Hypothesis"
+    assert dc[0u64].urls[0u64] == "https://doi.org/10.5281/zenodo.25874113"
+    assert dc[0u64].meta.contains("2027")
+    assert dc[0u64].meta.contains("Zenodo")
+
+    let fs: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_figshare(FIGSHARE_JSON, 8u64, mut fs)
+    assert fs.len() == 1u64
+    assert fs[0u64].source == "figshare"
+    assert fs[0u64].urls.contains("https://figshare.com/articles/35377345")
+    assert fs[0u64].meta.contains("journal contribution")
+
+    let ol: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_openlibrary(OPENLIBRARY_JSON, 8u64, mut ol)
+    assert ol.len() == 1u64
+    assert ol[0u64].source == "openlibrary"
+    assert ol[0u64].title == "A Tour of the World"
+    assert ol[0u64].urls[0u64] == "https://openlibrary.org/works/OL42823332W"
+    assert ol[0u64].meta.contains("2025")
+    assert ol[0u64].meta.contains("Malik")
+
+    let junk: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_zenodo("not json", 8u64, mut junk)
+    blood_search.sources.parse_datacite("{}", 8u64, mut junk)
+    blood_search.sources.parse_figshare("{}", 8u64, mut junk)
+    blood_search.sources.parse_openlibrary("[]", 8u64, mut junk)
+    assert junk.is_empty()
+}
+
+test "deep and rare ranking boosts archives without popularity burying them" {
+    provide { std.sys.Clock.Fixed } {
+        let obscure = blood_search.fetch.SearchHit {
+            source: "zenodo", title: "Rare raft thesis", meta: "2024 · THESIS",
+            snippet: "raft consensus in an obscure thesis", urls: ["https://zenodo.org/records/1"],
+            popularity: 0u64, is_accepted: false,
+        }
+        let famous = blood_search.fetch.SearchHit {
+            source: "openalex", title: "Raft consensus", meta: "2014 · 50000 citations",
+            snippet: "raft consensus", urls: ["https://doi.org/10.1000/famous"],
+            popularity: 50000u64, is_accepted: false,
+        }
+        let deep = blood_search.sources.merge_hits([obscure.clone(), famous.clone()], "raft consensus", "deep")
+        assert deep.len() == 2u64
+        assert deep[0u64].url.contains("zenodo.org")
+        let science = blood_search.sources.merge_hits([obscure, famous], "raft consensus", "science")
+        assert science.len() == 2u64
+        assert science[0u64].url.contains("doi.org") || science[1u64].url.contains("doi.org")
+    }
+}
+
 test "rare source URLs hit the documented zero-key endpoints" {
     assert blood_search.sources.archive_texts_url("raft consensus", 5u64)
         == "https://archive.org/advancedsearch.php?q=raft%20consensus+AND+mediatype%3Atexts&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=description&fl%5B%5D=year&rows=5&page=1&output=json"
@@ -2226,6 +2344,16 @@ test "rare source URLs hit the documented zero-key endpoints" {
         == "https://api.mwmbl.org/api/v1/search/?s=raft"
     assert blood_search.sources.lesswrong_url("raft")
         == "https://www.lesswrong.com/api/search?search=raft&type=posts"
+    assert blood_search.sources.zenodo_url("raft consensus", 5u64)
+        == "https://zenodo.org/api/records?q=raft%20consensus&size=5"
+    assert blood_search.sources.datacite_url("raft consensus", 5u64)
+        == "https://api.datacite.org/dois?query=raft%20consensus&page%5Bsize%5D=5"
+    assert blood_search.sources.figshare_url()
+        == "https://api.figshare.com/v2/articles/search"
+    assert blood_search.sources.figshare_body("raft consensus", 5u64)
+        == "{\"search_for\":\"raft consensus\",\"page_size\":5}"
+    assert blood_search.sources.openlibrary_url("raft consensus", 5u64)
+        == "https://openlibrary.org/search.json?q=raft%20consensus&limit=5"
 }
 
 test "Gwern unreliable hosts are penalised in slop scoring" {

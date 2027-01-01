@@ -2,13 +2,13 @@ namespace blood_search
 
 // `blood-search`: one zero-dependency binary over the pure-Blood search engine.
 //
-//   blood-search <query> [--json|--compact|--cat=general|it|science|blogs|facts|rare|--limit=20]
+//   blood-search <query> [--json|--compact|--cat=general|it|science|blogs|facts|rare|deep|--limit=20]
 //   blood-search fetch <url> [--max-chars=N] [--find=TERM]
 //   blood-search serve [--bind 127.0.0.1:8888]
 //   blood-search mcp
 //   blood-search --help | --version
 
-pub const VERSION: str = "0.3.2"
+pub const VERSION: str = "0.4.0"
 const DEFAULT_BIND: str = "127.0.0.1:8888"
 pub const DEFAULT_MCP_WORKERS: u64 = 8u64
 pub const MAX_MCP_WORKERS: u64 = 16u64
@@ -38,12 +38,12 @@ pub fn usage_text() -> str {
         "  fetch <url>            Fetch one public page as Markdown (curl + optional pdftotext).",
         "  serve                  HTTP daemon: /healthz plus SearXNG-compatible /search?format=json.",
         "  mcp                    JSON-RPC 2.0 MCP server on stdio (search_web, search_papers,",
-        "                         search_blogs, search_code, search_rare, fetch_smart, compare_pages, page_links).",
+        "                         search_blogs, search_code, search_rare, search_deep, fetch_smart, compare_pages, page_links).",
         "",
         "Options:",
         "  --json                 Lean SearXNG-compatible JSON instead of Markdown.",
         "  --compact              JSON with 120-char snippets (implies --json).",
-        "  --cat CATEGORY         general (default), it, science, blogs, facts or rare.",
+        "  --cat CATEGORY         general (default), it, science, blogs, facts, rare or deep.",
         "  --limit N              Distinct sites to return, 1-40 (default 20, Markdown caps at 15).",
         "  --max-chars N          Maximum characters for fetch, 500-24000 (default 12000).",
         "  --find TERM            Jump to up to 3 context windows around matches in fetch.",
@@ -59,7 +59,7 @@ pub fn usage_text() -> str {
         "Exa MCP:",
         "  Enabled by default via Exa's public free MCP (https://mcp.exa.ai/mcp) with an automatic",
         "  60 s rate-limit circuit breaker; when cooling down or rate-limited it falls back seamlessly",
-        "  to the 28 keyless sources. Optional EXA_API_KEY or BLOOD_SEARCH_EXA_KEY raises limits;",
+        "  to the 32 keyless sources. Optional EXA_API_KEY or BLOOD_SEARCH_EXA_KEY raises limits;",
         "  set BLOOD_SEARCH_EXA=0 to disable Exa completely.",
         "",
         "Environment:",
