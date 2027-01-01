@@ -10,8 +10,8 @@ pub const DEFAULT_WORKERS: u64 = 16u64
 const MAX_WORKERS: u64 = 32u64
 const READ_BYTES: u64 = 16384u64
 const DEFAULT_LIMIT: u64 = blood_search.sources.WIRE_DEFAULT_LIMIT
-/// Maximum decoded `q` parameter length accepted over HTTP.
-pub const MAX_Q_BYTES: u64 = 512u64
+/// Maximum decoded `q` parameter length accepted over HTTP (matches the MCP 8192-byte limit).
+pub const MAX_Q_BYTES: u64 = 8192u64
 const DEFAULT_IO_TIMEOUT_S: u64 = 5u64
 const HEADER_TIMEOUT_NS: u64 = 2_000_000_000u64
 const ACCEPT_ERROR_SLEEP_MS: i64 = 10i64

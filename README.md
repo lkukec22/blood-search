@@ -122,6 +122,8 @@ curl -s "http://127.0.0.1:8888/search?format=json&q=raft&categories=it&limit=10"
 
 The daemon accepts loopback connections only. Run clients in the same network namespace. LAN and Docker bridge binds are refused. See [security and privacy](SECURITY.md).
 
+`q` is capped at 8192 decoded bytes for parity with the MCP `search_web` limit. Longer queries return HTTP 400 with `q is too long`.
+
 ## Commands
 
 | Command | Purpose |
