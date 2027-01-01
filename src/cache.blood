@@ -13,7 +13,9 @@ pub const MEM_MAX: u64 = 128u64
 /// Disk eviction is amortized: the directory is scanned only once every this many writes.
 pub const EVICT_EVERY: u64 = 16u64
 /// A `!done` flight older than this is treated as a zombie and replaced by a new leader.
-pub const INFLIGHT_STALE_NS: u64 = 20_000_000_000u64
+/// Must stay above `blood_search.fetch.MAX_FETCH_BUDGET_MS` (25 s) with margin, so a legitimate
+/// 20-25 s fetch is never declared stale while its leader is still working.
+pub const INFLIGHT_STALE_NS: u64 = 30_000_000_000u64
 const SUFFIX: str = ".cache"
 const PREFIX: str = "bs-"
 const EVICT_COUNTER: str = ".bs-evict-counter"

@@ -467,6 +467,18 @@ test "a dead leader is aborted or taken over and never leaves a zombie" {
     assert f.entries.len() == 0u64
 }
 
+test "inflight stale window stays above the maximum fetch budget" {
+    // Static drift guard: the zombie threshold must exceed the 25 s fetch budget in nanoseconds.
+    let max_budget_ns = blood_search.fetch.MAX_FETCH_BUDGET_MS * 1_000_000u64
+    assert blood_search.cache.INFLIGHT_STALE_NS > max_budget_ns
+    // A fetch that runs the full maximum budget is still a live leader, not stale.
+    let f = blood_search.cache.inflight_new()
+    let leader = blood_search.cache.inflight_enter_at(mut f, "long", 1000u64)
+    assert leader.role == 0u8
+    let follower = blood_search.cache.inflight_enter_at(mut f, "long", 1000u64 + max_budget_ns)
+    assert follower.role == 1u8
+}
+
 test "eviction drops the oldest cache files first" {
     provide { std.sys.Host } {
         let root = cache_dir("blood-cache-oldest")?
