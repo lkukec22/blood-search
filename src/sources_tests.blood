@@ -1862,6 +1862,16 @@ test "stemmer never strips an -ing suffix down below a three-character stem" {
     assert !blood_search.sources.token_matches("us", "using")
 }
 
+test "stemmer keeps double-s words intact and matches singular/plural pairs" {
+    assert blood_search.sources.stem_token("class") == "class"
+    assert blood_search.sources.stem_token("classes") == "class"
+    assert blood_search.sources.stem_token("process") == "process"
+    assert blood_search.sources.stem_token("processes") == "process"
+    assert blood_search.sources.token_matches("Process model", "processes")
+    assert blood_search.sources.token_matches("Two processes", "process")
+    assert blood_search.sources.token_matches("Class hierarchy", "classes")
+}
+
 test "merge_hits checks every hit URL so alternate and mirror URLs merge and boost consensus" {
     provide { std.sys.Clock.Fixed } {
     let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()

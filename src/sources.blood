@@ -2338,7 +2338,9 @@ fn strip_one_suffix(tok: str) -> Option<str> {
     if n > 5u64 && ends_with_bytes(tok.clone(), "ing") { return .Some(tok[0u64..(n - 3u64)].clone()) }
     if n > 4u64 && ends_with_bytes(tok.clone(), "ed") { return .Some(tok[0u64..(n - 2u64)].clone()) }
     if n > 4u64 && ends_with_bytes(tok.clone(), "es") { return .Some(tok[0u64..(n - 2u64)].clone()) }
-    if n > 3u64 && ends_with_bytes(tok.clone(), "s") { return .Some(tok[0u64..(n - 1u64)].clone()) }
+    if n > 3u64 && ends_with_bytes(tok.clone(), "s") && !ends_with_bytes(tok.clone(), "ss") {
+        return .Some(tok[0u64..(n - 1u64)].clone())
+    }
     if n > 4u64 && ends_with_bytes(tok.clone(), "er") { return .Some(tok[0u64..(n - 2u64)].clone()) }
     .None
 }
