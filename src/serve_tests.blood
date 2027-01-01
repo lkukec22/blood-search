@@ -319,14 +319,15 @@ test "the router answers healthz and search and rejects bad hosts, methods and l
         )
         assert docker_evil.status == 403u16
 
-        // Overlong q is rejected with JSON 400.
-        let long_q = "q=${repeat_byte(97u8, 513u64)}"
+        // Overlong q is rejected with JSON 400; the boundary matches the MCP 8192-byte limit.
+        assert blood_search.serve.MAX_Q_BYTES == 8192u64
+        let long_q = "q=${repeat_byte(97u8, blood_search.serve.MAX_Q_BYTES + 1u64)}"
         let too_long = blood_search.serve.route(
             blood_search.serve.Request { method: "GET", path: "/search", query: long_q }, cfg, mem
         )
         assert too_long.status == 400u16
         assert too_long.body.contains("q is too long")
-        let max_q = "q=${repeat_byte(97u8, 512u64)}"
+        let max_q = "q=${repeat_byte(97u8, blood_search.serve.MAX_Q_BYTES)}"
         let ok_len = blood_search.serve.route(
             blood_search.serve.Request { method: "GET", path: "/search", query: max_q }, cfg, mem
         )
