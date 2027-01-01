@@ -26,6 +26,10 @@ pub const BREAKER_PREFIX: str = "bs-breaker-"
 pub const BREAKER_BACKOFF_1: u64 = 15u64
 pub const BREAKER_BACKOFF_2: u64 = 30u64
 pub const BREAKER_BACKOFF_3: u64 = 60u64
+/// Repeated explicit rate limits (Exa public MCP) back off from 60 s to 5 min, then 15 min.
+pub const RATE_LIMIT_BACKOFF_1: u64 = 60u64
+pub const RATE_LIMIT_BACKOFF_2: u64 = 300u64
+pub const RATE_LIMIT_BACKOFF_3: u64 = 900u64
 /// Consecutive failures required before a transient timeout may open the breaker.
 pub const BREAKER_MIN_STRIKES: u64 = 3u64
 /// How long a single half-open probe owns the breaker before peers may try again.
@@ -244,7 +248,13 @@ pub fn breaker_record_failure(
     let next: u64 = std.num.min(strikes, 1_000_000u64) + 1u64
     let backoff = if explicit_rate_limit {
         if next < BREAKER_MIN_STRIKES { next = BREAKER_MIN_STRIKES }
-        BREAKER_BACKOFF_3
+        if next >= 8u64 {
+            RATE_LIMIT_BACKOFF_3
+        } else if next >= 5u64 {
+            RATE_LIMIT_BACKOFF_2
+        } else {
+            RATE_LIMIT_BACKOFF_1
+        }
     } else if next < BREAKER_MIN_STRIKES {
         0u64
     } else if next == BREAKER_MIN_STRIKES {

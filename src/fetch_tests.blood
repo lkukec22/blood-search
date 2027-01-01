@@ -264,9 +264,9 @@ test "lobsters html stories become external article hits" {
 
 test "search upstreams introduce themselves with a descriptive user agent" {
     // Wikipedia answers 429 to a generic agent and 200 in ~175 ms to this one.
-    assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.8.0 (+https://github.com/lkukec22/blood-search)"
+    assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.9.0 (+https://github.com/lkukec22/blood-search)"
     assert blood_search.fetch.DEFAULT_USER_AGENT.starts_with("blood-search/")
-    assert blood_search.fetch.SERVER_VERSION == "0.8.0"
+    assert blood_search.fetch.SERVER_VERSION == "0.9.0"
 }
 
 test "fast and scholarly search budgets are pinned" {
@@ -298,6 +298,32 @@ test "marginalia results become personal blog hits with exact URLs" {
     let capped: Vec<blood_search.fetch.SearchHit> = Vec.new()
     blood_search.fetch.parse_marginalia(json, 1u64, mut capped)
     assert capped.len() == 1u64
+}
+
+test "marginalia HTML results keep titles, external URLs and snippets" {
+    let html = r#"
+<html><body>
+<h2 class="font-medium"><i></i> Filter</h2>
+<h2 class="text"><a href="https://raft.github.io/" rel="noopener noreferrer">Raft Consensus Algorithm</a></h2>
+<p class="mt-2 leading-relaxed">The Raft Consensus Algorithm Quick Links.</p>
+<h2><a href="https://danluu.com/raft/" rel="noopener noreferrer">Notes on consensus</a></h2>
+<p>A devlog about consensus protocols.</p>
+<h2><a href="/site/foo">Internal link</a></h2>
+</body></html>
+"#
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_marginalia_html(html, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "marginalia"
+    assert hits[0u64].title == "Raft Consensus Algorithm"
+    assert hits[0u64].urls[0u64] == "https://raft.github.io/"
+    assert hits[0u64].snippet.contains("Quick Links")
+    assert hits[1u64].title == "Notes on consensus"
+    assert hits[1u64].urls[0u64] == "https://danluu.com/raft/"
+    assert hits[1u64].snippet.contains("devlog")
+    let none: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.fetch.parse_marginalia_html("<html>Wait For A Moment</html>", 8u64, mut none)
+    assert none.is_empty()
 }
 
 test "github issue, pull request and repository hits keep exact html URLs" {

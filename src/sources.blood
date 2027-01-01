@@ -504,7 +504,7 @@ pub fn archwiki_url(q: str, n: u64) -> str {
 }
 
 fn marginalia_url(q: str, n: u64) -> str {
-    "https://api.marginalia.nu/public/search/${q}?count=${n}"
+    "https://marginalia-search.com/search?query=${q}"
 }
 
 fn clean_eq(q: str) -> str {
@@ -561,6 +561,12 @@ pub fn osti_url(q: str, n: u64) -> str {
 pub fn core_url(q: str, n: u64) -> str {
     let eq = clean_eq(q)
     "https://api.core.ac.uk/v3/search/works/?q=${eq}&limit=${n}"
+}
+
+/// OpenAIRE: keyless European open-access aggregator across repositories, theses and publications.
+pub fn openaire_url(q: str, n: u64) -> str {
+    let eq = clean_eq(q)
+    "https://api.openaire.eu/search/publications?keywords=${eq}&format=json&size=${n}"
 }
 
 /// Wiby: GPLv2 small-web index for personal sites, old pages and essays.
@@ -777,6 +783,7 @@ pub fn science_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("arxiv", arxiv_url(clean.clone(), n), "application/atom+xml", sci_budget),
         up("crossref", crossref_url(clean.clone(), n), "application/json", CROSSREF_BUDGET_MS),
         up("core", core_url(clean.clone(), n), "application/json", sci_budget),
+        up("openaire", openaire_url(clean.clone(), n), "application/json", sci_budget),
         up("europepmc", europepmc_url(clean.clone(), n), "application/json", sci_budget),
         up("hf-papers", hf_papers_url(clean.clone()), "application/json", HF_PAPERS_BUDGET_MS),
         up("hal", hal_url(clean.clone(), n), "application/json", sci_budget),
@@ -911,7 +918,7 @@ fn blogs_upstreams_with(
     let ups: Vec<blood_search.fetch.Upstream> = Vec.new()
     ups.push(up("hn", hackernews_url(rawq.clone(), n), "application/json", BLOG_BUDGET_MS))
     ups.push(up("lobsters", lobsters_url(rawq.clone()), "text/html", BLOG_BUDGET_MS))
-    ups.push(up("marginalia", marginalia_url(eq, n), "application/json", marg_budget))
+    ups.push(up("marginalia", marginalia_url(eq, n), "text/html", marg_budget))
     ups.push(up("hn-comments", hn_comments_url(rawq.clone(), n), "application/json", BLOG_BUDGET_MS))
     ups.push(up("mwmbl", mwmbl_url(rawq), "application/json", BLOG_BUDGET_MS))
     if exa_active(exa_enabled, cache_dir) { ups.push(exa_up_with(spec, exa_key)) }
@@ -929,7 +936,7 @@ pub fn rare_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("hal", hal_url(rawq.clone(), n), "application/json", budget),
         up("mwmbl", mwmbl_url(rawq.clone()), "application/json", budget),
         up("lesswrong", lesswrong_url(rawq.clone()), "text/markdown", budget),
-        up("marginalia", marginalia_url(blood_search.fetch.url_encode(rawq.clone()), n), "application/json", budget),
+        up("marginalia", marginalia_url(blood_search.fetch.url_encode(rawq.clone()), n), "text/html", budget),
         up("zenodo", zenodo_url(rawq.clone(), n), "application/json", budget),
         up("datacite", datacite_url(rawq.clone(), n), "application/json", budget),
         post_json_up("figshare", figshare_url(), figshare_body(rawq.clone(), n), budget),
@@ -937,6 +944,7 @@ pub fn rare_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("doaj", doaj_url(rawq.clone(), n), "application/json", budget),
         up("osti", osti_url(rawq.clone(), n), "application/json", budget),
         up("core", core_url(rawq.clone(), n), "application/json", budget),
+        up("openaire", openaire_url(rawq.clone(), n), "application/json", budget),
         up("wiby", wiby_url(rawq.clone()), "application/json", budget),
         up("fmhy", fmhy_url(), "text/markdown", budget),
     ]
@@ -952,6 +960,7 @@ pub fn deep_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("arxiv", arxiv_url(rawq.clone(), n), "application/atom+xml", budget),
         up("crossref", crossref_url(rawq.clone(), n), "application/json", CROSSREF_BUDGET_MS),
         up("core", core_url(rawq.clone(), n), "application/json", budget),
+        up("openaire", openaire_url(rawq.clone(), n), "application/json", budget),
         up("europepmc", europepmc_url(rawq.clone(), n), "application/json", budget),
         up("hf-papers", hf_papers_url(rawq.clone()), "application/json", HF_PAPERS_BUDGET_MS),
         up("hal", hal_url(rawq.clone(), n), "application/json", budget),
@@ -967,7 +976,7 @@ pub fn deep_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("archive-texts", archive_texts_url(rawq.clone(), n), "application/json", budget),
         up("hn-comments", hn_comments_url(rawq.clone(), n), "application/json", budget),
         up("lesswrong", lesswrong_url(rawq.clone()), "text/markdown", budget),
-        up("marginalia", marginalia_url(blood_search.fetch.url_encode(rawq.clone()), n), "application/json", budget),
+        up("marginalia", marginalia_url(blood_search.fetch.url_encode(rawq.clone()), n), "text/html", budget),
         up("mwmbl", mwmbl_url(rawq), "application/json", budget),
     ]
 }
@@ -987,6 +996,7 @@ fn general_upstreams_with(
     ups.push(fast_json_up("wikipedia", wikipedia_url(rawq.clone(), n)))
     ups.push(fast_json_up("ddg-instant", ddg_instant_url(eq)))
     ups.push(fast_up("ddg-lite", ddg_lite_url(rawq.clone()), "text/html"))
+    ups.push(fast_json_up("mwmbl", mwmbl_url(rawq.clone())))
     if wants_man_general(rawq.clone()) {
         ups.push(fast_up("man-arch", man_arch_url(rawq.clone()), "text/html"))
     }
@@ -2201,6 +2211,167 @@ pub fn parse_core(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit
     }
 }
 
+fn openaire_text(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => {
+            let s = x.as_str() ?? ""
+            if !s.trim().is_empty() { return s }
+            blood_search.util.json_str_at(x, "$")
+        },
+        .None => "",
+    }
+}
+
+fn openaire_add_urls(v: std.json.Value, mut urls: Vec<str>, mut seen: Set<str>) {
+    if v.is_array() {
+        for i in 0..v.len() {
+            let Some(item) = v.at_view(i) else { break }
+            openaire_add_urls(item, mut urls, mut seen)
+        }
+        return
+    }
+    let direct = v.as_str() ?? ""
+    if !direct.trim().is_empty() {
+        blood_search.fetch.add_url(mut urls, mut seen, direct)
+        return
+    }
+    let dollar = blood_search.util.json_str_at(v.clone(), "$")
+    if !dollar.trim().is_empty() {
+        blood_search.fetch.add_url(mut urls, mut seen, dollar)
+        return
+    }
+    match v.get_view("url") {
+        .Some(u) => openaire_add_urls(u, mut urls, mut seen),
+        .None => (),
+    }
+}
+
+fn openaire_add_doi(v: std.json.Value, mut urls: Vec<str>, mut seen: Set<str>) {
+    if v.is_array() {
+        for i in 0..v.len() {
+            let Some(item) = v.at_view(i) else { break }
+            openaire_add_doi(item, mut urls, mut seen)
+        }
+        return
+    }
+    let classid = blood_search.util.json_str_at(v.clone(), "@classid")
+    let doi = blood_search.util.json_str_at(v, "$")
+    if classid == "doi" && !doi.trim().is_empty() {
+        blood_search.fetch.add_url(mut urls, mut seen, "https://doi.org/${doi.trim().clone()}")
+    }
+}
+
+fn openaire_instance(
+    v: std.json.Value, mut urls: Vec<str>, mut seen: Set<str>, mut kinds: Vec<str>
+) {
+    if v.is_array() {
+        for i in 0..v.len() {
+            let Some(item) = v.at_view(i) else { break }
+            openaire_instance(item, mut urls, mut seen, mut kinds)
+        }
+        return
+    }
+    match v.get_view("instancetype") {
+        .Some(it) => {
+            let kind = blood_search.util.json_str_at(it, "@classname")
+            if !kind.is_empty() && !kinds.contains(kind.clone()) { kinds.push(kind) }
+        },
+        .None => (),
+    }
+    match v.get_view("alternateidentifier") {
+        .Some(alt) => openaire_add_doi(alt, mut urls, mut seen),
+        .None => (),
+    }
+    match v.get_view("url") {
+        .Some(u) => openaire_add_urls(u, mut urls, mut seen),
+        .None => (),
+    }
+    match v.get_view("fulltext") {
+        .Some(f) => openaire_add_urls(f, mut urls, mut seen),
+        .None => (),
+    }
+}
+
+fn openaire_creators(rec: std.json.Value) -> str {
+    let names: Vec<str> = Vec.new()
+    match rec.get_view("creator") {
+        .Some(c) => {
+            if c.is_array() {
+                for i in 0..c.len() {
+                    if names.len() >= 3u64 { break }
+                    let Some(item) = c.at_view(i) else { break }
+                    let s = item.as_str() ?? blood_search.util.json_str_at(item, "$")
+                    if !s.trim().is_empty() { names.push(s.trim().clone()) }
+                }
+            } else {
+                let s = c.as_str() ?? blood_search.util.json_str_at(c, "$")
+                if !s.trim().is_empty() { names.push(s.trim().clone()) }
+            }
+        },
+        .None => (),
+    }
+    blood_search.fetch.join_authors(names, 3u64)
+}
+
+fn parse_openaire_item(
+    item: std.json.Value, stop_at: u64, mut out: Vec<blood_search.fetch.SearchHit>
+) {
+    if out.len() >= stop_at { return }
+    let Some(meta) = item.get_view("metadata") else { return }
+    let Some(entity) = meta.get_view("oaf:entity") else { return }
+    let Some(rec) = entity.get_view("oaf:result") else { return }
+    let title = blood_search.fetch.clean_html_snippet(openaire_text(rec.clone(), "title"))
+    if title.is_empty() { return }
+    let urls: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let kinds: Vec<str> = Vec.new()
+    match rec.get_view("children") {
+        .Some(ch) => match ch.get_view("instance") {
+            .Some(inst) => openaire_instance(inst, mut urls, mut seen, mut kinds),
+            .None => (),
+        },
+        .None => (),
+    }
+    if urls.is_empty() { return }
+    let year = blood_search.fetch.year_of(openaire_text(rec.clone(), "dateofacceptance"))
+    let publisher = blood_search.fetch.clip(openaire_text(rec.clone(), "publisher"), 80u64)
+    let authors = openaire_creators(rec.clone())
+    let desc = blood_search.fetch.clean_html_snippet(openaire_text(rec.clone(), "description"))
+    let source = match rec.get_view("collectedfrom") {
+        .Some(c) => blood_search.util.json_str_at(c, "@name"),
+        .None => "",
+    }
+    let kind = if kinds.is_empty() { "" } else { kinds[0u64].clone() }
+    out.push(blood_search.fetch.SearchHit {
+        source: "openaire",
+        title,
+        meta: blood_search.fetch.meta_line([year, kind, publisher.clone(), authors, source, "OpenAIRE"]),
+        snippet: blood_search.fetch.clip(if desc.is_empty() { publisher } else { desc }, blood_search.fetch.SNIPPET_MAX),
+        urls,
+        popularity: 0u64,
+        is_accepted: false,
+    })
+}
+
+/// OpenAIRE search/publications JSON: `response.results.result[]` with nested instance URLs/DOIs.
+pub fn parse_openaire(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let Some(root) = parse_json_doc(json) else { return }
+    let Some(resp) = root.get_view("response") else { return }
+    let Some(results) = resp.get_view("results") else { return }
+    let Some(result) = results.get_view("result") else { return }
+    let stop_at = out.len() + max
+    if result.is_array() {
+        let i: u64 = 0u64
+        while i < result.len() && out.len() < stop_at {
+            let Some(item) = result.at_view(i) else { break }
+            i = i + 1u64
+            parse_openaire_item(item, stop_at, mut out)
+        }
+    } else {
+        parse_openaire_item(result, stop_at, mut out)
+    }
+}
+
 /// Wiby JSON array: small-web personal pages and old essays.
 pub fn parse_wiby(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
     let Some(root) = parse_json_doc(json) else { return }
@@ -2625,7 +2796,13 @@ fn parse_body(engine: str, body: str, query: str, max: u64, mut out: Vec<blood_s
     else if engine == "docs-rs" { blood_search.fetch.parse_docsrs(body, max, mut out) }
     else if engine == "hf-papers" { blood_search.fetch.parse_hf_papers(body, max, mut out) }
     else if engine == "wikipedia" { blood_search.fetch.parse_wikipedia(body, max, mut out) }
-    else if engine == "marginalia" { blood_search.fetch.parse_marginalia(body, max, mut out) }
+    else if engine == "marginalia" {
+        if body.trim().starts_with("{") {
+            blood_search.fetch.parse_marginalia(body, max, mut out)
+        } else {
+            blood_search.fetch.parse_marginalia_html(body, max, mut out)
+        }
+    }
     else if engine == "mdn" { parse_mdn(body, max, mut out) }
     else if engine == "crates" { parse_crates(body, max, mut out) }
     else if engine == "npm" { parse_npm(body, max, mut out) }
@@ -2642,6 +2819,7 @@ fn parse_body(engine: str, body: str, query: str, max: u64, mut out: Vec<blood_s
     else if engine == "doaj" { parse_doaj(body, max, mut out) }
     else if engine == "osti" { parse_osti(body, max, mut out) }
     else if engine == "core" { parse_core(body, max, mut out) }
+    else if engine == "openaire" { parse_openaire(body, max, mut out) }
     else if engine == "wiby" { parse_wiby(body, max, mut out) }
     else if engine == "fmhy" { parse_fmhy(body, query, max, mut out) }
     else if engine == "aas" { parse_aas(body, query, max, mut out) }
@@ -2853,8 +3031,8 @@ fn quota_response(status: u64, body: str) -> bool {
     let low = blood_search.util.ascii_lower(body)
     if low.contains("too many requests from this ip") { return true }
     if low.contains("daily_budget") || low.contains("insufficient budget") { return true }
-    if low.contains("rate limit exceeded") { return true }
-    if low.contains("quota exceeded") || low.contains("api quota") { return true }
+    if low.contains("rate limit exceeded") || low.contains("daily limit exceeded") { return true }
+    if low.contains("quota exceeded") || low.contains("api quota") || low.contains("daily quota") { return true }
     low.contains("more requests available in ")
 }
 
@@ -2889,8 +3067,21 @@ pub fn apply_breaker_decision(
     if decision == "cooldown" {
         blood_search.fetch.mark_exa_cooldown(cache_dir, now_s)
     } else if decision == "quota" {
-        let secs_raw = retry_after_seconds(body ?? "")
-        let secs = if secs_raw < 60u64 { 60u64 } else { std.num.min(secs_raw, 86400u64) }
+        let body_text = body ?? ""
+        let secs_raw = retry_after_seconds(body_text.clone())
+        let low = blood_search.util.ascii_lower(body_text)
+        let default_secs = if low.contains("daily limit exceeded") {
+            21600u64
+        } else if low.contains("daily_budget") || low.contains("insufficient budget") {
+            3600u64
+        } else {
+            300u64
+        }
+        let secs = if secs_raw > 0u64 {
+            std.num.min(if secs_raw < 60u64 { 60u64 } else { secs_raw }, 86400u64)
+        } else {
+            default_secs
+        }
         blood_search.cache.breaker_set_cooldown(cache_dir, engine, now_s, secs)
     } else if decision == "failure" {
         blood_search.cache.breaker_record_failure(cache_dir, engine, now_s, false)
@@ -3074,7 +3265,7 @@ pub fn engine_weight(engine: str) -> u64 {
     if engine == "wikipedia" { return 30u64 }
     if engine == "openalex" { return 29u64 }
     if engine == "arxiv" { return 28u64 }
-    if engine == "crossref" || engine == "core" { return 27u64 }
+    if engine == "crossref" || engine == "core" || engine == "openaire" { return 27u64 }
     if engine == "europepmc" || engine == "man-arch" { return 26u64 }
     if engine == "hf-papers" || engine == "stackoverflow" || engine == "unix-se" { return 25u64 }
     if engine == "docs-rs" || engine == "mdn" { return 24u64 }
@@ -3600,7 +3791,7 @@ pub fn primary_source_host(host: str) -> bool {
     if h == "github.com" || h == "w3.org" || h == "whatwg.org" || h == "peps.python.org" { return true }
     if h == "kubernetes.io" || h == "docs.kernel.org" || h == "developer.mozilla.org" { return true }
     if h == "zenodo.org" || h == "datacite.org" || h == "figshare.com" || h == "openlibrary.org" { return true }
-    if h == "doaj.org" || h == "osti.gov" || h == "wiby.me" || h == "core.ac.uk" { return true }
+    if h == "doaj.org" || h == "osti.gov" || h == "wiby.me" || h == "core.ac.uk" || h == "openaire.eu" || h.ends_with(".openaire.eu") { return true }
     if h == "archive.org" || h.ends_with(".archive.org") || h == "hal.science" || h == "archives-ouvertes.fr" { return true }
     if h == "theses.fr" || h == "marginalia.nu" || h == "lesswrong.com" { return true }
     false
@@ -3613,7 +3804,7 @@ fn long_tail_boost(category: str, engine: str, url: str) -> u64 {
     let host = host_of(url)
     if host == "archive.org" || host.ends_with(".archive.org") { return 90u64 }
     if host == "zenodo.org" || host == "datacite.org" || host == "figshare.com" { return 85u64 }
-    if host == "doaj.org" || host == "osti.gov" || host == "core.ac.uk" { return 85u64 }
+    if host == "doaj.org" || host == "osti.gov" || host == "core.ac.uk" || host == "openaire.eu" || host.ends_with(".openaire.eu") { return 85u64 }
     if host == "hal.science" || host == "archives-ouvertes.fr" || host == "theses.fr" { return 85u64 }
     if host == "openlibrary.org" || host == "marginalia.nu" || host == "lesswrong.com" { return 75u64 }
     if host == "mwmbl.org" || host == "wiby.me" { return 70u64 }
@@ -3841,6 +4032,7 @@ fn is_scholarly_engine(engine: str) -> bool {
     engine == "openalex" || engine == "arxiv" || engine == "crossref" || engine == "europepmc"
         || engine == "hf-papers" || engine == "hal" || engine == "zenodo" || engine == "datacite"
         || engine == "figshare" || engine == "doaj" || engine == "osti" || engine == "core"
+        || engine == "openaire"
 }
 
 fn paper_keys(url: str, title: str, engine: str) -> Vec<str> {

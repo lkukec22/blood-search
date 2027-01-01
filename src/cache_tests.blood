@@ -588,6 +588,29 @@ test "per-engine breaker trips on 3 strikes, caps at 15s/30s/60s and clears on s
     }
 }
 
+test "repeated explicit rate limits back off exa to 5m then 15m" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-breaker-ratelimit")?
+        defer root.close()?
+        let dir = root.path()
+        let now = 1_000_000u64
+        blood_search.cache.breaker_record_failure(dir.clone(), "exa", now, true)
+        let (u1, s1, _) = blood_search.cache.breaker_state_full(dir.clone(), "exa")
+        assert s1 == 3u64 && u1 == now + blood_search.cache.RATE_LIMIT_BACKOFF_1
+        blood_search.cache.breaker_record_failure(dir.clone(), "exa", now + 61u64, true)
+        let (u2, s2, _) = blood_search.cache.breaker_state_full(dir.clone(), "exa")
+        assert s2 == 4u64 && u2 == now + 61u64 + blood_search.cache.RATE_LIMIT_BACKOFF_1
+        blood_search.cache.breaker_record_failure(dir.clone(), "exa", now + 122u64, true)
+        let (u3, s3, _) = blood_search.cache.breaker_state_full(dir.clone(), "exa")
+        assert s3 == 5u64 && u3 == now + 122u64 + blood_search.cache.RATE_LIMIT_BACKOFF_2
+        blood_search.cache.breaker_record_failure(dir.clone(), "exa", now + 500u64, true)
+        blood_search.cache.breaker_record_failure(dir.clone(), "exa", now + 501u64, true)
+        blood_search.cache.breaker_record_failure(dir.clone(), "exa", now + 502u64, true)
+        let (u6, s6, _) = blood_search.cache.breaker_state_full(dir.clone(), "exa")
+        assert s6 == 8u64 && u6 == now + 502u64 + blood_search.cache.RATE_LIMIT_BACKOFF_3
+    }
+}
+
 test "canonical fetch_smart cache keys fold scheme/host case, default ports and fragments" {
     assert blood_search.cache.canonical_url_key("HTTPS://Example.COM:443/doc#sec1")
         == "https://example.com/doc"

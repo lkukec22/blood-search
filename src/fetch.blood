@@ -30,10 +30,10 @@ pub const DEFAULT_FETCH_BUDGET_MS: u64 = 12000u64
 pub const MIN_FETCH_BUDGET_MS: u64 = 3000u64
 pub const MAX_FETCH_BUDGET_MS: u64 = 25000u64
 pub const SERVER_NAME: str = "blood_search"
-pub const SERVER_VERSION: str = "0.8.0"
+pub const SERVER_VERSION: str = "0.9.0"
 /// Wikipedia answers `429` to a generic or missing agent and `200` in ~175 ms to a descriptive
 /// one, so every search upstream introduces itself honestly instead of hiding behind a token.
-pub const DEFAULT_USER_AGENT: str = "blood-search/0.8.0 (+https://github.com/lkukec22/blood-search)"
+pub const DEFAULT_USER_AGENT: str = "blood-search/0.9.0 (+https://github.com/lkukec22/blood-search)"
 /// Firecrawl is strictly opt-in: empty means skip it and go straight to the direct fetch path.
 const DEFAULT_FIRECRAWL_URL: str = ""
 pub const SNIPPET_MAX: u64 = 240u64
@@ -1875,6 +1875,92 @@ pub fn clean_snippet_source(s: str) -> str {
     blood_search.util.truncate_utf8(std.text.join(kept, "\n"), SNIPPET_SOURCE_MAX)
 }
 
+fn marginalia_sst(html: str) -> str {
+    match try html.find("sst=SE-") {
+        .Ok(i) => {
+            let start = i + 4u64
+            let bytes = std.bytes.of_str(html.clone())
+            let j: u64 = start
+            while j < bytes.len() {
+                let b = bytes[j]
+                let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+                    || (b >= 97u8 && b <= 122u8) || b == 45u8
+                if !ok { break }
+                j = j + 1u64
+            }
+            if j > start { html[start..j].clone() } else { "" }
+        },
+        .Err(_) => "",
+    }
+}
+
+/// Marginalia's new HTML UI answers the first request with a JS wait page carrying an `sst=SE-...`
+/// token; one follow-up GET with that token returns the real result page.
+fn marginalia_reply(url: str, ua: str, connect_ms: u64, max_ms: u64) -> UpstreamReply
+    needs { std.sys.Process, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let first_cap = std.num.min(max_ms, 2000u64)
+    let first = curl_get_reply(url.clone(), "text/html", ua.clone(), connect_ms, first_cap)
+    let Some(body) = first.body.clone() else { return first }
+    if !bot_wall_body(body.clone()) { return first }
+    let token = marginalia_sst(body)
+    if token.is_empty() { return first }
+    let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+    let remaining = if elapsed_ms + 200u64 >= max_ms { 500u64 } else { max_ms - elapsed_ms }
+    let sep = if url.contains("?") { "&" } else { "?" }
+    let second_url = "${url}${sep}sst=${token}"
+    curl_get_reply(second_url, "text/html", ua, connect_ms, remaining)
+}
+
+fn marginalia_html_snippet(tail: str) -> str {
+    let limit = match try tail.find("<h2") { .Ok(i) => i, .Err(_) => tail.len() }
+    let part = tail[0u64..limit].clone()
+    let p = match try part.find("<p") { .Ok(i) => i, .Err(_) => return "" }
+    let after = part[(p + 2u64)..].clone()
+    let gt = match try after.find(">") { .Ok(i) => i, .Err(_) => return "" }
+    let body = after[(gt + 1u64)..].clone()
+    let end = match try body.find("</p>") { .Ok(i) => i, .Err(_) => return "" }
+    clean_html_snippet(body[0u64..end].clone())
+}
+
+/// Marginalia HTML results: `<h2><a href="...">Title</a></h2>` followed by a `<p>` snippet.
+pub fn parse_marginalia_html(html: str, max: u64, mut out: Vec<SearchHit>) {
+    if bot_wall_body(html.clone()) { return }
+    let rest = html.clone()
+    let stop_at = out.len() + max
+    while out.len() < stop_at {
+        let h2 = match try rest.find("<h2") { .Ok(i) => i, .Err(_) => break }
+        let after = rest[(h2 + 3u64)..].clone()
+        let gt = match try after.find(">") { .Ok(i) => i, .Err(_) => break }
+        let after_open = after[(gt + 1u64)..].clone()
+        let close = match try after_open.find("</h2>") { .Ok(i) => i, .Err(_) => break }
+        let inner = after_open[0u64..close].clone()
+        let tail = after_open[(close + 5u64)..].clone()
+        rest = tail.clone()
+        let a = match try inner.find("<a ") { .Ok(i) => i, .Err(_) => continue }
+        let tag_rest = inner[(a + 3u64)..].clone()
+        let tag_end = match try tag_rest.find(">") { .Ok(i) => i, .Err(_) => continue }
+        let tag = tag_rest[0u64..tag_end].clone()
+        let href = link_href(tag)
+        let low_href = blood_search.util.ascii_lower(href.clone())
+        if !low_href.starts_with("http://") && !low_href.starts_with("https://") { continue }
+        let label_part = tag_rest[(tag_end + 1u64)..].clone()
+        let label_end = match try label_part.find("</a>") { .Ok(i) => i, .Err(_) => continue }
+        let title = clean_html_snippet(label_part[0u64..label_end].clone())
+        if title.is_empty() { continue }
+        let snippet = marginalia_html_snippet(tail)
+        out.push(SearchHit {
+            source: "marginalia",
+            title,
+            meta: "marginalia",
+            snippet: clip(snippet, SNIPPET_MAX),
+            urls: [href],
+            popularity: 0u64,
+            is_accepted: false,
+        })
+    }
+}
+
 /// Marginalia public search: personal blogs and small sites, no rankings to game.
 pub fn parse_marginalia(json: str, max: u64, mut out: Vec<SearchHit>) {
     if bot_wall_body(json.clone()) { return }
@@ -2970,9 +3056,11 @@ pub struct UpstreamReply {
 /// the call. Each reply keeps the HTTP status and transport outcome so the breaker only counts
 /// real transport/timeout/429/5xx errors and ignores benign empty or zero-hit 200s.
 pub fn fan_out_replies(upstreams: Vec<Upstream>, ua: str, tmp_dir: str) -> Vec<UpstreamReply>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     std.tasks.par_map(upstreams, |u| {
-        if u.post_body.is_empty() {
+        if u.engine == "marginalia" {
+            marginalia_reply(u.url.clone(), ua.clone(), SEARCH_CONNECT_MS, u.budget_ms)
+        } else if u.post_body.is_empty() {
             curl_get_reply(u.url.clone(), u.accept.clone(), ua.clone(), SEARCH_CONNECT_MS, u.budget_ms)
         } else {
             curl_post_json_budget_reply(
