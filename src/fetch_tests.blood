@@ -896,6 +896,65 @@ test "fetch_smart cache lookup canonicalizes scheme, host case, default port and
     }
 }
 
+test "fetch_smart cache hit restores redirected final_url and wayback metadata" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-fetchmeta")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
+        } {
+            // Redirected fixture: first fetch ends on a different URL than requested.
+            let requested = "https://example.org/old"
+            let redirected = "https://example.org/new"
+            let text = "redirected page body"
+            let first = blood_search.fetch.render_fetch_query(
+                requested, redirected, text, 500u64, 0u64, "", ""
+            )
+            assert first.contains("final_url: ${redirected}")
+            assert !first.contains("wayback_snapshot:")
+            let body = blood_search.fetch.encode_fetch_cache(redirected, "", text)
+            blood_search.cache.put("fetch_smart", requested, body)
+            let cached = blood_search.fetch.fetch_smart_query(requested, 500u64, 0u64, "")
+            assert cached == first
+            assert cached.contains("final_url: ${redirected}")
+            assert !cached.contains("wayback_snapshot:")
+
+            // Wayback fixture: recovery from a dead link keeps wayback_snapshot on repeat.
+            let dead = "https://example.org/gone"
+            let snapshot = "https://web.archive.org/web/2020/https://example.org/gone"
+            let wb_text = "archived page body"
+            let wb_first = blood_search.fetch.render_fetch_query(
+                dead, snapshot, wb_text, 500u64, 0u64, "", snapshot
+            )
+            assert wb_first.contains("final_url: ${snapshot}")
+            assert wb_first.contains("wayback_snapshot: ${snapshot}")
+            let wb_body = blood_search.fetch.encode_fetch_cache(snapshot, snapshot, wb_text)
+            blood_search.cache.put("fetch_smart", dead, wb_body)
+            let wb_cached = blood_search.fetch.fetch_smart_query(dead, 500u64, 0u64, "")
+            assert wb_cached == wb_first
+            assert wb_cached.contains("wayback_snapshot: ${snapshot}")
+            assert blood_search.fetch.cached_passage(dead, "archived page body").contains("archived page body")
+
+            // Legacy plain-text entries still decode: requested URL, no wayback line.
+            let legacy = "https://example.org/legacy"
+            blood_search.cache.put("fetch_smart", legacy, "legacy plain body")
+            let legacy_out = blood_search.fetch.fetch_smart_query(legacy, 500u64, 0u64, "")
+            assert legacy_out.contains("final_url: ${legacy}")
+            assert legacy_out.contains("legacy plain body")
+            assert !legacy_out.contains("wayback_snapshot:")
+
+            // Malformed or tagged-without-text envelopes fall back to the requested URL.
+            let (fallback_final, fallback_wb, raw) = blood_search.fetch.decode_fetch_cache(
+                "{\"fetch_smart_cache\":1,\"text\":\"\"}", legacy
+            )
+            assert fallback_final == legacy
+            assert fallback_wb.is_empty()
+            assert raw == "{\"fetch_smart_cache\":1,\"text\":\"\"}"
+        }
+    }
+}
+
 test "year_of never traps on multi-byte utf8 and only keeps four ascii digits" {
     assert blood_search.fetch.year_of("2024-01-22T18:00:00Z") == "2024"
     assert blood_search.fetch.year_of(" 2007-01-01 ") == "2007"
