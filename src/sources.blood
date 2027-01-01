@@ -568,6 +568,11 @@ pub fn fmhy_url() -> str {
     "https://fmhy.net/single-page.md"
 }
 
+/// Agentic Awesome Skills catalog: the FMHY-like curated library of installable AI agent skills.
+pub fn aas_url() -> str {
+    "https://raw.githubusercontent.com/sickn33/agentic-awesome-skills/main/CATALOG.md"
+}
+
 /// Hacker News comments (Algolia): senior-engineer war stories and rare links in threads.
 pub fn hn_comments_url(q: str, n: u64) -> str {
     let eq = clean_eq(q)
@@ -872,6 +877,7 @@ fn it_upstreams_with(
     ups.push(fast_json_up("unix-se", unix_se_url(eq.clone(), n)))
     ups.push(fast_json_up("archwiki", archwiki_url(eq, n)))
     ups.push(fast_up("man-arch", man_arch_url(rawq.clone()), "text/html"))
+    ups.push(fast_up("aas", aas_url(), "text/markdown"))
     if exa_active(exa_enabled, cache_dir) { ups.push(exa_up_with(spec, exa_key)) }
     ups
 }
@@ -948,6 +954,7 @@ pub fn deep_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("osti", osti_url(rawq.clone(), n), "application/json", budget),
         up("wiby", wiby_url(rawq.clone()), "application/json", budget),
         up("fmhy", fmhy_url(), "text/markdown", budget),
+        up("aas", aas_url(), "text/markdown", budget),
         up("archive-texts", archive_texts_url(rawq.clone(), n), "application/json", budget),
         up("hn-comments", hn_comments_url(rawq.clone(), n), "application/json", budget),
         up("lesswrong", lesswrong_url(rawq.clone()), "text/markdown", budget),
@@ -975,6 +982,7 @@ fn general_upstreams_with(
         ups.push(fast_up("man-arch", man_arch_url(rawq.clone()), "text/html"))
     }
     ups.push(fast_up("fmhy", fmhy_url(), "text/markdown"))
+    ups.push(fast_up("aas", aas_url(), "text/markdown"))
     if exa_active(exa_enabled, cache_dir) { ups.push(exa_up_with(spec, exa_key)) }
     ups
 }
@@ -2217,7 +2225,7 @@ pub fn parse_lesswrong(markdown: str, max: u64, mut out: Vec<blood_search.fetch.
     }
 }
 
-struct FmhyCand {
+struct CorpusCand {
     hit: blood_search.fetch.SearchHit,
     score: u64,
     order: u64,
@@ -2307,7 +2315,7 @@ fn fmhy_heading(raw: str) -> str {
 }
 
 fn fmhy_scan(
-    markdown: str, tokens: Vec<str>, quoted: Vec<str>, threshold: u64, mut cands: Vec<FmhyCand>
+    markdown: str, tokens: Vec<str>, quoted: Vec<str>, threshold: u64, mut cands: Vec<CorpusCand>
 ) {
     let lines = markdown.split("\n")
     let section = ""
@@ -2369,7 +2377,7 @@ fn fmhy_scan(
         if !sub.is_empty() { meta_parts.push(sub.clone()) }
         if !subsub.is_empty() { meta_parts.push(subsub.clone()) }
         meta_parts.push("FMHY".clone())
-        cands.push(FmhyCand {
+        cands.push(CorpusCand {
             hit: blood_search.fetch.SearchHit {
                 source: "fmhy",
                 title,
@@ -2386,22 +2394,9 @@ fn fmhy_scan(
     }
 }
 
-/// FMHY single-page markdown: 17k curated free-resource entries, filtered and scored against the
-/// query locally because the page is a static document, not a search endpoint.
-pub fn parse_fmhy(markdown: str, query: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
-    if blood_search.fetch.bot_wall_body(markdown.clone()) { return }
-    let spec = parse_query_spec(query.trim().clone())
-    let tokens = query_tokens(clean_query_for(spec.clone()))
-    if tokens.is_empty() { return }
-    let threshold = if tokens.len() <= 2u64 { tokens.len() } else { (tokens.len() + 1u64) / 2u64 }
-    let cands: Vec<FmhyCand> = Vec.new()
-    fmhy_scan(markdown.clone(), tokens.clone(), spec.quoted_phrases.clone(), threshold, mut cands)
-    if cands.is_empty() && threshold > 1u64 {
-        cands = Vec.new()
-        fmhy_scan(markdown, tokens.clone(), spec.quoted_phrases, 1u64, mut cands)
-    }
+fn push_corpus_cands(mut cands: Vec<CorpusCand>, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
     if cands.is_empty() { return }
-    cands.sort_unstable_by(|a: FmhyCand, b: FmhyCand| -> std.Ordering {
+    cands.sort_unstable_by(|a: CorpusCand, b: CorpusCand| -> std.Ordering {
         if a.score > b.score { return .Less }
         if a.score < b.score { return .Greater }
         if a.order < b.order { return .Less }
@@ -2413,6 +2408,120 @@ pub fn parse_fmhy(markdown: str, query: str, max: u64, mut out: Vec<blood_search
         if out.len() >= stop_at { break }
         out.push(cands[i].hit.clone())
     }
+}
+
+/// FMHY single-page markdown: 17k curated free-resource entries, filtered and scored against the
+/// query locally because the page is a static document, not a search endpoint.
+pub fn parse_fmhy(markdown: str, query: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    if blood_search.fetch.bot_wall_body(markdown.clone()) { return }
+    let spec = parse_query_spec(query.trim().clone())
+    let tokens = query_tokens(clean_query_for(spec.clone()))
+    if tokens.is_empty() { return }
+    let threshold = if tokens.len() <= 2u64 { tokens.len() } else { (tokens.len() + 1u64) / 2u64 }
+    let cands: Vec<CorpusCand> = Vec.new()
+    fmhy_scan(markdown.clone(), tokens.clone(), spec.quoted_phrases.clone(), threshold, mut cands)
+    if cands.is_empty() && threshold > 1u64 {
+        cands = Vec.new()
+        fmhy_scan(markdown, tokens.clone(), spec.quoted_phrases, 1u64, mut cands)
+    }
+    push_corpus_cands(mut cands, max, mut out)
+}
+
+fn aas_category(raw: str) -> str {
+    let s = raw.trim().clone()
+    while s.starts_with("#") { s = s[1u64..].trim().clone() }
+    match try s.find(" (") {
+        .Ok(i) => s[0u64..i].trim().clone(),
+        .Err(_) => s,
+    }
+}
+
+fn aas_scan(
+    markdown: str, tokens: Vec<str>, quoted: Vec<str>, threshold: u64, mut cands: Vec<CorpusCand>
+) {
+    let lines = markdown.split("\n")
+    let category = ""
+    let order: u64 = 0u64
+    for i in 0..lines.len() {
+        let line = lines[i].trim().clone()
+        if line.starts_with("## ") {
+            category = aas_category(line)
+            continue
+        }
+        if !line.starts_with("| `") { continue }
+        let parts = line.split("|")
+        if parts.len() < 9u64 { continue }
+        let name = parts[1u64].trim().clone().replace("`", "")
+        if name.is_empty() { continue }
+        let desc = parts[2u64].trim().clone()
+        let tech = parts[3u64].trim().clone()
+        let risk = parts[4u64].trim().clone()
+        let source = parts[5u64].trim().clone()
+        let tags = parts[6u64].trim().clone()
+        let triggers = parts[7u64].trim().clone()
+        let title_low = blood_search.util.ascii_lower(name.clone())
+        let hay_low = blood_search.util.ascii_lower("${name} ${desc} ${tech} ${tags} ${triggers} ${category} ${source}")
+        let matches: u64 = 0u64
+        let title_matches: u64 = 0u64
+        for t in 0..tokens.len() {
+            let tok = tokens[t].clone()
+            if token_freq_low(hay_low.clone(), tok.clone()) > 0u64 {
+                matches = matches + 1u64
+                if token_freq_low(title_low.clone(), tok) > 0u64 { title_matches = title_matches + 1u64 }
+            }
+        }
+        if matches < threshold { continue }
+        let score = matches * 100u64 + title_matches * 40u64
+        if matches == tokens.len() { score = score + 120u64 }
+        for q in 0..quoted.len() {
+            let ph = blood_search.util.ascii_lower(quoted[q].trim().clone())
+            if !ph.is_empty() && hay_low.contains(ph) { score = score + 150u64 }
+        }
+        let meta_parts: Vec<str> = Vec.new()
+        if !category.is_empty() { meta_parts.push(category.clone()) }
+        if !risk.is_empty() { meta_parts.push(risk.clone()) }
+        if !tech.is_empty() { meta_parts.push(blood_search.fetch.clip(tech, 60u64)) }
+        meta_parts.push("AAS".clone())
+        let url = "https://aaskills.tech/skill/${name}"
+        cands.push(CorpusCand {
+            hit: blood_search.fetch.SearchHit {
+                source: "aas",
+                title: blood_search.fetch.clip(name, 200u64),
+                meta: blood_search.fetch.meta_line(meta_parts),
+                snippet: blood_search.fetch.clip(desc, blood_search.fetch.SNIPPET_MAX),
+                urls: [url],
+                popularity: 0u64,
+                is_accepted: false,
+            },
+            score,
+            order,
+        })
+        order = order + 1u64
+    }
+}
+
+/// Agentic Awesome Skills catalog: 4k+ installable agent skills with descriptions, technologies,
+/// tags and triggers, filtered locally because CATALOG.md is a static table.
+pub fn parse_aas(markdown: str, query: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    if blood_search.fetch.bot_wall_body(markdown.clone()) { return }
+    let spec = parse_query_spec(query.trim().clone())
+    let all_tokens = query_tokens(clean_query_for(spec.clone()))
+    let tokens: Vec<str> = Vec.new()
+    for i in 0..all_tokens.len() {
+        let t = all_tokens[i].clone()
+        // Every catalog row is a skill, so "skill" adds no signal unless it is the whole query.
+        if (t == "skill" || t == "skills") && all_tokens.len() > 1u64 { continue }
+        tokens.push(t)
+    }
+    if tokens.is_empty() { return }
+    let threshold = if tokens.len() <= 2u64 { tokens.len() } else { (tokens.len() + 1u64) / 2u64 }
+    let cands: Vec<CorpusCand> = Vec.new()
+    aas_scan(markdown.clone(), tokens.clone(), spec.quoted_phrases.clone(), threshold, mut cands)
+    if cands.is_empty() && threshold > 1u64 {
+        cands = Vec.new()
+        aas_scan(markdown, tokens.clone(), spec.quoted_phrases, 1u64, mut cands)
+    }
+    push_corpus_cands(mut cands, max, mut out)
 }
 
 /// One engine name to its parser; an unknown name (a future upstream) is skipped, not a failure.
@@ -2454,6 +2563,7 @@ fn parse_body(engine: str, body: str, query: str, max: u64, mut out: Vec<blood_s
     else if engine == "osti" { parse_osti(body, max, mut out) }
     else if engine == "wiby" { parse_wiby(body, max, mut out) }
     else if engine == "fmhy" { parse_fmhy(body, query, max, mut out) }
+    else if engine == "aas" { parse_aas(body, query, max, mut out) }
 }
 
 /// Parse a fan-out's bodies in request order. Only a missing/errored body (`.None`) marks an engine
@@ -2828,6 +2938,7 @@ pub fn engine_weight(engine: str) -> u64 {
     if engine == "lesswrong" || engine == "mwmbl" { return 19u64 }
     if engine == "wiby" { return 18u64 }
     if engine == "fmhy" { return 22u64 }
+    if engine == "aas" { return 23u64 }
     if engine == "hn-comments" { return 17u64 }
     if engine == "marginalia" { return 15u64 }
     10u64

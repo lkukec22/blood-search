@@ -10,7 +10,7 @@
 
 [![Listed on blood.so](https://blood.so/badges/lkukec22--blood-search.svg)](https://blood.so/project/lkukec22--blood-search/?utm_source=github&utm_medium=badge)
 
-Use it as a **CLI**, a **SearXNG-compatible HTTP server**, or an **MCP server** over 36 free public sources plus Exa's free MCP endpoint. No Python, no Docker, no API keys required.
+Use it as a **CLI**, a **SearXNG-compatible HTTP server**, or an **MCP server** over 37 free public sources plus Exa's free MCP endpoint. No Python, no Docker, no API keys required.
 
 ```sh
 blood-search "raft consensus"
@@ -25,9 +25,10 @@ blood-search mcp
 
 - **Tiny & fast:** One native binary (~4-7 MB RAM while serving, 0% idle CPU, 0.2 ms RAM-cached repeats).
 - **Built for AI agents:** Compact Markdown & JSON snippets (2-6 KB instead of 17-100 KB dumps), native `site:`, `"quoted phrase"` and `-exclude` operators, and `fetch --find` to jump straight to matching sections inside huge docs or PDFs.
-- **36 keyless sources + Exa MCP:** Searches 36 free APIs in parallel (GitHub, StackOverflow, HN and HN comments, Lobsters, Wikipedia, OpenAlex, arXiv, Crossref, EuropePMC, HAL, Zenodo, DataCite, Figshare, DOAJ, OSTI, Open Library, Wiby, FMHY, Internet Archive texts/PDFs, DuckDuckGo Lite, PyPI, Mwmbl, LessWrong, `man.archlinux.org`, `docs.rs`, MDN, etc.) alongside Exa's free public MCP (`https://mcp.exa.ai/mcp`). Every source runs behind a 3-strike half-open circuit breaker so rate-limited or dead upstreams never stall your search.
+- **37 keyless sources + Exa MCP:** Searches 37 free APIs in parallel (GitHub, StackOverflow, HN and HN comments, Lobsters, Wikipedia, OpenAlex, arXiv, Crossref, EuropePMC, HAL, Zenodo, DataCite, Figshare, DOAJ, OSTI, Open Library, Wiby, FMHY, Agentic Awesome Skills, Internet Archive texts/PDFs, DuckDuckGo Lite, PyPI, Mwmbl, LessWrong, `man.archlinux.org`, `docs.rs`, MDN, etc.) alongside Exa's free public MCP (`https://mcp.exa.ai/mcp`). Every source runs behind a 3-strike half-open circuit breaker so rate-limited or dead upstreams never stall your search.
 - **Rare-context escape hatch:** `--cat=rare` (or the `search_rare` MCP tool) fans out over Internet Archive texts, HN comments, HAL theses, Mwmbl small web, LessWrong, Marginalia, Zenodo, DataCite, Figshare, DOAJ, OSTI, Open Library, Wiby and FMHY to escape mid-tail AI slop.
 - **Deep long-tail mode:** `--cat=deep` (or the `search_deep` MCP tool) puts papers, theses, datasets, books, archives and small-web essays in one wave, damps citation/popularity and boosts archival and primary hosts so obscure work can surface.
+- **Agent skills catalog:** The `aas` source searches 4,000+ installable Agentic Awesome Skills entries from its CATALOG.md, with descriptions, technologies, tags and triggers.
 - **Clean ranking & dedup:** Weighted RRF (`k = 20`) + BM25F scoring, English suffix stemming, freshness bonus on tech/AI queries, popularity/official-docs boosts, query-biased sentence snippets, URL canonicalization, near-duplicate clustering (trigram Jaccard), and a 3-per-host cap. SEO-slop and unreliable hosts (content farms, ResearchGate, Academia.edu, Scribd) are downranked.
 - **Two-stage hydration:** Top-K results get their snippets upgraded from the live page (disable with `--no-hydrate` or `BLOOD_SEARCH_NO_HYDRATE=1`).
 - **Dead links recovered:** `fetch` and `fetch_smart` support optional recovery through the Wayback Machine on 404, 410 or empty bodies.
@@ -38,7 +39,7 @@ blood-search mcp
 
 **Requirements:** `curl` (required), `getent` (Linux) or `dscacheutil` (macOS, built-in) for `fetch` DNS checks, and optional `pdftotext` (`poppler-utils`) for PDFs.
 
-**Download prebuilt binary:** Use v0.6.0 or later for the network restrictions described here. Check the downloaded file against `SHA256SUMS.txt` on the release page.
+**Download prebuilt binary:** Use v0.7.0 or later for the network restrictions described here. Check the downloaded file against `SHA256SUMS.txt` on the release page.
 
 ```sh
 # macOS (Apple Silicon)
@@ -85,13 +86,13 @@ See [examples/](examples/) for a runnable CLI tour (`examples/basic_search.sh`) 
 
 | `--cat` | Sources |
 | --- | --- |
-| `general` *(default)* | Wikipedia, DDG Instant, DDG Lite, HN, Lobsters, StackOverflow, GitHub repos & issues, FMHY, `man.archlinux.org` (CLI queries), Exa MCP |
-| `it` | GitHub repos & issues, StackOverflow, Unix SE, ArchWiki, `man.archlinux.org`, PyPI (Python), MDN/npm (web), `docs.rs`/crates.io (Rust), Exa MCP |
+| `general` *(default)* | Wikipedia, DDG Instant, DDG Lite, HN, Lobsters, StackOverflow, GitHub repos & issues, FMHY, Agentic Awesome Skills, `man.archlinux.org` (CLI queries), Exa MCP |
+| `it` | GitHub repos & issues, StackOverflow, Unix SE, ArchWiki, `man.archlinux.org`, PyPI (Python), MDN/npm (web), `docs.rs`/crates.io (Rust), Agentic Awesome Skills, Exa MCP |
 | `science` | OpenAlex, arXiv, Crossref, EuropePMC, Hugging Face Papers, HAL, Zenodo, DataCite, Figshare, DOAJ, OSTI |
 | `blogs` | Hacker News, HN comments, Lobsters, Marginalia, Mwmbl, Exa MCP |
 | `facts` | Wikipedia, Wikidata |
 | `rare` | Internet Archive texts/PDFs, HN comments, HAL, Mwmbl, LessWrong, Marginalia, Zenodo, DataCite, Figshare, Open Library, DOAJ, OSTI, Wiby, FMHY |
-| `deep` | OpenAlex, arXiv, Crossref, EuropePMC, HF Papers, HAL, Zenodo, DataCite, Figshare, Open Library, DOAJ, OSTI, Wiby, FMHY, Internet Archive, HN comments, LessWrong, Marginalia, Mwmbl |
+| `deep` | OpenAlex, arXiv, Crossref, EuropePMC, HF Papers, HAL, Zenodo, DataCite, Figshare, Open Library, DOAJ, OSTI, Wiby, FMHY, Agentic Awesome Skills, Internet Archive, HN comments, LessWrong, Marginalia, Mwmbl |
 
 ### Run as an MCP server
 
@@ -152,7 +153,7 @@ The daemon accepts loopback connections only. Run clients in the same network na
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `BLOOD_SEARCH_EXA` | `1` | Set `0` to disable Exa MCP and use only the 36 keyless sources |
+| `BLOOD_SEARCH_EXA` | `1` | Set `0` to disable Exa MCP and use only the 37 keyless sources |
 | `EXA_API_KEY` / `BLOOD_SEARCH_EXA_KEY` | unset | Optional Exa key for higher limits (sent via a private `0600` curl config, never in URL/argv) |
 | `BLOOD_SEARCH_CACHE_DIR` | `~/.cache/blood-search` | Disk cache and circuit-breaker state require a private directory (mode `0700`). Shared directories are skipped. |
 | `BLOOD_SEARCH_NO_CACHE` | unset | Set `1` to bypass all caches and breakers |
@@ -165,7 +166,7 @@ The daemon accepts loopback connections only. Run clients in the same network na
 | `BLOOD_SEARCH_FETCH_BUDGET_MS` | `12000` | Overall `fetch_smart` wall-clock budget in ms, clamped to 3000-25000 |
 | `BLOOD_SEARCH_SERVE_WORKERS` | `16` | HTTP worker threads (max `32`) |
 | `BLOOD_SEARCH_MCP_WORKERS` | `8` | Concurrent MCP requests, 1-16 (max `16`) |
-| `BLOOD_SEARCH_USER_AGENT` | `blood-search/0.6.0 (...)` | Custom User-Agent header |
+| `BLOOD_SEARCH_USER_AGENT` | `blood-search/0.7.0 (...)` | Custom User-Agent header |
 | `TMPDIR` | `/tmp` | Scratch directory for `fetch` |
 
 ## Tests
@@ -207,7 +208,7 @@ Quality across 24 real queries is tracked with `python3 bench/eval_quality.py --
 ## Limitations
 
 - **Pre-alpha ecosystem:** Blood `0.0.30` is young; APIs and toolchain behavior can change between releases. Pin `toolchain: "0.0.30"` in `package.blood` and re-test upgrades.
-- **Public upstreams, no SLA:** All 36 keyless sources and FxTwitter/oEmbed are third-party free endpoints. They can rate-limit, change shape, or disappear; circuit breakers and Wayback fallback reduce impact but cannot guarantee coverage.
+- **Public upstreams, no SLA:** All 37 keyless sources and FxTwitter/oEmbed are third-party free endpoints. They can rate-limit, change shape, or disappear; circuit breakers and Wayback fallback reduce impact but cannot guarantee coverage.
 - **Exa free tier:** Exa MCP is rate-limited without a key and automatically cools down for 60 s, falling back to the keyless sources.
 - **Cold latency:** Parallel fan-out is slower cold than a local SearXNG cache (see Benchmarks); repeated queries hit the 0.2 ms cache and hydration can be disabled with `--no-hydrate`.
 - **X/Twitter scope:** Only public status URLs are supported (no profiles, timelines, search, DMs, or protected accounts). Output depends on FxTwitter or oEmbed availability and omits media bytes.

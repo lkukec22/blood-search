@@ -90,7 +90,7 @@ test "the usage text documents every subcommand and every setting" {
     assert text.contains("Exa MCP")
     assert text.contains("https://mcp.exa.ai/mcp")
     assert text.contains("60 s rate-limit circuit breaker")
-    assert text.contains("36 keyless sources")
+    assert text.contains("37 keyless sources")
     assert text.contains("TMPDIR")
     assert text.contains(blood_search.VERSION)
 }
@@ -182,7 +182,7 @@ test "MCP returns JSON-RPC error codes and negotiates the protocol version" {
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#
         ) ?? ""
         assert init.contains("\"protocolVersion\":\"2025-03-26\"")
-        assert init.contains("\"version\":\"0.6.0\"")
+        assert init.contains("\"version\":\"0.7.0\"")
         let init_old = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#
         ) ?? ""

@@ -251,7 +251,7 @@ test "categories route to their own engine sets" {
             // A language-neutral query gets the full it fan-out, including both web and Rust sources
             // plus the default-on Exa MCP neural web upstream.
             let it = blood_search.sources.upstreams_for("it", "raft", 8u64)
-            assert it.len() == 11u64
+            assert it.len() == 12u64
             assert it[0u64].engine == "github-repos"
             assert it[1u64].engine == "github-issues"
             assert it[2u64].engine == "stackoverflow"
@@ -262,10 +262,11 @@ test "categories route to their own engine sets" {
             assert it[7u64].engine == "unix-se"
             assert it[8u64].engine == "archwiki"
             assert it[9u64].engine == "man-arch"
-            assert it[10u64].engine == "exa"
-            assert it[10u64].url == "https://mcp.exa.ai/mcp"
-            assert it[10u64].post_body.contains("web_search_exa")
-            assert it[10u64].budget_ms == 2500u64
+            assert it[10u64].engine == "aas"
+            assert it[11u64].engine == "exa"
+            assert it[11u64].url == "https://mcp.exa.ai/mcp"
+            assert it[11u64].post_body.contains("web_search_exa")
+            assert it[11u64].budget_ms == 2500u64
             assert it[0u64].budget_ms == blood_search.fetch.FAST_SEARCH_MAX_MS
             assert blood_search.sources.timeout_s_for("it") == 3u64
 
@@ -275,7 +276,7 @@ test "categories route to their own engine sets" {
             // web-platform pages, so it answered off-topic queries with `Django/Deployment`-style noise)
             // and Wiby is gone (its 1990s Windows/qmail tail drowned out real answers).
             let general = blood_search.sources.upstreams_for("", "raft", 8u64)
-            assert general.len() == 10u64
+            assert general.len() == 11u64
             assert general[0u64].engine == "hn"
             assert general[1u64].engine == "lobsters"
             assert general[2u64].engine == "github-repos"
@@ -286,7 +287,8 @@ test "categories route to their own engine sets" {
             assert general[7u64].engine == "ddg-lite"
             assert general[8u64].engine == "fmhy"
             assert general[8u64].url == "https://fmhy.net/single-page.md"
-            assert general[9u64].engine == "exa"
+            assert general[9u64].engine == "aas"
+            assert general[10u64].engine == "exa"
             for i in 0..general.len() {
                 assert general[i].engine != "crossref"
                 assert general[i].engine != "mdn"
@@ -337,7 +339,7 @@ test "categories route to their own engine sets" {
 
             // Deep long-tail wave: papers + archives + datasets + books + small-web essays.
             let deep = blood_search.sources.upstreams_for("deep", "raft", 8u64)
-            assert deep.len() == 19u64
+            assert deep.len() == 20u64
             assert deep[0u64].engine == "openalex"
             assert deep[5u64].engine == "hal"
             assert deep[6u64].engine == "zenodo"
@@ -348,8 +350,9 @@ test "categories route to their own engine sets" {
             assert deep[11u64].engine == "osti"
             assert deep[12u64].engine == "wiby"
             assert deep[13u64].engine == "fmhy"
-            assert deep[14u64].engine == "archive-texts"
-            assert deep[18u64].engine == "mwmbl"
+            assert deep[14u64].engine == "aas"
+            assert deep[15u64].engine == "archive-texts"
+            assert deep[19u64].engine == "mwmbl"
             assert blood_search.sources.timeout_s_for("deep") == 4u64
         }
     }
@@ -2424,6 +2427,55 @@ test "fmhy parser extracts curated entries, filters by query and keeps section m
     assert none.is_empty()
 }
 
+const AAS_MD: str = r#"
+# Skill Catalog
+
+Total skills: 3
+
+## ai-agents (2)
+
+| Skill | Description | Technologies | Risk | Source | Tags | Triggers |
+| --- | --- | --- | --- | --- | --- | --- |
+| `agent-orchestrator` | Coordinate multiple coding agents with shared plans and handoffs. | Claude Code, Codex, MCP | safe | self | agents, orchestration, mcp | coordinate, agents, handoffs |
+| `react-best-practices` | Review React components for hooks and render performance. | React, TypeScript | safe | vercel-labs | react, performance | hooks, render |
+
+## pdf (1)
+
+| Skill | Description | Technologies | Risk | Source | Tags | Triggers |
+| --- | --- | --- | --- | --- | --- | --- |
+| `pdf-extract` | Extract text and tables from PDF files. | Python, pypdf | safe | self | pdf, extraction | pdf, tables |
+"#
+
+test "aas parser extracts agent skills, filters by query and links to the hosted skill page" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_aas(AAS_MD, "agent orchestration", 8u64, mut hits)
+    assert hits.len() == 1u64
+    assert hits[0u64].source == "aas"
+    assert hits[0u64].title == "agent-orchestrator"
+    assert hits[0u64].urls[0u64] == "https://aaskills.tech/skill/agent-orchestrator"
+    assert hits[0u64].meta.contains("ai-agents")
+    assert hits[0u64].meta.contains("safe")
+    assert hits[0u64].meta.contains("AAS")
+    assert hits[0u64].snippet.contains("Coordinate multiple coding agents")
+
+    let pdf: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_aas(AAS_MD, "pdf extraction skill", 8u64, mut pdf)
+    assert pdf.len() == 1u64
+    assert pdf[0u64].title == "pdf-extract"
+    assert pdf[0u64].meta.contains("pdf")
+
+    let react: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_aas(AAS_MD, "react hooks", 8u64, mut react)
+    assert react.len() == 1u64
+    assert react[0u64].title == "react-best-practices"
+
+    let none: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_aas(AAS_MD, "quantum chromodynamics", 8u64, mut none)
+    assert none.is_empty()
+    blood_search.sources.parse_aas("", "agent", 8u64, mut none)
+    assert none.is_empty()
+}
+
 test "deep and rare ranking boosts archives without popularity burying them" {
     provide { std.sys.Clock.Fixed } {
         let obscure = blood_search.fetch.SearchHit {
@@ -2473,6 +2525,7 @@ test "rare source URLs hit the documented zero-key endpoints" {
     assert blood_search.sources.wiby_url("raft consensus")
         == "https://wiby.me/json/?q=raft%20consensus"
     assert blood_search.sources.fmhy_url() == "https://fmhy.net/single-page.md"
+    assert blood_search.sources.aas_url() == "https://raw.githubusercontent.com/sickn33/agentic-awesome-skills/main/CATALOG.md"
 }
 
 test "Gwern unreliable hosts are penalised in slop scoring" {
