@@ -540,8 +540,14 @@ pub fn authority_of(rest: str) -> str {
 /// a page of links.
 pub fn is_http_url(raw: str) -> bool {
     let Some(rest) = strip_scheme(raw.clone()) else { return false }
-    // A space or tab anywhere means this was never a URL, only prose that looked like one.
-    if rest.contains(" ") || rest.contains("\t") { return false }
+    // A space or any control byte anywhere after the scheme means this was never a URL, only
+    // prose or an injected newline that looked like one.
+    if rest.contains(" ") { return false }
+    let rb = std.bytes.of_str(rest.clone())
+    for i in 0..rb.len() {
+        let b = rb[i]
+        if b < 32u8 || b == 127u8 { return false }
+    }
     let host = authority_of(rest)
     if host.is_empty() || !host.contains(".") { return false }
     if host.starts_with(".") || host.ends_with(".") { return false }
@@ -2924,7 +2930,11 @@ pub fn render_hits(tool: str, query: str, hits: Vec<SearchHit>, notes: Vec<str>)
         } else {
             lines.push("${head} - ${snippet}")
         }
-        if !h.urls.is_empty() { lines.push("   ${std.text.join(h.urls, " ")}") }
+        if !h.urls.is_empty() {
+            let safe_urls: Vec<str> = Vec.new()
+            for u in 0..h.urls.len() { safe_urls.push(sanitize_text(h.urls[u].clone())) }
+            lines.push("   ${std.text.join(safe_urls, " ")}")
+        }
     }
     std.text.join(lines, "\n")
 }
