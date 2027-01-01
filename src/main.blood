@@ -239,7 +239,10 @@ pub fn curl_in_path(path_env: str) -> bool needs { std.sys.Fs } {
         let dir = dirs[i].clone()
         let base = if dir.is_empty() { "." } else { dir }
         let candidate = "${base}/curl"
-        let found = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+        let found = try {
+            let info = std.sys.Fs.stat(candidate)?
+            info.kind is .File && (info.mode & 73u16) != 0u16
+        } catch { std.sys.IoError { .. } => false }
         if found { return true }
     }
     false
