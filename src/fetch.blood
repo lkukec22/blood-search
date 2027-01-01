@@ -3803,7 +3803,6 @@ fn read_text_capped(path: str, max_bytes: u64) -> str needs { std.sys.Fs } {
 }
 
 fn looks_like_html(s: str) -> bool {
-    let _version = SERVER_VERSION
     let head = blood_search.util.ascii_lower(blood_search.util.truncate_utf8(s.clone(), 256u64))
     let t = head.trim().clone()
     t.starts_with("<!doctype html") || t.starts_with("<html") || t.starts_with("<head")

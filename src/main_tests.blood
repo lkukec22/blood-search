@@ -690,3 +690,22 @@ test "README docs match package.blood and code defaults" {
         assert readme.contains("BLOOD_SEARCH_MCP_WORKERS")
     }
 }
+
+test "release version constants match package.blood" {
+    provide { std.sys.Host } {
+        let pkg_opt: Option<str> = try std.sys.Fs.read_text("package.blood")
+        let assert .Some(pkg) = pkg_opt
+        let v = ""
+        for line in pkg.split("\n") {
+            let t = line.trim()
+            if t.starts_with("version:") {
+                let parts = t.split("\"")
+                if parts.len() >= 2u64 { v = parts[1u64].clone() }
+            }
+        }
+        assert !v.is_empty()
+        assert blood_search.VERSION == v
+        assert blood_search.fetch.SERVER_VERSION == blood_search.VERSION
+        assert blood_search.fetch.DEFAULT_USER_AGENT.starts_with("blood-search/${blood_search.VERSION} ")
+    }
+}

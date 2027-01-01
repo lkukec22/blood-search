@@ -744,7 +744,7 @@ pub fn listen_options() -> std.sys.ListenOptions {
     std.sys.ListenOptions { reuse_addr: true, reuse_port: true, backlog: 128i32, v6_only: .None }
 }
 
-/// `BLOOD_SEARCH_SERVE_WORKERS` (default 8) bounds concurrent connections.
+/// `BLOOD_SEARCH_SERVE_WORKERS` (default 16) bounds concurrent connections.
 fn worker_count() -> u64 needs { std.sys.Env } {
     let raw = blood_search.util.env_or("BLOOD_SEARCH_SERVE_WORKERS", "${DEFAULT_WORKERS}")
     let n = std.num.parse_u64(raw) ?? DEFAULT_WORKERS
