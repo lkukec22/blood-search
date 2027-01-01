@@ -49,7 +49,7 @@ curl -fsSL "https://github.com/lkukec22/blood-search/releases/latest/download/bl
 chmod +x ~/.local/bin/blood-search
 ```
 
-Or build from source with the [Blood toolchain](https://github.com/anomalyco/blood) `0.0.26` (zero package dependencies, pinned in `package.blood`):
+Or build from source with the [Blood toolchain](https://github.com/anomalyco/blood) `0.0.28` (zero package dependencies, pinned in `package.blood`):
 
 ```sh
 blood check && blood test && blood build -o blood-search
@@ -157,8 +157,10 @@ The daemon accepts loopback connections only. Run clients in the same network na
 | `BLOOD_SEARCH_FIRECRAWL_URL` | unset | Local scraper at `http://127.0.0.1:PORT` |
 | `BLOOD_SEARCH_TRUST_FIRECRAWL` | unset | Set to `1` only for an isolated local scraper that enforces its own DNS and redirect policy. |
 | `BLOOD_SEARCH_WAYBACK` | unset | Set to `1` to send failed public URLs to archive.org. URLs with queries or fragments skip both services. |
-| `BLOOD_SEARCH_SERVE_WORKERS` | `8` | HTTP worker threads (max `32`) |
-| `BLOOD_SEARCH_USER_AGENT` | `blood-search/0.2 (...)` | Custom User-Agent header |
+| `BLOOD_SEARCH_FETCH_BUDGET_MS` | `12000` | Overall `fetch_smart` wall-clock budget in ms, clamped to 3000-25000 |
+| `BLOOD_SEARCH_SERVE_WORKERS` | `16` | HTTP worker threads (max `32`) |
+| `BLOOD_SEARCH_MCP_WORKERS` | `8` | Concurrent MCP requests, 1-16 (max `16`) |
+| `BLOOD_SEARCH_USER_AGENT` | `blood-search/0.3.2 (...)` | Custom User-Agent header |
 | `TMPDIR` | `/tmp` | Scratch directory for `fetch` |
 
 ## Tests
@@ -199,7 +201,7 @@ Quality across 24 real queries is tracked with `python3 bench/eval_quality.py --
 
 ## Limitations
 
-- **Pre-alpha ecosystem:** Blood `0.0.26` is young; APIs and toolchain behavior can change between releases. Pin `toolchain: "0.0.26"` in `package.blood` and re-test upgrades.
+- **Pre-alpha ecosystem:** Blood `0.0.28` is young; APIs and toolchain behavior can change between releases. Pin `toolchain: "0.0.28"` in `package.blood` and re-test upgrades.
 - **Public upstreams, no SLA:** All 28 keyless sources and FxTwitter/oEmbed are third-party free endpoints. They can rate-limit, change shape, or disappear; circuit breakers and Wayback fallback reduce impact but cannot guarantee coverage.
 - **Exa free tier:** Exa MCP is rate-limited without a key and automatically cools down for 60 s, falling back to the keyless sources.
 - **Cold latency:** Parallel fan-out is slower cold than a local SearXNG cache (see Benchmarks); repeated queries hit the 0.2 ms cache and hydration can be disabled with `--no-hydrate`.

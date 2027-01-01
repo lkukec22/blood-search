@@ -9,6 +9,6 @@ blood build -o blood-search
 ./examples/basic_search.sh
 ```
 
-Blood 0.0.26 compiles only the `src/` folder declared in `package.blood`, so this `examples/`
+Blood 0.0.28 compiles only the `src/` folder declared in `package.blood`, so this `examples/`
 folder holds a shell usage example rather than a second program inside the library package.
 Publishing a separate runnable Blood program is best done as its own workspace member.
