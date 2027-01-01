@@ -33,12 +33,14 @@ pub struct Request {
 }
 
 /// One response, rendered by `render`. `content_length` < 0 means `body.len()`.
+/// `omit_content_length` drops the header entirely (a HEAD response whose GET body length is unknown).
 pub struct Response {
     pub status: u16,
     pub content_type: str,
     pub body: str,
     pub allow: str = "",
     pub content_length: i64 = -1i64,
+    pub omit_content_length: bool = false,
 }
 
 /// Everything a connection handler needs. `canned_json` is a test seam: when it is set, /search
@@ -173,9 +175,9 @@ fn parse_ipv4_host(host: str) -> Option<(u64, u64, u64, u64)> {
     .Some((vals[0u64], vals[1u64], vals[2u64], vals[3u64]))
 }
 
-/// DNS-rebinding guard: absent Host is fine (direct router tests); a present Host must be
-/// localhost, [::1] or a loopback IPv4 literal, with an optional
-/// valid port.
+/// DNS-rebinding guard: a present Host must be localhost, [::1] or a loopback IPv4 literal,
+/// with an optional valid port. An empty value returns true so direct router tests can call
+/// `route` without a Host; `parse_request` rejects every real HTTP request that omits Host.
 pub fn host_allowed(host_header: str) -> bool {
     let raw = host_header.trim().clone()
     if raw.is_empty() { return true }
@@ -341,9 +343,14 @@ fn status_text(status: u16) -> str {
 /// A complete HTTP/1.1 response. `Connection: close` keeps every exchange to one read and one
 /// write: no keep-alive state, no idle sockets, nothing to time out.
 pub fn render(res: Response) -> str {
-    let cl = if res.content_length >= 0i64 { res.content_length.to_u64() } else { res.body.len() }
+    let cl_line = if res.omit_content_length {
+        ""
+    } else {
+        let cl = if res.content_length >= 0i64 { res.content_length.to_u64() } else { res.body.len() }
+        "Content-Length: ${cl}\r\n"
+    }
     let allow_line = if res.allow.is_empty() { "" } else { "Allow: ${res.allow}\r\n" }
-    "HTTP/1.1 ${res.status} ${status_text(res.status)}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${cl}\r\n${allow_line}X-Content-Type-Options: nosniff\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n${res.body}"
+    "HTTP/1.1 ${res.status} ${status_text(res.status)}\r\nContent-Type: ${res.content_type}\r\n${cl_line}${allow_line}X-Content-Type-Options: nosniff\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n${res.body}"
 }
 
 fn json_response(status: u16, move body: str) -> Response {
@@ -518,6 +525,7 @@ fn finish_head(res: Response, method: str) -> Response {
         body: "",
         allow: res.allow.clone(),
         content_length: len,
+        omit_content_length: res.omit_content_length,
     }
 }
 
@@ -549,7 +557,14 @@ pub fn route(
     }
     if req.method == "HEAD" {
         // HEAD validates the request but must not trigger an upstream fan-out for a body nobody reads.
-        return finish_head(json_response(200u16, ""), req.method)
+        // The GET body length is unknown without that fan-out, so omit Content-Length instead of
+        // claiming 0 (which would contradict GET).
+        return finish_head(Response {
+            status: 200u16,
+            content_type: "application/json",
+            body: "",
+            omit_content_length: true,
+        }, req.method)
     }
     let cats = query_param(req.query.clone(), "categories") ?? (query_param(req.query.clone(), "category") ?? "general")
     let limit = query_param(req.query.clone(), "limit") ?? ""

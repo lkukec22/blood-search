@@ -409,7 +409,7 @@ test "live HTTP rejects long URIs with 414, HEAD sends no body and bad hosts get
             return
         }
         let spawned = std.sys.Thread.spawn(
-            move ServerArg { fd: move listener, canned: CANNED.clone(), max_conns: 4u64 },
+            move ServerArg { fd: move listener, canned: CANNED.clone(), max_conns: 5u64 },
             std.sys.Thread.Options {},
             serve_two,
         )
@@ -427,6 +427,12 @@ test "live HTTP rejects long URIs with 414, HEAD sends no body and bad hosts get
         assert head.contains("Content-Length: 3\r\n")
         assert head.ends_with("\r\n\r\n")
         assert !head.contains("ok\n")
+
+        let head_search = send_raw(port, "HEAD /search?format=json&q=raft HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        assert head_search.starts_with("HTTP/1.1 200 OK\r\n")
+        assert head_search.contains("Content-Type: application/json\r\n")
+        assert !head_search.contains("Content-Length:")
+        assert head_search.ends_with("\r\n\r\n")
 
         let post = send_raw(port, "POST /search?q=raft HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         assert post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
@@ -648,10 +654,17 @@ test "HEAD /search validates q but never fans out" {
         )
         assert head.status == 200u16
         assert head.body == ""
-        assert head.content_length == 0i64
         let rendered = blood_search.serve.render(head)
-        assert rendered.contains("Content-Length: 0\r\n")
+        assert rendered.starts_with("HTTP/1.1 200 OK\r\n")
+        assert rendered.contains("Content-Type: application/json\r\n")
+        assert rendered.contains("Connection: close\r\n")
+        // HEAD /search never fans out, so the GET body length is unknown: omit Content-Length
+        // instead of claiming a misleading 0 while GET returns a JSON body.
+        assert !rendered.contains("Content-Length:")
         assert rendered.ends_with("\r\n\r\n")
+        // Validation errors happen before the fan-out, so their real GET length is still reported.
+        assert missing.body == ""
+        assert blood_search.serve.render(missing).contains("Content-Length: 25\r\n")
     }
 }
 
