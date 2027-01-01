@@ -1393,6 +1393,58 @@ test "breaker only counts transport, timeout, 429 and 5xx failures" {
     assert !blood_search.sources.breaker_failure_relevant(404u64, false)
 }
 
+test "bot-walled 200 clears half-open probe while 503 records a failure" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-breaker-botwall")?
+        defer root.close()?
+        let dir = root.path()
+        let now = 1_000_000u64
+        // Pure decision: a non-relevant 200 bot wall resolves to clear; 503 records failure.
+        assert blood_search.sources.breaker_decision(
+            "crossref", true, 200u64, false, .Some("Making sure you're not a bot!")
+        ) == "clear"
+        assert blood_search.sources.breaker_decision(
+            "crossref", true, 503u64, false, .None
+        ) == "failure"
+        assert blood_search.sources.breaker_decision(
+            "crossref", false, 200u64, false, .Some("[]")
+        ) == "clear"
+        assert blood_search.sources.breaker_decision(
+            "exa", true, 200u64, false, .Some("rate limit exceeded")
+        ) == "cooldown"
+
+        // Half-open probe on crossref: a bot-walled 200 must clear the in-flight probe.
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        blood_search.cache.breaker_record_failure(dir.clone(), "crossref", now, false)
+        let probe_at = now + 16u64
+        assert blood_search.cache.breaker_allow(dir.clone(), "crossref", probe_at)
+        assert blood_search.cache.breaker_open(dir.clone(), "crossref", probe_at)
+        blood_search.sources.apply_breaker_decision(
+            dir.clone(), "crossref", true, 200u64, false, .Some("Wait for a moment..."), probe_at
+        )
+        assert !blood_search.cache.breaker_open(dir.clone(), "crossref", probe_at)
+        let (_, strikes_after, probe_after) = blood_search.cache.breaker_state_full(dir.clone(), "crossref")
+        assert strikes_after == 0u64
+        assert probe_after == 0u64
+        assert blood_search.cache.breaker_allow(dir.clone(), "crossref", probe_at)
+
+        // Half-open probe on wikipedia: a 503 must record another failure and stay open.
+        blood_search.cache.breaker_record_failure(dir.clone(), "wikipedia", now, false)
+        blood_search.cache.breaker_record_failure(dir.clone(), "wikipedia", now, false)
+        blood_search.cache.breaker_record_failure(dir.clone(), "wikipedia", now, false)
+        assert blood_search.cache.breaker_allow(dir.clone(), "wikipedia", probe_at)
+        blood_search.sources.apply_breaker_decision(
+            dir.clone(), "wikipedia", true, 503u64, false, .None, probe_at
+        )
+        let (until_err, strikes_err, probe_err) = blood_search.cache.breaker_state_full(dir.clone(), "wikipedia")
+        assert strikes_err == 4u64
+        assert probe_err == 0u64
+        assert until_err == probe_at + 30u64
+        assert blood_search.cache.breaker_open(dir.clone(), "wikipedia", probe_at + 1u64)
+    }
+}
+
 test "filter_suspended admits one half-open probe and suspends peers" {
     provide { std.sys.Host } {
         let root = std.r#test.TempDir.with_prefix("blood-breaker-halfopen")?
