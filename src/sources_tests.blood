@@ -1338,6 +1338,32 @@ test "Exa upstream is default-on, disableable, key-aware and skipped during cool
     }
 }
 
+test "Exa body rate limit detection uses structured error fields" {
+    // A genuine result whose snippet/title mentions 429 must never start a cooldown.
+    let result_429 = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Title: HTTP 429 Too Many Requests\nURL: https://example.org/429\nText: Rate limit headers and retry semantics."}]}}"#
+    assert !blood_search.sources.exa_body_rate_limited(.Some(result_429))
+    let flat_429 = r#"{"results":[{"title":"HTTP 429 Too Many Requests","url":"https://example.org/429","snippet":"429"}]}"#
+    assert !blood_search.sources.exa_body_rate_limited(.Some(flat_429))
+
+    // JSON-RPC / API errors carrying a rate limit message are limited.
+    let error_message = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Rate limit exceeded"}}"#
+    assert blood_search.sources.exa_body_rate_limited(.Some(error_message))
+    let signin = r#"{"message":"Sign in to a free Exa account to continue"}"#
+    assert blood_search.sources.exa_body_rate_limited(.Some(signin))
+
+    // A structured 429 status on an error or result-less reply is limited.
+    let error_status = r#"{"error":"Too Many Requests","status":429}"#
+    assert blood_search.sources.exa_body_rate_limited(.Some(error_status))
+    let status_only = r#"{"status":429}"#
+    assert blood_search.sources.exa_body_rate_limited(.Some(status_only))
+
+    // Non-JSON bodies keep the textual fallback.
+    assert blood_search.sources.exa_body_rate_limited(.Some("Too Many Requests: slow down"))
+    assert blood_search.sources.exa_body_rate_limited(.Some("Sign in to a free Exa account to continue"))
+    assert !blood_search.sources.exa_body_rate_limited(.Some("upstream returned malformed body"))
+    assert !blood_search.sources.exa_body_rate_limited(.None)
+}
+
 // ---------------------------------------------------------------- SOTA ranking, breaker & operators
 
 test "weighted RRF k=20 sums across engines and BM25F ranks fields, saturation and anchor coverage" {
