@@ -70,8 +70,8 @@ const SLOP_PENALTY: u64 = 300u64
 /// Primary docs, RFCs, papers and code repos get an explicit authority boost.
 const PRIMARY_SOURCE_BOOST: u64 = 200u64
 /// Freshness bonus for recent results on tech/AI queries.
-const FRESH_2026_BOOST: u64 = 35u64
-const FRESH_2025_BOOST: u64 = 20u64
+const FRESH_CURRENT_BOOST: u64 = 35u64
+const FRESH_PREVIOUS_BOOST: u64 = 20u64
 /// Trigram Jaccard threshold (percent) for collapsing near-duplicate results.
 const NEAR_DUP_JACCARD_PCT: u64 = 78u64
 
@@ -2575,14 +2575,40 @@ fn tech_ai_query(low: str) -> bool {
     ])
 }
 
-/// Freshness bonus: 2026 results +35, 2025 results +20, only on tech/AI queries.
-pub fn freshness_boost(query: str, meta: str, title: str, content: str) -> u64 {
+/// The boosted year strings for a current year: `(current, previous)`.
+pub fn boosted_years(year: u64) -> (str, str) {
+    if year == 0u64 { return ("0", "") }
+    ("${year}", "${year - 1u64}")
+}
+
+/// UTC calendar year for an epoch-seconds timestamp.
+pub fn year_from_epoch_s(now_s: u64) -> u64 {
+    let date = std.time.civil_from_days((now_s / 86400u64).to_i64())
+    date.year.to_i64().to_u64()
+}
+
+fn current_year() -> u64 needs { std.sys.Clock } {
+    year_from_epoch_s(blood_search.util.now_epoch_s())
+}
+
+/// Freshness bonus with an explicit current year: current year +35, previous year +20,
+/// only on tech/AI queries.
+pub fn freshness_boost_for_year(
+    query: str, meta: str, title: str, content: str, year: u64
+) -> u64 {
     let low_q = blood_search.util.ascii_lower(query)
     if !tech_ai_query(low_q) { return 0u64 }
     let hay = blood_search.util.ascii_lower("${meta} ${title} ${content}")
-    if contains_word_token(hay.clone(), "2026") { return FRESH_2026_BOOST }
-    if contains_word_token(hay, "2025") { return FRESH_2025_BOOST }
+    let (current, previous) = boosted_years(year)
+    if contains_word_token(hay.clone(), current) { return FRESH_CURRENT_BOOST }
+    if contains_word_token(hay, previous) { return FRESH_PREVIOUS_BOOST }
     0u64
+}
+
+/// Freshness bonus: current-year results +35, previous-year results +20, only on tech/AI queries.
+pub fn freshness_boost(query: str, meta: str, title: str, content: str) -> u64
+    needs { std.sys.Clock } {
+    freshness_boost_for_year(query, meta, title, content, current_year())
 }
 
 fn last_open_paren(s: str) -> Option<u64> {
@@ -2629,7 +2655,7 @@ fn exact_stem_boost(query: str, hit: blood_search.fetch.SearchHit) -> u64 {
 fn base_score(
     tokens: Vec<str>, query: str, quoted: Vec<str>, hit: blood_search.fetch.SearchHit,
     canon: str, pos: u64
-) -> u64 {
+) -> u64 needs { std.sys.Clock } {
     let content = content_of(hit.snippet.clone(), hit.meta.clone())
     let raw_base = rrf_score(hit.source.clone(), pos)
         + pop_boost(hit.popularity) * POP_SCALE
@@ -3082,7 +3108,8 @@ fn hit_paper_keys(canon_urls: Vec<str>, title: str, engine: str) -> Vec<str> {
     keys
 }
 
-pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category: str) -> Vec<Merged> {
+pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category: str) -> Vec<Merged>
+    needs { std.sys.Clock } {
     let spec = parse_query_spec(query.clone())
     let tokens = query_tokens(clean_query_for(spec.clone()))
     let acc = new_merge_acc()
@@ -3372,7 +3399,7 @@ struct PreparedRows {
 
 fn prepare_rows(
     query: str, hits: Vec<blood_search.fetch.SearchHit>, category: str, limit: u64
-) -> PreparedRows {
+) -> PreparedRows needs { std.sys.Clock } {
     let spec = parse_query_spec(query.clone())
     let cat = normalize_category(category)
     let n = clamp_wire_limit(limit)
@@ -3393,7 +3420,7 @@ pub fn render_wire_json_with(
     limit: u64,
     compact: bool,
     unresponsive: Vec<str>,
-) -> str {
+) -> str needs { std.sys.Clock } {
     let prep = prepare_rows(query.clone(), hits, category, limit)
     render_picked_json(query, prep.picked, compact, unresponsive, prep.relax_note, prep.tokens)
 }
@@ -3407,7 +3434,7 @@ pub fn render_wire_json_hydrated(
     compact: bool,
     unresponsive: Vec<str>,
     ua: str,
-) -> str needs { std.sys.Process, std.tasks.Tasks } {
+) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let prep = prepare_rows(query.clone(), hits, category, limit)
     let hydrated = hydrate_rows(prep.picked, prep.tokens.clone(), ua)
     render_picked_json(query, hydrated, compact, unresponsive, prep.relax_note, prep.tokens)
