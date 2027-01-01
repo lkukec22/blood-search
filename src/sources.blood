@@ -2031,7 +2031,7 @@ fn run_upstreams(
                 body: .None, status: 0u64, transport_failed: true,
             }
             apply_breaker_decision(
-                cache_dir.clone(),
+                cache_dir,
                 engine,
                 failed.contains(active[i].engine.clone()),
                 reply.status,

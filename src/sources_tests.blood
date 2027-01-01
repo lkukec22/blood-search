@@ -960,7 +960,7 @@ test "search_tool_hydrate keys and serves thin and hydrated entries separately" 
             let engines = ["hn", "lobsters", "github-repos", "github-issues", "stackoverflow",
                 "wikipedia", "ddg-instant", "ddg-lite", "man-arch"]
             for i in 0..engines.len() {
-                blood_search.cache.breaker_record_failure(dir.clone(), engines[i], now, true)
+                blood_search.cache.breaker_record_failure(dir, engines[i], now, true)
             }
             let hydrated = blood_search.sources.search_tool_hydrate("search_web", "raft", 5u64, "general", true)
             assert !hydrated.contains("thin-body")

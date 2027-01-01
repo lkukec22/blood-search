@@ -49,7 +49,7 @@ curl -fsSL "https://github.com/lkukec22/blood-search/releases/latest/download/bl
 chmod +x ~/.local/bin/blood-search
 ```
 
-Or build from source with the [Blood toolchain](https://github.com/anomalyco/blood) `0.0.28` (zero package dependencies, pinned in `package.blood`):
+Or build from source with the [Blood toolchain](https://github.com/anomalyco/blood) `0.0.30` (zero package dependencies, pinned in `package.blood`):
 
 ```sh
 blood check && blood test && blood build -o blood-search
@@ -203,7 +203,7 @@ Quality across 24 real queries is tracked with `python3 bench/eval_quality.py --
 
 ## Limitations
 
-- **Pre-alpha ecosystem:** Blood `0.0.28` is young; APIs and toolchain behavior can change between releases. Pin `toolchain: "0.0.28"` in `package.blood` and re-test upgrades.
+- **Pre-alpha ecosystem:** Blood `0.0.30` is young; APIs and toolchain behavior can change between releases. Pin `toolchain: "0.0.30"` in `package.blood` and re-test upgrades.
 - **Public upstreams, no SLA:** All 28 keyless sources and FxTwitter/oEmbed are third-party free endpoints. They can rate-limit, change shape, or disappear; circuit breakers and Wayback fallback reduce impact but cannot guarantee coverage.
 - **Exa free tier:** Exa MCP is rate-limited without a key and automatically cools down for 60 s, falling back to the keyless sources.
 - **Cold latency:** Parallel fan-out is slower cold than a local SearXNG cache (see Benchmarks); repeated queries hit the 0.2 ms cache and hydration can be disabled with `--no-hydrate`.

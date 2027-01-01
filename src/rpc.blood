@@ -630,10 +630,12 @@ pub fn handle_rpc_line_with(
     if line == LINE_INVALID_UTF8_MARKER {
         return .Some(rpc_error_code("null", -32700i64, "Parse error: invalid UTF-8 in input line"))
     }
-    let .Ok(parsed_msg) = try std.json.Value.parse(trimmed) else {
-        return .Some(rpc_error_code("null", -32700i64, "Parse error: malformed JSON"))
+    let Some(call) = parse_rpc_line(line) else {
+        let .Ok(_) = try std.json.Value.parse(trimmed) else {
+            return .Some(rpc_error_code("null", -32700i64, "Parse error: malformed JSON"))
+        }
+        return .None
     }
-    let Some(call) = rpc_call_from_value(parsed_msg) else { return .None }
     let id_json = call.id_json.clone()
     let method = call.method.clone()
     let msg = call.msg.clone()
