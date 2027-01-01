@@ -849,7 +849,7 @@ test "the hard host cap and arXiv/DOI family cap hold" {
 
 // ---------------------------------------------------------------- cache, wire & compact
 
-test "search_tool cache keys separate category and limit" {
+test "search_tool cache keys separate category, limit and hydration" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let root = std.r#test.TempDir.with_prefix("blood-search-variant")?
         defer root.close()?
@@ -858,15 +858,53 @@ test "search_tool cache keys separate category and limit" {
             std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_CACHE_DIR", dir.clone())])?),
         } {
             let now = blood_search.util.now_epoch_s()
-            let kg = blood_search.cache.variant_key("search_web", "raft", "general", 5u64, false)
-            let ki = blood_search.cache.variant_key("search_web", "raft", "it", 5u64, false)
-            let kl = blood_search.cache.variant_key("search_web", "raft", "general", 8u64, false)
+            let kg = blood_search.cache.variant_key("search_web", "raft", "general", 5u64, true)
+            let ki = blood_search.cache.variant_key("search_web", "raft", "it", 5u64, true)
+            let kl = blood_search.cache.variant_key("search_web", "raft", "general", 8u64, true)
             blood_search.cache.store_in(dir.clone(), kg, "general-5", now)
             blood_search.cache.store_in(dir.clone(), ki, "it-5", now)
             blood_search.cache.store_in(dir.clone(), kl, "general-8", now)
             assert blood_search.sources.search_tool("search_web", "raft", 5u64, "general") == "general-5"
             assert blood_search.sources.search_tool("search_web", "raft", 5u64, "it") == "it-5"
             assert blood_search.sources.search_tool("search_web", "raft", 8u64, "general") == "general-8"
+            assert blood_search.sources.search_tool_hydrate("search_web", "raft", 5u64, "general", true) == "general-5"
+            assert blood_search.sources.search_tool_hydrate("search_web", "raft", 5u64, "general", true) == "general-5"
+        }
+    }
+}
+
+test "search_tool_hydrate keys and serves thin and hydrated entries separately" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("blood-search-hydrate-key")?
+        defer root.close()?
+        let dir = "${root.path()}/cache"
+        provide {
+            std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([
+                ("BLOOD_SEARCH_CACHE_DIR", dir.clone()),
+                ("BLOOD_SEARCH_EXA", "0"),
+            ])?),
+        } {
+            let now = blood_search.util.now_epoch_s()
+            let cache_cat = blood_search.sources.exa_variant_category("general", false)
+            let thin_key = blood_search.cache.variant_key("search_web", "raft", cache_cat.clone(), 5u64, false)
+            let thick_key = blood_search.cache.variant_key("search_web", "raft", cache_cat, 5u64, true)
+            assert thin_key != thick_key
+            blood_search.cache.store_in(dir.clone(), thin_key.clone(), "thin-body", now)
+            // With only the thin entry cached, the hydrated caller must miss it rather than
+            // return the earlier non-hydrated body. Open breakers keep the fallback offline.
+            let engines = ["hn", "lobsters", "github-repos", "github-issues", "stackoverflow",
+                "wikipedia", "ddg-instant", "ddg-lite", "man-arch"]
+            for i in 0..engines.len() {
+                blood_search.cache.breaker_record_failure(dir.clone(), engines[i], now, true)
+            }
+            let hydrated = blood_search.sources.search_tool_hydrate("search_web", "raft", 5u64, "general", true)
+            assert !hydrated.contains("thin-body")
+            assert blood_search.sources.search_tool_hydrate("search_web", "raft", 5u64, "general", false) == "thin-body"
+            assert blood_search.sources.search_tool_hydrate("search_web", "raft", 5u64, "general", false) == "thin-body"
+            blood_search.cache.store_in(dir.clone(), thick_key, "thick-body", now)
+            assert blood_search.sources.search_tool_hydrate("search_web", "raft", 5u64, "general", true) == "thick-body"
+            assert blood_search.sources.search_tool_hydrate("search_web", "raft", 5u64, "general", true) == "thick-body"
+            assert blood_search.sources.search_tool_hydrate("search_web", "raft", 5u64, "general", false) == "thin-body"
         }
     }
 }

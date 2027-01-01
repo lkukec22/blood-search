@@ -3484,8 +3484,8 @@ pub fn to_search_hits(rows: Vec<Merged>) -> Vec<blood_search.fetch.SearchHit> {
 }
 
 /// One MCP tool: category fan-out, merge, diversify, render, then cache the rendered text under a
-/// variant key that covers category, limit and Exa state, skipping the cache when every upstream
-/// failed, at least half degraded, or the result set is empty.
+/// variant key that covers category, limit, Exa state and hydration, skipping the cache when every
+/// upstream failed, at least half degraded, or the result set is empty.
 pub fn search_tool(name: str, query: str, limit: u64, category: str) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     search_tool_hydrate(name, query, limit, category, hydrate_enabled())
@@ -3503,7 +3503,7 @@ pub fn search_tool_hydrate(name: str, query: str, limit: u64, category: str, hyd
     let exa_enabled = blood_search.fetch.exa_enabled()
     let exa_key = blood_search.fetch.exa_api_key()
     let cache_cat = exa_variant_category(cat.clone(), exa_enabled)
-    let cache_key = blood_search.cache.variant_key(name, key.clone(), cache_cat.clone(), n, false)
+    let cache_key = blood_search.cache.variant_key(name, key.clone(), cache_cat.clone(), n, hydrate)
     let cache_dir = blood_search.cache.dir_path() ?? ""
     if !cache_dir.is_empty() {
         match blood_search.cache.lookup_in(cache_dir.clone(), cache_key.clone(), blood_search.util.now_epoch_s()) {
