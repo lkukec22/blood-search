@@ -264,9 +264,9 @@ test "lobsters html stories become external article hits" {
 
 test "search upstreams introduce themselves with a descriptive user agent" {
     // Wikipedia answers 429 to a generic agent and 200 in ~175 ms to this one.
-    assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.7.0 (+https://github.com/lkukec22/blood-search)"
+    assert blood_search.fetch.DEFAULT_USER_AGENT == "blood-search/0.8.0 (+https://github.com/lkukec22/blood-search)"
     assert blood_search.fetch.DEFAULT_USER_AGENT.starts_with("blood-search/")
-    assert blood_search.fetch.SERVER_VERSION == "0.7.0"
+    assert blood_search.fetch.SERVER_VERSION == "0.8.0"
 }
 
 test "fast and scholarly search budgets are pinned" {

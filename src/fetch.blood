@@ -30,10 +30,10 @@ pub const DEFAULT_FETCH_BUDGET_MS: u64 = 12000u64
 pub const MIN_FETCH_BUDGET_MS: u64 = 3000u64
 pub const MAX_FETCH_BUDGET_MS: u64 = 25000u64
 pub const SERVER_NAME: str = "blood_search"
-pub const SERVER_VERSION: str = "0.7.0"
+pub const SERVER_VERSION: str = "0.8.0"
 /// Wikipedia answers `429` to a generic or missing agent and `200` in ~175 ms to a descriptive
 /// one, so every search upstream introduces itself honestly instead of hiding behind a token.
-pub const DEFAULT_USER_AGENT: str = "blood-search/0.7.0 (+https://github.com/lkukec22/blood-search)"
+pub const DEFAULT_USER_AGENT: str = "blood-search/0.8.0 (+https://github.com/lkukec22/blood-search)"
 /// Firecrawl is strictly opt-in: empty means skip it and go straight to the direct fetch path.
 const DEFAULT_FIRECRAWL_URL: str = ""
 pub const SNIPPET_MAX: u64 = 240u64
@@ -851,7 +851,7 @@ fn curl_probe(args: Vec<str>, hard_ns: u64) -> UpstreamReply needs { std.sys.Pro
     if status >= 200u64 && status < 300u64 && !body.trim().is_empty() {
         UpstreamReply { body: .Some(body), status: status, transport_failed: false }
     } else {
-        UpstreamReply { body: .None, status: status, transport_failed: false }
+        UpstreamReply { body: .None, status: status, transport_failed: false, error_body: body }
     }
 }
 
@@ -2961,6 +2961,8 @@ pub struct UpstreamReply {
     pub body: Option<str>,
     pub status: u64,
     pub transport_failed: bool,
+    /// Error body kept for 4xx/5xx classification (quota/Retry-After), never parsed as results.
+    pub error_body: str = "",
 }
 
 /// Run every upstream at once (`std.tasks.par_map`), so a query costs the slowest single call

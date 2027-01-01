@@ -261,6 +261,24 @@ pub fn breaker_record_failure(
     }
 }
 
+/// Suspend an engine for an explicit quota/Retry-After window. The next probe is admitted only
+/// after the window expires, so a daily budget or IP quota cannot be hammered every 60 s.
+pub fn breaker_set_cooldown(
+    dir: str, engine: str, now_s: u64, cooldown_s: u64
+) needs { std.sys.Fs } {
+    if dir.is_empty() || engine.is_empty() || cooldown_s == 0u64 { return }
+    let Some(lock) = breaker_lock(dir, engine) else { return }
+    defer std.sys.Fs.Lock.release(move lock)
+    let (_, strikes, _) = breaker_state_full(dir, engine)
+    let next = std.num.min(strikes, 1_000_000u64) + 1u64
+    if next < BREAKER_MIN_STRIKES { next = BREAKER_MIN_STRIKES }
+    let until = now_s + cooldown_s
+    let body = "${until}\t${next}\t0"
+    let _ = try { std.sys.Fs.write_atomic(breaker_path(dir, engine), std.bytes.of_str(body))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// Clear an engine's breaker after a healthy reply (`strikes = 0` by removing the state file).
 pub fn breaker_clear(dir: str, engine: str) needs { std.sys.Fs } {
     if dir.is_empty() || engine.is_empty() { return }

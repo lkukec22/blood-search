@@ -217,20 +217,21 @@ test "categories route to their own engine sets" {
             std.sys.Env = std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOOD_SEARCH_NO_CACHE", "1")])?),
         } {
             let science = blood_search.sources.upstreams_for("science", "raft", 8u64)
-            assert science.len() == 11u64
+            assert science.len() == 12u64
             assert science[0u64].engine == "openalex"
             assert science[1u64].engine == "arxiv"
             // Crossref stays where its journals are the point: `science`, never the general wave.
             assert science[2u64].engine == "crossref"
-            assert science[3u64].engine == "europepmc"
-            assert science[4u64].engine == "hf-papers"
-            assert science[5u64].engine == "hal"
-            assert science[6u64].engine == "zenodo"
-            assert science[7u64].engine == "datacite"
-            assert science[8u64].engine == "figshare"
-            assert science[9u64].engine == "doaj"
-            assert science[10u64].engine == "osti"
-            assert science[8u64].post_body.contains("\"search_for\":\"raft\"")
+            assert science[3u64].engine == "core"
+            assert science[4u64].engine == "europepmc"
+            assert science[5u64].engine == "hf-papers"
+            assert science[6u64].engine == "hal"
+            assert science[7u64].engine == "zenodo"
+            assert science[8u64].engine == "datacite"
+            assert science[9u64].engine == "figshare"
+            assert science[10u64].engine == "doaj"
+            assert science[11u64].engine == "osti"
+            assert science[9u64].post_body.contains("\"search_for\":\"raft\"")
             // Crossref gets the full 3.5 s scholarly budget and every science upstream <= 3.5 s.
             assert science[2u64].budget_ms == 3500u64
             for i in 0..science.len() {
@@ -239,13 +240,14 @@ test "categories route to their own engine sets" {
             assert science[0u64].budget_ms == 3500u64
             assert science[1u64].budget_ms == 3500u64
             assert science[3u64].budget_ms == 3500u64
-            assert science[4u64].budget_ms == 3000u64
-            assert science[5u64].budget_ms <= 3500u64
+            assert science[4u64].budget_ms == 3500u64
+            assert science[5u64].budget_ms == 3000u64
             assert science[6u64].budget_ms <= 3500u64
             assert science[7u64].budget_ms <= 3500u64
             assert science[8u64].budget_ms <= 3500u64
             assert science[9u64].budget_ms <= 3500u64
             assert science[10u64].budget_ms <= 3500u64
+            assert science[11u64].budget_ms <= 3500u64
             assert blood_search.sources.timeout_s_for("science") == 4u64
 
             // A language-neutral query gets the full it fan-out, including both web and Rust sources
@@ -318,9 +320,9 @@ test "categories route to their own engine sets" {
             assert blogs[4u64].budget_ms == 3500u64
             assert blogs[5u64].budget_ms == 2500u64
 
-            // The rare category fans out over fourteen zero-key rare-context sources.
+            // The rare category fans out over fifteen zero-key rare-context sources.
             let rare = blood_search.sources.upstreams_for("rare", "raft", 8u64)
-            assert rare.len() == 14u64
+            assert rare.len() == 15u64
             assert rare[0u64].engine == "archive-texts"
             assert rare[1u64].engine == "hn-comments"
             assert rare[2u64].engine == "hal"
@@ -333,26 +335,28 @@ test "categories route to their own engine sets" {
             assert rare[9u64].engine == "openlibrary"
             assert rare[10u64].engine == "doaj"
             assert rare[11u64].engine == "osti"
-            assert rare[12u64].engine == "wiby"
-            assert rare[13u64].engine == "fmhy"
+            assert rare[12u64].engine == "core"
+            assert rare[13u64].engine == "wiby"
+            assert rare[14u64].engine == "fmhy"
             assert blood_search.sources.timeout_s_for("rare") == 3u64
 
             // Deep long-tail wave: papers + archives + datasets + books + small-web essays.
             let deep = blood_search.sources.upstreams_for("deep", "raft", 8u64)
-            assert deep.len() == 20u64
+            assert deep.len() == 21u64
             assert deep[0u64].engine == "openalex"
-            assert deep[5u64].engine == "hal"
-            assert deep[6u64].engine == "zenodo"
-            assert deep[7u64].engine == "datacite"
-            assert deep[8u64].engine == "figshare"
-            assert deep[9u64].engine == "openlibrary"
-            assert deep[10u64].engine == "doaj"
-            assert deep[11u64].engine == "osti"
-            assert deep[12u64].engine == "wiby"
-            assert deep[13u64].engine == "fmhy"
-            assert deep[14u64].engine == "aas"
-            assert deep[15u64].engine == "archive-texts"
-            assert deep[19u64].engine == "mwmbl"
+            assert deep[3u64].engine == "core"
+            assert deep[6u64].engine == "hal"
+            assert deep[7u64].engine == "zenodo"
+            assert deep[8u64].engine == "datacite"
+            assert deep[9u64].engine == "figshare"
+            assert deep[10u64].engine == "openlibrary"
+            assert deep[11u64].engine == "doaj"
+            assert deep[12u64].engine == "osti"
+            assert deep[13u64].engine == "wiby"
+            assert deep[14u64].engine == "fmhy"
+            assert deep[15u64].engine == "aas"
+            assert deep[16u64].engine == "archive-texts"
+            assert deep[20u64].engine == "mwmbl"
             assert blood_search.sources.timeout_s_for("deep") == 4u64
         }
     }
@@ -1086,7 +1090,8 @@ test "arXiv multi-word queries are encoded once with no 20 prefix" {
     // Non-arXiv science engines still get a once-encoded query.
     assert sci[0u64].url.contains("search=DeepSeek%20R1%20GRPO")
     assert sci[2u64].url.contains("query=DeepSeek%20R1%20GRPO")
-    assert sci[3u64].url.contains("query=DeepSeek%20R1%20GRPO")
+    assert sci[3u64].url.contains("q=DeepSeek%20R1%20GRPO")
+    assert sci[4u64].url.contains("query=DeepSeek%20R1%20GRPO")
     let direct = blood_search.sources.arxiv_url("DeepSeek R1 GRPO", 8u64)
     assert direct.contains("all:deepseek+AND+all:r1+AND+all:grpo")
     assert !direct.contains("20grpo")
@@ -1635,6 +1640,39 @@ test "bot-walled 200 clears half-open probe while 503 records a failure" {
         assert probe_err == 0u64
         assert until_err == probe_at + 30u64
         assert blood_search.cache.breaker_open(dir.clone(), "wikipedia", probe_at + 1u64)
+    }
+}
+
+test "quota responses suspend an engine until Retry-After expires" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("blood-breaker-quota")?
+        defer root.close()?
+        let dir = root.path()
+        let now = 1_000_000u64
+        let openalex_body = "{\"error\":\"Rate limit exceeded\",\"message\":\"Insufficient budget\",\"retryAfter\":9106,\"reason\":\"daily_budget\"}"
+        let se_body = "{\"error_id\":502,\"error_message\":\"too many requests from this IP, more requests available in 63416 seconds\"}"
+        let huge_body = "{\"error\":\"quota\",\"retryAfter\":999999}"
+        assert blood_search.sources.retry_after_seconds(openalex_body) == 9106u64
+        assert blood_search.sources.retry_after_seconds(se_body) == 63416u64
+        assert blood_search.sources.retry_after_seconds("plain text") == 0u64
+        assert blood_search.sources.breaker_decision("openalex", true, 429u64, false, .Some(openalex_body.clone())) == "quota"
+        assert blood_search.sources.breaker_decision("stackoverflow", true, 400u64, false, .Some(se_body.clone())) == "quota"
+        blood_search.sources.apply_breaker_decision(
+            dir.clone(), "openalex", true, 429u64, false, .Some(openalex_body), now
+        )
+        assert blood_search.cache.breaker_open(dir.clone(), "openalex", now + 9000u64)
+        assert !blood_search.cache.breaker_open(dir.clone(), "openalex", now + 9106u64)
+        blood_search.sources.apply_breaker_decision(
+            dir.clone(), "stackoverflow", true, 400u64, false, .Some(se_body), now
+        )
+        assert blood_search.cache.breaker_open(dir.clone(), "stackoverflow", now + 63415u64)
+        assert !blood_search.cache.breaker_open(dir.clone(), "stackoverflow", now + 63416u64)
+        // A wild Retry-After is capped at 24 hours so an engine can recover the next day.
+        blood_search.sources.apply_breaker_decision(
+            dir.clone(), "quota-test", true, 429u64, false, .Some(huge_body), now
+        )
+        assert blood_search.cache.breaker_open(dir.clone(), "quota-test", now + 86399u64)
+        assert !blood_search.cache.breaker_open(dir.clone(), "quota-test", now + 86400u64)
     }
 }
 
@@ -2476,6 +2514,41 @@ test "aas parser extracts agent skills, filters by query and links to the hosted
     assert none.is_empty()
 }
 
+const CORE_JSON: str = r#"
+{"totalHits":2,"results":[
+ {"id":36636125,"title":"Reaching Consensus Using Raft","abstract":"This thesis project implements Raft consensus.",
+  "yearPublished":2016,"authors":[{"name":"Antus, Joakim"}],"doi":null,"downloadUrl":"",
+  "sourceFulltextUrls":[],"links":[{"type":"display","url":"https://core.ac.uk/works/36636125"}],
+  "publisher":"Uppsala universitet","documentType":"thesis","citationCount":0},
+ {"id":336260524,"title":"Paxos vs Raft","abstract":"A comparison of consensus protocols.","yearPublished":2020,
+  "authors":[{"name":"Smith, Jane"},{"name":"Doe, John"}],"doi":"10.17863/cam.51885",
+  "downloadUrl":"https://core.ac.uk/download/305126468.pdf","sourceFulltextUrls":["https://example.org/fulltext"],
+  "links":[{"type":"display","url":"https://core.ac.uk/works/336260524"}],
+  "publisher":"University of Cambridge","documentType":"text","citationCount":12}]}
+"#
+
+test "core parser keeps theses, DOIs, full-text links and citation counts" {
+    let hits: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_core(CORE_JSON, 8u64, mut hits)
+    assert hits.len() == 2u64
+    assert hits[0u64].source == "core"
+    assert hits[0u64].title == "Reaching Consensus Using Raft"
+    assert hits[0u64].urls[0u64] == "https://core.ac.uk/works/36636125"
+    assert hits[0u64].meta.contains("2016")
+    assert hits[0u64].meta.contains("thesis")
+    assert hits[0u64].meta.contains("CORE")
+    assert hits[0u64].snippet.contains("thesis project")
+    assert hits[1u64].urls[0u64] == "https://doi.org/10.17863/cam.51885"
+    assert hits[1u64].urls.contains("https://core.ac.uk/download/305126468.pdf")
+    assert hits[1u64].urls.contains("https://example.org/fulltext")
+    assert hits[1u64].popularity == 12u64
+    assert hits[1u64].meta.contains("Smith")
+    let junk: Vec<blood_search.fetch.SearchHit> = Vec.new()
+    blood_search.sources.parse_core("not json", 8u64, mut junk)
+    blood_search.sources.parse_core("{}", 8u64, mut junk)
+    assert junk.is_empty()
+}
+
 test "deep and rare ranking boosts archives without popularity burying them" {
     provide { std.sys.Clock.Fixed } {
         let obscure = blood_search.fetch.SearchHit {
@@ -2526,6 +2599,8 @@ test "rare source URLs hit the documented zero-key endpoints" {
         == "https://wiby.me/json/?q=raft%20consensus"
     assert blood_search.sources.fmhy_url() == "https://fmhy.net/single-page.md"
     assert blood_search.sources.aas_url() == "https://raw.githubusercontent.com/sickn33/agentic-awesome-skills/main/CATALOG.md"
+    assert blood_search.sources.core_url("raft consensus", 5u64)
+        == "https://api.core.ac.uk/v3/search/works/?q=raft%20consensus&limit=5"
 }
 
 test "Gwern unreliable hosts are penalised in slop scoring" {

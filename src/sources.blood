@@ -557,6 +557,12 @@ pub fn osti_url(q: str, n: u64) -> str {
     "https://www.osti.gov/api/v1/records?q=${eq}&rows=${n}"
 }
 
+/// CORE v3: keyless open-access aggregator across repositories, theses, journals and grey literature.
+pub fn core_url(q: str, n: u64) -> str {
+    let eq = clean_eq(q)
+    "https://api.core.ac.uk/v3/search/works/?q=${eq}&limit=${n}"
+}
+
 /// Wiby: GPLv2 small-web index for personal sites, old pages and essays.
 pub fn wiby_url(q: str) -> str {
     let eq = clean_eq(q)
@@ -760,8 +766,8 @@ fn exa_env_settings() -> (bool, str, str) needs { std.sys.Env } {
     (enabled, key, cache_dir)
 }
 
-/// arXiv + OpenAlex + Crossref + EuropePMC + Hugging Face Papers: preprints, journals and clinical
-/// trials. Every upstream is capped at <= 2 s (Crossref 1.4 s, HF Papers 1.8 s).
+/// OpenAlex + arXiv + Crossref + CORE + EuropePMC + Hugging Face Papers + HAL + repositories:
+/// preprints, journals, theses and clinical trials. Every upstream stays within the 3.5 s budget.
 pub fn science_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
     let sci_budget = std.num.min(blood_search.fetch.SEARCH_MAX_MS, SCIENCE_BUDGET_MS)
     let spec = parse_query_spec(q.trim().clone())
@@ -770,6 +776,7 @@ pub fn science_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("openalex", openalex_url(clean.clone(), n), "application/json", sci_budget),
         up("arxiv", arxiv_url(clean.clone(), n), "application/atom+xml", sci_budget),
         up("crossref", crossref_url(clean.clone(), n), "application/json", CROSSREF_BUDGET_MS),
+        up("core", core_url(clean.clone(), n), "application/json", sci_budget),
         up("europepmc", europepmc_url(clean.clone(), n), "application/json", sci_budget),
         up("hf-papers", hf_papers_url(clean.clone()), "application/json", HF_PAPERS_BUDGET_MS),
         up("hal", hal_url(clean.clone(), n), "application/json", sci_budget),
@@ -929,6 +936,7 @@ pub fn rare_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("openlibrary", openlibrary_url(rawq.clone(), n), "application/json", budget),
         up("doaj", doaj_url(rawq.clone(), n), "application/json", budget),
         up("osti", osti_url(rawq.clone(), n), "application/json", budget),
+        up("core", core_url(rawq.clone(), n), "application/json", budget),
         up("wiby", wiby_url(rawq.clone()), "application/json", budget),
         up("fmhy", fmhy_url(), "text/markdown", budget),
     ]
@@ -943,6 +951,7 @@ pub fn deep_upstreams(q: str, n: u64) -> Vec<blood_search.fetch.Upstream> {
         up("openalex", openalex_url(rawq.clone(), n), "application/json", budget),
         up("arxiv", arxiv_url(rawq.clone(), n), "application/atom+xml", budget),
         up("crossref", crossref_url(rawq.clone(), n), "application/json", CROSSREF_BUDGET_MS),
+        up("core", core_url(rawq.clone(), n), "application/json", budget),
         up("europepmc", europepmc_url(rawq.clone(), n), "application/json", budget),
         up("hf-papers", hf_papers_url(rawq.clone()), "application/json", HF_PAPERS_BUDGET_MS),
         up("hal", hal_url(rawq.clone(), n), "application/json", budget),
@@ -2121,6 +2130,77 @@ pub fn parse_osti(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit
     }
 }
 
+/// CORE v3 `results`: open-access papers, theses and repository records with DOI/full-text links.
+pub fn parse_core(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
+    let Some(root) = parse_json_doc(json) else { return }
+    let Some(items) = root.get_view("results") else { return }
+    let stop_at = out.len() + max
+    let i: u64 = 0u64
+    while i < items.len() && out.len() < stop_at {
+        let Some(item) = items.at_view(i) else { break }
+        i = i + 1u64
+        let title = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(item.clone(), "title"))
+        if title.is_empty() { continue }
+        let urls: Vec<str> = Vec.new()
+        let seen: Set<str> = Set.new()
+        let doi = blood_search.util.json_str_at(item.clone(), "doi")
+        if !doi.trim().is_empty() {
+            blood_search.fetch.add_url(mut urls, mut seen, "https://doi.org/${doi.trim().clone()}")
+        }
+        blood_search.fetch.add_url(mut urls, mut seen, blood_search.util.json_str_at(item.clone(), "downloadUrl"))
+        let fulltext = blood_search.fetch.json_str_list(item.clone(), "sourceFulltextUrls")
+        if !fulltext.is_empty() {
+            let parts = fulltext.split(", ")
+            for j in 0..parts.len() {
+                blood_search.fetch.add_url(mut urls, mut seen, parts[j].trim().clone())
+            }
+        }
+        match item.get_view("links") {
+            .Some(links) => {
+                let j: u64 = 0u64
+                while j < links.len() {
+                    let Some(link) = links.at_view(j) else { break }
+                    j = j + 1u64
+                    blood_search.fetch.add_url(mut urls, mut seen, blood_search.util.json_str_at(link, "url"))
+                }
+            },
+            .None => (),
+        }
+        let id = blood_search.fetch.u64_field(item.clone(), "id")
+        if id > 0u64 { blood_search.fetch.add_url(mut urls, mut seen, "https://core.ac.uk/works/${id}") }
+        if urls.is_empty() { continue }
+        let names: Vec<str> = Vec.new()
+        match item.get_view("authors") {
+            .Some(list) => {
+                let j: u64 = 0u64
+                while j < list.len() && names.len() < 3u64 {
+                    let Some(a) = list.at_view(j) else { break }
+                    j = j + 1u64
+                    let n = blood_search.util.json_str_at(a, "name")
+                    if !n.trim().is_empty() { names.push(n) }
+                }
+            },
+            .None => (),
+        }
+        let authors = blood_search.fetch.join_authors(names, 3u64)
+        let year_n = blood_search.fetch.u64_field(item.clone(), "yearPublished")
+        let year = if year_n > 0u64 { "${year_n}".clone() } else { "" }
+        let kind = blood_search.util.json_str_at(item.clone(), "documentType")
+        let publisher = blood_search.fetch.clip(blood_search.util.json_str_at(item.clone(), "publisher"), 80u64)
+        let abstract = blood_search.fetch.clean_html_snippet(blood_search.util.json_str_at(item.clone(), "abstract"))
+        let cites = blood_search.fetch.u64_field(item, "citationCount")
+        out.push(blood_search.fetch.SearchHit {
+            source: "core",
+            title,
+            meta: blood_search.fetch.meta_line([year, kind, publisher.clone(), authors, "CORE"]),
+            snippet: blood_search.fetch.clip(if abstract.is_empty() { publisher } else { abstract }, blood_search.fetch.SNIPPET_MAX),
+            urls,
+            popularity: cites,
+            is_accepted: false,
+        })
+    }
+}
+
 /// Wiby JSON array: small-web personal pages and old essays.
 pub fn parse_wiby(json: str, max: u64, mut out: Vec<blood_search.fetch.SearchHit>) {
     let Some(root) = parse_json_doc(json) else { return }
@@ -2561,6 +2641,7 @@ fn parse_body(engine: str, body: str, query: str, max: u64, mut out: Vec<blood_s
     else if engine == "openlibrary" { parse_openlibrary(body, max, mut out) }
     else if engine == "doaj" { parse_doaj(body, max, mut out) }
     else if engine == "osti" { parse_osti(body, max, mut out) }
+    else if engine == "core" { parse_core(body, max, mut out) }
     else if engine == "wiby" { parse_wiby(body, max, mut out) }
     else if engine == "fmhy" { parse_fmhy(body, query, max, mut out) }
     else if engine == "aas" { parse_aas(body, query, max, mut out) }
@@ -2712,16 +2793,86 @@ pub fn breaker_failure_relevant(status: u64, transport_failed: bool) -> bool {
     status == 408u64 || status == 429u64 || status >= 500u64
 }
 
+fn retry_digits_at(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i: u64 = start
+    let val: u64 = 0u64
+    let any: bool = false
+    while i < n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        any = true
+        val = val * 10u64 + (b - 48u8).to_u64()
+        if val > 1_000_000u64 { return 1_000_000u64 }
+        i = i + 1u64
+    }
+    if any { val } else { 0u64 }
+}
+
+fn retry_after_text(text: str) -> u64 {
+    let low = blood_search.util.ascii_lower(text)
+    let markers: Vec<str> = [
+        "available in ", "retry after ", "retry-after: ", "reset in ",
+    ]
+    for m in 0..markers.len() {
+        let marker = markers[m].clone()
+        match try low.find(marker.clone()) {
+            .Ok(i) => {
+                let secs = retry_digits_at(low.clone(), i + marker.len())
+                if secs > 0u64 { return secs }
+            },
+            .Err(_) => (),
+        }
+    }
+    0u64
+}
+
+/// Seconds until an upstream says it will accept requests again, from `retryAfter` JSON or
+/// StackExchange's "more requests available in N seconds" message.
+pub fn retry_after_seconds(body: str) -> u64 {
+    let trimmed = body.trim().clone()
+    if trimmed.is_empty() { return 0u64 }
+    match try std.json.Value.parse(trimmed.clone()) {
+        .Ok(v) => {
+            let direct = blood_search.fetch.u64_field(v.clone(), "retryAfter")
+            if direct > 0u64 { return direct }
+            let msg = blood_search.util.json_str_at(v.clone(), "error_message")
+            let from_msg = retry_after_text(msg)
+            if from_msg > 0u64 { return from_msg }
+            let message = blood_search.util.json_str_at(v, "message")
+            let from_message = retry_after_text(message)
+            if from_message > 0u64 { return from_message }
+        },
+        .Err(_) => (),
+    }
+    retry_after_text(trimmed)
+}
+
+fn quota_response(status: u64, body: str) -> bool {
+    if status == 429u64 { return true }
+    let low = blood_search.util.ascii_lower(body)
+    if low.contains("too many requests from this ip") { return true }
+    if low.contains("daily_budget") || low.contains("insufficient budget") { return true }
+    if low.contains("rate limit exceeded") { return true }
+    if low.contains("quota exceeded") || low.contains("api quota") { return true }
+    low.contains("more requests available in ")
+}
+
 /// Per-engine breaker outcome after a fan-out: "cooldown" for an Exa explicit rate limit,
-/// "failure" for transport/408/429/5xx, and "clear" otherwise. A failed engine whose only
-/// symptom was a non-relevant 200 bot wall still clears, so a half-open probe is resolved
-/// instead of staying in flight until `BREAKER_PROBE_S` and repeating forever.
+/// "quota" for a Retry-After/daily-budget/IP-quota response, "failure" for
+/// transport/408/429/5xx, and "clear" otherwise. A failed engine whose only symptom was a
+/// non-relevant 200 bot wall still clears, so a half-open probe is resolved instead of staying
+/// in flight until `BREAKER_PROBE_S` and repeating forever.
 pub fn breaker_decision(
     engine: str, failed: bool, status: u64, transport_failed: bool, body: Option<str>
 ) -> str {
     if !failed { return "clear" }
-    if engine == "exa" && (status == 429u64 || exa_body_rate_limited(body)) {
+    if engine == "exa" && (status == 429u64 || exa_body_rate_limited(body.clone())) {
         return "cooldown"
+    }
+    let b = body ?? ""
+    if quota_response(status, b.clone()) {
+        return "quota"
     }
     if breaker_failure_relevant(status, transport_failed) {
         return "failure"
@@ -2734,9 +2885,13 @@ pub fn apply_breaker_decision(
     cache_dir: str, engine: str, failed: bool, status: u64, transport_failed: bool,
     body: Option<str>, now_s: u64
 ) needs { std.sys.Fs } {
-    let decision = breaker_decision(engine.clone(), failed, status, transport_failed, body)
+    let decision = breaker_decision(engine.clone(), failed, status, transport_failed, body.clone())
     if decision == "cooldown" {
         blood_search.fetch.mark_exa_cooldown(cache_dir, now_s)
+    } else if decision == "quota" {
+        let secs_raw = retry_after_seconds(body ?? "")
+        let secs = if secs_raw < 60u64 { 60u64 } else { std.num.min(secs_raw, 86400u64) }
+        blood_search.cache.breaker_set_cooldown(cache_dir, engine, now_s, secs)
     } else if decision == "failure" {
         blood_search.cache.breaker_record_failure(cache_dir, engine, now_s, false)
     } else {
@@ -2784,13 +2939,17 @@ fn run_upstreams(
             let reply = replies.get(i) ?? blood_search.fetch.UpstreamReply {
                 body: .None, status: 0u64, transport_failed: true,
             }
+            let breaker_body: Option<str> = match body.clone() {
+                .Some(b) => .Some(b),
+                .None => if reply.error_body.is_empty() { .None } else { .Some(reply.error_body.clone()) },
+            }
             apply_breaker_decision(
                 cache_dir,
                 engine,
                 failed.contains(active[i].engine.clone()),
                 reply.status,
                 reply.transport_failed,
-                body,
+                breaker_body,
                 now_s,
             )
         }
@@ -2915,7 +3074,7 @@ pub fn engine_weight(engine: str) -> u64 {
     if engine == "wikipedia" { return 30u64 }
     if engine == "openalex" { return 29u64 }
     if engine == "arxiv" { return 28u64 }
-    if engine == "crossref" { return 27u64 }
+    if engine == "crossref" || engine == "core" { return 27u64 }
     if engine == "europepmc" || engine == "man-arch" { return 26u64 }
     if engine == "hf-papers" || engine == "stackoverflow" || engine == "unix-se" { return 25u64 }
     if engine == "docs-rs" || engine == "mdn" { return 24u64 }
@@ -3441,7 +3600,7 @@ pub fn primary_source_host(host: str) -> bool {
     if h == "github.com" || h == "w3.org" || h == "whatwg.org" || h == "peps.python.org" { return true }
     if h == "kubernetes.io" || h == "docs.kernel.org" || h == "developer.mozilla.org" { return true }
     if h == "zenodo.org" || h == "datacite.org" || h == "figshare.com" || h == "openlibrary.org" { return true }
-    if h == "doaj.org" || h == "osti.gov" || h == "wiby.me" { return true }
+    if h == "doaj.org" || h == "osti.gov" || h == "wiby.me" || h == "core.ac.uk" { return true }
     if h == "archive.org" || h.ends_with(".archive.org") || h == "hal.science" || h == "archives-ouvertes.fr" { return true }
     if h == "theses.fr" || h == "marginalia.nu" || h == "lesswrong.com" { return true }
     false
@@ -3454,7 +3613,7 @@ fn long_tail_boost(category: str, engine: str, url: str) -> u64 {
     let host = host_of(url)
     if host == "archive.org" || host.ends_with(".archive.org") { return 90u64 }
     if host == "zenodo.org" || host == "datacite.org" || host == "figshare.com" { return 85u64 }
-    if host == "doaj.org" || host == "osti.gov" { return 85u64 }
+    if host == "doaj.org" || host == "osti.gov" || host == "core.ac.uk" { return 85u64 }
     if host == "hal.science" || host == "archives-ouvertes.fr" || host == "theses.fr" { return 85u64 }
     if host == "openlibrary.org" || host == "marginalia.nu" || host == "lesswrong.com" { return 75u64 }
     if host == "mwmbl.org" || host == "wiby.me" { return 70u64 }
@@ -3681,7 +3840,7 @@ fn norm_title_key(title: str) -> str {
 fn is_scholarly_engine(engine: str) -> bool {
     engine == "openalex" || engine == "arxiv" || engine == "crossref" || engine == "europepmc"
         || engine == "hf-papers" || engine == "hal" || engine == "zenodo" || engine == "datacite"
-        || engine == "figshare" || engine == "doaj" || engine == "osti"
+        || engine == "figshare" || engine == "doaj" || engine == "osti" || engine == "core"
 }
 
 fn paper_keys(url: str, title: str, engine: str) -> Vec<str> {
