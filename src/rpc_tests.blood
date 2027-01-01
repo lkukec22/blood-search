@@ -21,3 +21,121 @@ test "parse_rpc_line decodes one call and rejects blank, bad JSON and notificati
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
     ).is_none()
 }
+
+fn schema_has_prop(tools: std.json.Value, want: str, prop: str) -> bool {
+    for i in 0..tools.len() {
+        let Some(tool) = tools.at_view(i) else { return false }
+        let Some(nv) = tool.get_view("name") else { continue }
+        if (nv.as_str() ?? "") != want { continue }
+        let Some(schema) = tool.get_view("inputSchema") else { return false }
+        let Some(props) = schema.get_view("properties") else { return false }
+        return props.get_view(prop).is_some()
+    }
+    false
+}
+
+fn schema_requires(tools: std.json.Value, want: str, prop: str) -> bool {
+    for i in 0..tools.len() {
+        let Some(tool) = tools.at_view(i) else { return false }
+        let Some(nv) = tool.get_view("name") else { continue }
+        if (nv.as_str() ?? "") != want { continue }
+        let Some(schema) = tool.get_view("inputSchema") else { return false }
+        let Some(req) = schema.get_view("required") else { return false }
+        if !req.is_array() { return false }
+        for r in 0..req.len() {
+            let Some(v) = req.at_view(r) else { return false }
+            if (v.as_str() ?? "") == prop { return true }
+        }
+        return false
+    }
+    false
+}
+
+test "MCP tool schemas all stay discoverable, valid and under 1024 UTF-8 bytes" {
+    let parsed = std.json.Value.parse("[${blood_search.rpc.tool_schemas_json()}]") ?? std.json.Value.Null
+    assert parsed.is_array()
+    assert parsed.len() == 9u64
+
+    let web_desc = ""
+    let cats = ["general", "it", "science", "blogs", "facts", "rare", "deep"]
+    let cat_hits = 0u64
+    for i in 0..parsed.len() {
+        let Some(tool) = parsed.at_view(i) else { assert false }
+        let Some(nv) = tool.get_view("name") else { assert false }
+        let name = nv.as_str() ?? ""
+        let Some(dv) = tool.get_view("description") else { assert false }
+        let desc = dv.as_str() ?? ""
+        assert name.len() > 0u64
+        assert desc.len() > 0u64
+        assert desc.len() < 1024u64
+        let Some(schema) = tool.get_view("inputSchema") else { assert false }
+        let Some(tv) = schema.get_view("type") else { assert false }
+        assert (tv.as_str() ?? "") == "object"
+        let Some(props) = schema.get_view("properties") else { assert false }
+        assert props.len() > 0u64
+        let Some(req) = schema.get_view("required") else { assert false }
+        assert req.is_array()
+        assert req.len() > 0u64
+        // Every required parameter must also be described in properties.
+        for r in 0..req.len() {
+            let Some(rv) = req.at_view(r) else { assert false }
+            let rname = rv.as_str() ?? ""
+            assert props.get_view(rname).is_some()
+        }
+        if name == "search_web" {
+            web_desc = desc.clone()
+            let Some(cats_v) = props.get_view("categories") else { assert false }
+            let Some(en) = cats_v.get_view("enum") else { assert false }
+            assert en.is_array()
+            assert en.len() == 7u64
+            for c in 0..cats.len() {
+                let found = false
+                for e in 0..en.len() {
+                    let Some(ev) = en.at_view(e) else { assert false }
+                    if (ev.as_str() ?? "") == cats[c] { found = true }
+                }
+                assert found
+                if found { cat_hits = cat_hits + 1u64 }
+            }
+        }
+    }
+    assert cat_hits == 7u64
+    assert !web_desc.is_empty()
+
+    let search_names = ["search_web", "search_papers", "search_blogs", "search_code", "search_rare", "search_deep"]
+    for n in 0..search_names.len() {
+        assert schema_has_prop(parsed, search_names[n], "query")
+        assert schema_has_prop(parsed, search_names[n], "limit")
+        assert schema_requires(parsed, search_names[n], "query")
+        assert !schema_requires(parsed, search_names[n], "limit")
+    }
+
+    // Every source advertised by search_web categories remains discoverable.
+    let sources = [
+        "Wikipedia", "DuckDuckGo Instant Answer", "Hacker News", "Lobsters", "StackOverflow",
+        "GitHub repositories and issues", "Mwmbl", "FMHY", "Agentic Awesome Skills", "Exa",
+        "MDN", "crates.io", "npm", "Unix SE", "ArchWiki", "OpenAlex", "arXiv", "Crossref",
+        "CORE", "OpenAIRE", "EuropePMC", "Hugging Face Papers", "HAL", "Zenodo", "DataCite",
+        "Figshare", "DOAJ", "OSTI", "Wikidata", "Internet Archive texts", "HN comments",
+        "LessWrong", "Marginalia", "Open Library", "Wiby",
+    ]
+    for s in 0..sources.len() {
+        assert web_desc.contains(sources[s])
+    }
+
+    assert schema_has_prop(parsed, "fetch_smart", "url")
+    assert schema_has_prop(parsed, "fetch_smart", "max_chars")
+    assert schema_has_prop(parsed, "fetch_smart", "offset")
+    assert schema_has_prop(parsed, "fetch_smart", "find")
+    assert schema_requires(parsed, "fetch_smart", "url")
+
+    assert schema_has_prop(parsed, "page_links", "url")
+    assert schema_has_prop(parsed, "page_links", "find")
+    assert schema_has_prop(parsed, "page_links", "limit")
+    assert schema_requires(parsed, "page_links", "url")
+
+    assert schema_has_prop(parsed, "compare_pages", "urls")
+    assert schema_has_prop(parsed, "compare_pages", "find")
+    assert schema_requires(parsed, "compare_pages", "urls")
+    assert schema_requires(parsed, "compare_pages", "find")
+}

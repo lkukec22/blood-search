@@ -2731,3 +2731,18 @@ test "rare engines carry non-default weights above marginalia" {
     assert blood_search.sources.engine_weight("mwmbl") > blood_search.sources.engine_weight("marginalia")
     assert blood_search.sources.engine_weight("hn-comments") > blood_search.sources.engine_weight("marginalia")
 }
+
+test "deep ranks topical hits above duplicate thesis metadata" {
+    provide { std.sys.Clock.Fixed } {
+        let url = "https://theses.hal.science/tel-00487779v1"
+        let title = "Evaluation of radiotracers for the detection of plaque"
+        let hits: Vec<blood_search.fetch.SearchHit> = [
+            hit("openaire", title, url, "PhD thesis on radiotracers"),
+            hit("hal", title, url, "PhD thesis on radiotracers"),
+            hit("hn-comments", "Raft: Understandable Distributed Consensus", "https://news.ycombinator.com/item?id=1234", ""),
+        ]
+        let rows = blood_search.sources.merge_hits(hits, "Raft consensus thesis", "deep")
+        assert rows.len() == 2u64
+        assert rows[1u64].score > rows[0u64].score
+    }
+}

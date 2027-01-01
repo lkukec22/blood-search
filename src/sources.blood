@@ -4373,6 +4373,17 @@ pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category:
     needs { std.sys.Clock } {
     let spec = parse_query_spec(query.clone())
     let tokens = query_tokens(clean_query_for(spec.clone()))
+    // A thesis mirrored by several repositories can otherwise outrank a topical single source.
+    let topics: Vec<str> = Vec.new()
+    if category == "deep" && tokens.len() > 1u64 {
+        for i in 0..tokens.len() {
+            match tokens[i] {
+                "thesis" | "theses" | "paper" | "papers" | "dissertation" | "pdf" => {},
+                _ => topics.push(tokens[i].clone()),
+            }
+        }
+        if topics.len() == tokens.len() { topics = Vec.new() }
+    }
     let acc = new_merge_acc()
     for i in 0..hits.len() {
         let h = hits[i].clone()
@@ -4391,6 +4402,9 @@ pub fn merge_hits(hits: Vec<blood_search.fetch.SearchHit>, query: str, category:
             tokens, clean_query_for(spec), spec.quoted_phrases,
             h.clone(), canon.clone(), pos, category.clone()
         )
+        if !topics.is_empty() && matched_token_count(topics, h.title, canon, hit_content) == 0u64 {
+            base = base / 4u64
+        }
         let keys = hit_paper_keys(canon_urls, h.title.clone(), engine.clone())
         absorb_merged(
             mut acc, keys, canon, h.title.clone(),

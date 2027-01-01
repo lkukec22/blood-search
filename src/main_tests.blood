@@ -190,8 +190,41 @@ test "MCP returns JSON-RPC error codes and negotiates the protocol version" {
         let init_future = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#
         ) ?? ""
-        assert init_future.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert init_future.contains("\"protocolVersion\":\"2025-03-26\"")
         assert !init_future.contains("2099")
+        let init_newer = blood_search.rpc_tests.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":8,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#
+        ) ?? ""
+        assert init_newer.contains("\"protocolVersion\":\"2025-03-26\"")
+        assert !init_newer.contains("2025-06-18")
+        let before_march = blood_search.rpc_tests.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2025-03-25"}}"#
+        ) ?? ""
+        assert before_march.contains("2024-11-05")
+        let init_older = blood_search.rpc_tests.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2024-01-01"}}"#
+        ) ?? ""
+        assert init_older.contains("\"protocolVersion\":\"2024-11-05\"")
+        let init_invalid = blood_search.rpc_tests.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"banana"}}"#
+        ) ?? ""
+        assert init_invalid.contains("\"protocolVersion\":\"2024-11-05\"")
+        let init_bad_date = blood_search.rpc_tests.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":11,"method":"initialize","params":{"protocolVersion":"2025-99-99"}}"#
+        ) ?? ""
+        assert init_bad_date.contains("\"protocolVersion\":\"2024-11-05\"")
+        let init_non_string = blood_search.rpc_tests.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":12,"method":"initialize","params":{"protocolVersion":20250326}}"#
+        ) ?? ""
+        assert init_non_string.contains("\"protocolVersion\":\"2024-11-05\"")
+        let init_missing = blood_search.rpc_tests.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":13,"method":"initialize","params":{}}"#
+        ) ?? ""
+        assert init_missing.contains("\"protocolVersion\":\"2024-11-05\"")
+        let init_no_params = blood_search.rpc_tests.handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":14,"method":"initialize"}"#
+        ) ?? ""
+        assert init_no_params.contains("\"protocolVersion\":\"2024-11-05\"")
 
         let list = blood_search.rpc_tests.handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#

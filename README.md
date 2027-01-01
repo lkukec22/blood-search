@@ -111,6 +111,8 @@ Add to Claude Code, OpenCode, Cursor, or any MCP client:
 
 Exposes 9 tools over stdio JSON-RPC 2.0: `search_web`, `search_papers`, `search_blogs`, `search_code`, `search_rare`, `search_deep`, `fetch_smart` (with `offset` and `find`), `compare_pages`, and `page_links`. Identical in-flight requests coalesce through a running `serve` daemon when one is reachable (`BLOOD_SEARCH_DAEMON_URL`).
 
+Tested with the Pi and Fx MCP clients: `initialize` negotiates `2025-03-26` (the highest supported version) when the client offers `2025-03-26` or any newer date, and keeps `2024-11-05` for older, invalid or missing versions. Every tool description stays below 1024 UTF-8 bytes while keeping all category sources and parameters discoverable.
+
 Use `page_links` with `{"url":"https://sqlite.org/docs.html","find":"locking"}` to explore a documentation index, references or issue links. It scans the first 512 KiB of static HTML and returns up to 15 matching destinations. Fetch each destination separately to read its contents.
 
 Use `compare_pages` with `{"urls":["https://example.org/a","https://example.org/b"],"find":"write ahead"}` after fetching those pages. It reads only cached text, shows exact phrase matches with byte offsets, and distinguishes missing pages from absent phrases.

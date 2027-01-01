@@ -1680,3 +1680,10 @@ test "page links filter and resolve anchors without reading their destinations" 
     assert !got.contains("bad") && !got.contains("127.0.0.1") && !got.contains("faq")
     assert blood_search.fetch.page_links(html, "https://example.com/", "faq", 1u64).contains("https://example.org/faq")
 }
+
+test "a stalled Firecrawl leaves time for direct retrieval" {
+    assert blood_search.fetch.firecrawl_budget_ms(199u64) == 0u64
+    assert blood_search.fetch.firecrawl_budget_ms(3000u64) == 1500u64
+    assert blood_search.fetch.firecrawl_budget_ms(12000u64) == 6000u64
+    assert blood_search.fetch.firecrawl_budget_ms(25000u64) == 10000u64
+}

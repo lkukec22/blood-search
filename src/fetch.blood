@@ -3607,6 +3607,14 @@ pub fn fetch_smart_at(url: str, max_chars: u64, offset: u64) -> str
     fetch_smart_query(url, max_chars, offset, "")
 }
 
+/// Reserve at least half the remaining time for direct retrieval if the local service stalls.
+pub fn firecrawl_budget_ms(remaining: u64) -> u64 {
+    let ms = std.num.min(remaining / 2u64, FETCH_MAX_MS)
+    // curl interprets a timeout rounded down to 0.0 as unlimited.
+    if ms < 100u64 { return 0u64 }
+    ms
+}
+
 /// One fetch_smart target, either the special X/Twitter path or the normal Firecrawl/direct path,
 /// plus the Wayback snapshot URL when recovery produced it.
 fn fetch_smart_target(target: str, deadline_ns: u64) -> Result<(Fetched, str), str>
@@ -3619,7 +3627,7 @@ fn fetch_smart_target(target: str, deadline_ns: u64) -> Result<(Fetched, str), s
             .None => return .Err("could not fetch X/Twitter status (fxtwitter and oembed both failed)"),
         }
     }
-    let firecrawl_ms = step_budget_ms(deadline_ns, FETCH_MAX_MS)
+    let firecrawl_ms = firecrawl_budget_ms(remaining_ms(deadline_ns))
     let scraped = if firecrawl_ms >= FETCH_MAX_MS {
         firecrawl_scrape(target.clone())
     } else {
